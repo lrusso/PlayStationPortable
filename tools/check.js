@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Checks that the port is plain ES5, syntax and library, and that its names are
-// right. It is the checker of the user's Doom port, adapted.
+// right.
 //
 // Usage: node tools/check.js [--file section]... [--load]
 //   --file  only the problems of that section (its name, without .js)
