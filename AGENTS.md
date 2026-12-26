@@ -87,6 +87,11 @@ Two things look different in WebGL 1, and stay so:
 
 `webaudio.js`: `WebAudio_Init()`, `WebAudio_Push(int16, frames)` (44100 Hz stereo, from `__AudioUpdate`), `WebAudio_SetEnabled(on)`, `WebAudio_Resume()` (inside a gesture of the user). Blocks are `AudioBuffer`s scheduled one after the other: no worklet and no ScriptProcessor. Input goes in through `__CtrlUpdateButtons(set, clear)` and `__CtrlSetAnalogXY(stick, x, y)`.
 
+Speed and keys were measured in December 2026, because the user felt the menus and the music too fast and the combinations of keys too hard. Both are as in PPSSPP, so nothing was changed:
+
+- The menus make the same system calls at the same ticks, and what the browser gives to the sound card (Chrome, and WebKit) has the tempo and the pitch of PPSSPP. The loads are much shorter than in a real PSP, as in PPSSPP (`iIOTimingMethod`).
+- The emulator gives no margin to a combination: the game reads the buttons once in each vblank, and the margin is its own. In Shin Budokai the throw (square and cross) takes the square up to 3 frames after the cross, and none if the square goes first. One key for several buttons, and waiting some milliseconds to join the keys, were offered to the user, who did not want them.
+
 ### Video
 
 The game videos (PSMF: H.264 Main and ATRAC3+) need no H.264 decoder of ours: checked with `Dragon Ball Z - Shin Budokai.iso`, Chrome decodes its 480x272 video a frame at a time through WebCodecs, in 0.4 ms, also from `file://`. `videodecoder.js` uses `window["VideoDecoder"]` when there is one, and otherwise an MP4 made in memory for a `<video>`. A game with `mpeg.prx` on its disc runs it, as in PPSSPP, and it calls our `sceVideocodec`; for the others `sceMpeg` is ours. The sound does need decoders: that of `ext/at3_standalone` for ATRAC3 and ATRAC3+, and those of `mp3.js` and `aac.js` (AAC-LC only).
@@ -99,6 +104,7 @@ The game videos (PSMF: H.264 Main and ATRAC3+) need no H.264 decoder of ours: ch
 - Who adds a variable that PPSSPP saves adds it to its `DoState`. Who adds one that only the port has (a cache, a copy) makes it right when `p.mode === MODE_READ`: a state is loaded in the middle of a game that runs.
 - States of older versions of PPSSPP are read too, but for the first versions of eight sections (the comment of `state_failureMessage` lists them): `p.Section(name, version, oldest)` gives the version that the state has, and the code has the branches of the C++ for the old ones. When a section grows in `../ppsspp`, its number and its fields change here too.
 - A state is made and loaded between two frames, when `SaveState_CanRun()`.
+- The time that it takes to make or load one is not owed to the game (`embed_frame` returns after `embed_runState`), as in PPSSPP. Otherwise five frames run at once.
 - To test: load a state made by PPSSPP, save it again and compare the bytes; and save, load in a new copy of the emulator and run both: they must go on being equal, but for the buffers of the sound, whose decoder is not in the state. Press no button in the frame of the save: one that arrives a frame later in the copy changes the game, and it looks like a mistake of the state.
 
 ## What is easy to get wrong
@@ -129,6 +135,7 @@ After a change: `prettier fix`, `eslint`, `minify.js`, `check.js --load` (it rea
 - `node tools/makecompat.js [--check]`: writes the tables of compatibility flags of `core.js` from `compat.ini`, with the flags that the code reads. Run it when a section starts to read another one.
 - `node tools/makefonts.js`: writes the fonts of `flash0fonts.js` (all those of PPSSPP, also the Japanese and the Korean) and the one that `ppge.js` uses for the dialogs. They are most of the size of the minified file.
 - `node tools/browser.js`: runs a game in headless Chrome, always muted (see its header). It gives the game as the page does, to be read while it runs; `--buffer` gives it all in memory. **Any Chrome started for a test must have `--mute-audio`**: the user asked for it.
+  - The page that it makes has no Ctrl+1 and Ctrl+2: only `PlayStationPortable.htm` has them. To load a state there, `{"choose": "FILE.ppst"}` and `{"evalPage": "uploadSavegamePlayStationPortable()"}`, after a `press`, and look at a picture to know that it was loaded.
 
 To compare with PPSSPP itself, build its `PPSSPPHeadless` from a copy outside of `../ppsspp`, and run the same `.prx` in both: the text must be the same, also where both differ from the `.expected` file. Always give it `--memstick=DIR`, or it writes in the user's `~/.config/ppsspp`. For pictures, `--graphics=gles --screenshot-save=FILE`. In WebGL 2 a depth just on a limit may come out in another way because of the driver: look at it again without the extensions before calling it an error. In triangles seen from the side Chrome may choose another level of a texture than the OpenGL of the Mac: a few hundred loose pixels in a 3D scene, the same when the draw is repeated alone in a page of its own. `PPSSPPHeadless` draws the text of the dialogs with another font than the application, which is the one that the port follows. Its JIT also counts a few ticks in another way than its interpreter: compare the timing with `--cpu=interpreter`. `--save-state=FILE` saves at 0.7 of `--timeout-emulated`.
 

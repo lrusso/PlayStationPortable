@@ -143795,9 +143795,8 @@
     window.requestAnimationFrame(embed_frame)
     if ((embed_saving || embed_loading) && SaveState_CanRun()) {
       embed_runState()
-      if (!embed_running) {
-        return
-      }
+      // The next call counts from there: the time that it took is not owed.
+      return
     }
     if (embed_save) {
       embed_writeSave()
@@ -143812,7 +143811,7 @@
     start = Date.now()
     if (embed_work < 8) {
       // The call before did not make this one late.
-      embed_screen = Math.min(elapsed, embed_screen * 1.02, 34)
+      embed_screen = Math.max(4, Math.min(elapsed, embed_screen * 1.02, 34))
     }
 
     try {
