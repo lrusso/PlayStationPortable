@@ -14,6 +14,7 @@
 //   --wall N      real seconds for each (default 30)
 //   --verbose     the first difference of each one that fails
 //   --list        only the names
+//   --es5         with the library of ES5 only, as headless.js --es5
 //
 // In Node nothing is drawn: a test with a picture (.expected.bmp or .png next
 // to it) only has its text compared. They are counted as "text only".
@@ -35,7 +36,7 @@ var filters = []
 var argv = process.argv.slice(2)
 var i
 for (i = 0; i < argv.length; i++) {
-  if (["--verbose", "--list"].indexOf(argv[i]) >= 0) {
+  if (["--verbose", "--list", "--es5"].indexOf(argv[i]) >= 0) {
     opts[argv[i].slice(2)] = true
   } else if (argv[i].slice(0, 2) === "--") {
     opts[argv[i].slice(2)] = argv[i + 1]
@@ -177,6 +178,7 @@ function start(name) {
       String(opts.wall),
     ]
       .concat(flagsOf(name))
+      .concat(opts.es5 ? ["--es5"] : [])
       .concat([file]),
     { stdio: ["ignore", "pipe", "pipe"] }
   )
@@ -202,6 +204,8 @@ function start(name) {
     } else {
       if (results[name].hung) {
         note = "hung"
+      } else if (/^NOT ES5/m.test(out)) {
+        note = /^NOT ES5.*$/m.exec(out)[0].slice(0, 160)
       } else if (/did not finish/.test(out)) {
         note = "did not finish"
       } else if (/^\s*\w*Error/m.test(out)) {

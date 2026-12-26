@@ -14,7 +14,7 @@ A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript:
 
 ## Rules of the code
 
-1. **ES5 only**, syntax and library: no `let`, arrows, classes, template strings, `Map`, `Promise`, `Math.imul`, `[].fill`, typed array methods other than `set` and `subarray`. Typed arrays are allowed. No WebAssembly, no workers, no libraries. `node tools/check.js` must say 0 problems. Something newer that only some browsers have is taken as a property and tested (`window["VideoDecoder"]`), and there must be another way without it.
+1. **ES5 only**, syntax and library: no `let`, arrows, classes, template strings, `Map`, `Promise`, `Math.imul`, `[].fill`, typed array methods other than `set` and `subarray`. Typed arrays are allowed. No WebAssembly, no workers, no libraries. `node tools/check.js --load` must say "no problems". Something newer that only some browsers have is taken as a property and tested (`window["VideoDecoder"]`), and there must be another way without it.
 2. Style of Doom.js: two spaces, no semicolons, double quotes, `var` at the top of the function, `===`, braces always. The user's Prettier and ESLint (`tools/prettier.js`, `tools/eslint.js`, the same as in `../Doom`) must find nothing: `x = x + 1` instead of `x++` (allowed alone in the update of a `for`), `x = x + y` instead of `x += y`, one variable per `var`, no name that hides another one, `_` before an argument that is not used, `err` for an unused `catch`. What PPSSPP has and nothing uses stays, with `// eslint-disable-next-line no-unused-vars`.
 3. Each section starts with a comment that names the C++ files it comes from. Keep the function names and the order of the C++ code. Short comments, only where the code needs them.
 4. **Performance matters**: this runs 60 frames per second. In hot code (CPU, vertices, textures, audio) allocate nothing, use typed arrays and `| 0`, no closures, no `arguments`, no `try` inside loops.
@@ -23,7 +23,7 @@ A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript:
 
 ## How the C++ is translated
 
-**The interface between sections is that of PPSSPP's headers.** Call the functions of other sections by their C++ name with these rules, even if they are not written yet (`node tools/check.js --pending` lists what is missing):
+**The interface between sections is that of PPSSPP's headers.** Call the functions of other sections by their C++ name with these rules, even if they are not written yet (`node tools/check.js` lists what is missing):
 
 | C++                                           | JavaScript                                                                  |
 | --------------------------------------------- | --------------------------------------------------------------------------- |
@@ -87,8 +87,8 @@ The game videos (PSMF: H.264 Main and ATRAC3+) need no H.264 decoder of ours: ch
 - `tools/source.js`: what the tools share: it reads `PlayStationPortable.js` (with a hook at its end for the tests, which the file does not have) and tells the section of a line.
 - `node tools/prettier fix`, from the project folder: formats every `.js`, `.htm` and `.md`. It also reads the minified file: run `node tools/minify.js` after it.
 - `node tools/eslint`, from the project folder.
-- `node tools/check.js [--file section] [--pending]`: ES5, repeated names, missing names. It needs acorn (`npm install` in `tools/`); take `tools/node_modules` away before `node tools/prettier fix`, which would format it.
-- `node tools/headless.js`: runs a program or game in Node (see its header).
+- `node tools/check.js [--file section] [--load]`: the ES5 checker of the Doom port, adapted: syntax and library of ES5 (also of the minified file and of the script of the page), repeated and missing names, variables used too early, storage. `--load` runs the file with the library of ES5 only (`tools/es5only.js`). A later part of the library that is used only when the browser has it must be in its list `OPTIONAL`. It needs acorn (`npm install` in `tools/`); take `tools/node_modules` away before `node tools/prettier fix`, which would format it.
+- `node tools/headless.js`: runs a program or game in Node (see its header). With `--es5` (`runtests.js` and `browser.js` have it too) the emulator only has the library of ES5, and the code that the JIT and the vertex decoder make is checked.
 - `node tools/runtests.js [NAME]... [--core interpreter]`: the programs of pspautotests that PPSSPP passes, by area. It needs their `.prx` files (`--tests DIR`: the submodule of `../ppsspp` is empty until it is fetched). Without a screen, those of `gpu/` that read pixels fail.
 - `node tools/makecompat.js [--check]`: writes the tables of compatibility flags of `core.js` from `compat.ini`, with the flags that the code reads. Run it when a section starts to read another one.
 - `node tools/makefonts.js`: writes the table of `flash0fonts.js`.

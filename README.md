@@ -88,7 +88,7 @@ The source is `PlayStationPortable.js`. After a change:
 node tools/minify.js     # makes PlayStationPortable.min.js, which the page loads
 ```
 
-`node tools/prettier fix` formats the code and `node tools/eslint` checks its style, both from the project folder. `AGENTS.md` explains the rest. `tools/check.js` needs `npm install` in `tools/`.
+`node tools/check.js --load` checks that the code is pure ES5, syntax and library (it needs `npm install` in `tools/`). `node tools/prettier fix` formats the code and `node tools/eslint` checks its style, both from the project folder. `AGENTS.md` explains the rest.
 
 ## This is a modified version of PPSSPP:
 

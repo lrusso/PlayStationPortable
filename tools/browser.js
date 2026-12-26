@@ -19,6 +19,9 @@
 //                  {"evalPage": "expression in the page"}
 //   --page FILE    open this page instead (FILE is then not used)
 //   --webgl1       the browser has no WebGL 2
+//   --es5          before the page loads, take away the library that came after
+//                  ES5 (Promise, Math.imul, [].fill...: see es5only.js), to run
+//                  as in a browser that only has ES5
 //   --out DIR      default tools/out
 //   --port N       debugging port (default: a free one)
 //
@@ -251,6 +254,11 @@ async function main() {
     await send("Runtime.enable")
     await send("Log.enable")
     await send("Page.enable")
+    if (opts.es5) {
+      await send("Page.addScriptToEvaluateOnNewDocument", {
+        source: require("./es5only.js").source,
+      })
+    }
     // What the page downloads goes to --out
     await send("Page.setDownloadBehavior", {
       behavior: "allow",

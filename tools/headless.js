@@ -16,6 +16,10 @@
 //   --eval CODE   run CODE inside the emulator at the end and print its value
 //   --unimpl      list the system functions called that do not exist
 //   --quiet       with --compare, only the verdicts
+//   --es5         take away from the emulator the library that came after ES5
+//                 (es5only.js), and check that the code that it makes (the JIT,
+//                 the vertex decoder) is ES5 too. It needs acorn (npm install
+//                 in tools/). Slower: there is no Math.imul
 //
 // It uses what core.js gives (see AGENTS.md, "The core"): PSP_Init, which
 // boots, Core_RunFor, which runs some emulated microseconds, and coreState.
@@ -49,6 +53,43 @@ for (i = 0; i < argv.length; i++) {
   }
 }
 
+// Goes in the place of Function in the emulator: check sees each function made
+// from text.
+function watchFunction(global, check) {
+  var Original = global.Function
+  function Watched() {
+    var names = [].slice.call(arguments)
+    var body = names.pop()
+    check(names.join(","), body)
+    return Original.apply(null, arguments)
+  }
+  Watched.prototype = Original.prototype
+  global.Function = Watched
+}
+
+var made = 0
+var notES5 = []
+
+function onlyES5(context) {
+  var acorn = require("acorn")
+  vm.runInContext(require("./es5only.js").source, context)
+  vm.runInContext("(" + watchFunction.toString() + ")", context)(
+    vm.runInContext("this", context),
+    function (names, body) {
+      made = made + 1
+      try {
+        acorn.parse("(function (" + names + ") {" + body + "\n})", {
+          ecmaVersion: 5,
+        })
+      } catch (e) {
+        notES5.push(
+          e.message + " in: " + body.slice(Math.max(0, e.pos - 60), e.pos + 40)
+        )
+      }
+    }
+  )
+}
+
 // A new copy of the emulator. Returns run(code), which evaluates code inside.
 function load() {
   var run = null
@@ -62,6 +103,9 @@ function load() {
     },
   })
   context.window = undefined
+  if (opts.es5) {
+    onlyES5(context)
+  }
   vm.runInContext(source.read({ test: true }), context, {
     filename: "PlayStationPortable.js",
   })
@@ -225,4 +269,12 @@ opts.files.forEach(function (file) {
   }
   /* eslint-enable */
 })
-process.exit(failed ? 1 : 0)
+/* eslint-disable no-console */
+if (opts.es5) {
+  console.log("code made while running: " + made + " functions")
+  notES5.forEach(function (text) {
+    console.log("NOT ES5 " + text)
+  })
+}
+/* eslint-enable no-console */
+process.exit(failed || notES5.length ? 1 : 0)

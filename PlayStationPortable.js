@@ -25,7 +25,7 @@
 // starts. The functions keep their C++ names (Memory::Read_U32 is Memory_Read_U32):
 // see AGENTS.md. The declarations at the top level of the function are shared by all
 // the sections. Code that runs while the file loads (outside of any other function)
-// may only use what the sections before it define.
+// may only use the variables that are declared before it.
 //
 // CONTENTS:
 //
