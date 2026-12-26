@@ -1,17 +1,45 @@
 # PlayStation Portable
 
-A PSP emulator that runs in pure JavaScript pre-ECMAScript 2015 (no WebAssembly): a port of [PPSSPP](https://github.com/hrydgard/ppsspp) without its interface. Open `PlayStationPortable.htm`, click the red icon and choose the game (`ISO`, `CSO`, `PBP`, `PRX` or `ELF`). It draws with WebGL 2, or with WebGL 1 when the browser has no WebGL 2.
+A PlayStation Portable emulator designed for running in pure JavaScript pre-ECMAScript 2015 (no WebAssembly). Simply open the link below, click the red icon, and select the `ISO`, `CSO`, `PBP`, `PRX` or `ELF` file that you want to play; it will be loaded automatically. The multiplayer mode is not available in this project.
 
-No games are included. It is played with the keyboard. There is no multiplayer, and nothing is kept between visits: the saves of the memory stick are downloaded and uploaded as a file.
+## Links:
+
+- [PlayStation Portable](https://lrusso.github.io/PlayStationPortable/PlayStationPortable.htm)
 
 ## How to use it:
 
-Only `container` and `gameFile` are needed: everything else has a default.
+An example of loading a local file can be found [here](https://github.com/lrusso/PlayStationPortable/blob/main/PlayStationPortable.htm#L163-L210).
 
 ```js
 embedPlayStationPortable({
   container: "game",
   gameFile: isoFile,
+  renderer: "auto",
+  internalResolution: 2,
+  textureFiltering: "auto",
+  screenFilter: "linear",
+  screenStretch: true,
+  soundEnabled: true,
+  soundVolume: 100,
+  language: "english",
+  nickname: "PPSSPP",
+  confirmButton: "cross",
+  up: "ArrowUp",
+  down: "ArrowDown",
+  left: "ArrowLeft",
+  right: "ArrowRight",
+  cross: "KeyZ",
+  circle: "KeyX",
+  square: "KeyA",
+  triangle: "KeyS",
+  leftTrigger: "KeyQ",
+  rightTrigger: "KeyW",
+  start: "Space",
+  select: "KeyV",
+  analogUp: "KeyI",
+  analogDown: "KeyK",
+  analogLeft: "KeyJ",
+  analogRight: "KeyL",
   cbStarted: function cbStarted() {
     console.log("Game started.")
   },
@@ -67,28 +95,14 @@ embedPlayStationPortable({
 | analogRight          |   string    |    no    |       L       | Analog stick right.                                                                                                                                                                                                                     |
 | cbStarted            |  function   |    no    |       –       | Called when the first picture is ready, or when the game can not start.                                                                                                                                                                 |
 
-The keys are codes of `KeyboardEvent.code` (`"ArrowUp"`, `"KeyZ"`...).
-
 ## Special keys:
 
-| Keys     | Function                                       | Description                             |
-| :------- | :--------------------------------------------- | :-------------------------------------- |
-| CTRL + 1 | `downloadSavegamePlayStationPortable`          | Download the saves of the memory stick. |
-| CTRL + 2 | `uploadSavegamePlayStationPortable`            | Upload them.                            |
-| CTRL + 3 | `toggleSoundPlayStationPortable`               | Sound on and off.                       |
-| CTRL + F | `requestEmulatorFullscreenPlayStationPortable` | Full screen.                            |
-
-`togglePausePlayStationPortable` pauses the game and resumes it.
-
-## Development:
-
-The source is `PlayStationPortable.js`. After a change:
-
-```
-node tools/minify.js     # makes PlayStationPortable.min.js, which the page loads
-```
-
-`node tools/check.js --load` checks that the code is pure ES5, syntax and library (it needs `npm install` in `tools/`). `node tools/prettier fix` formats the code and `node tools/eslint` checks its style, both from the project folder. `AGENTS.md` explains the rest.
+| Action          | macOS Shortcut | Windows Shortcut | Safari Shortcut |
+| :-------------- | :------------: | :--------------: | :-------------: |
+| Download saves  |  Command + 1   |     Ctrl + 1     |    Ctrl + 1     |
+| Upload saves    |  Command + 2   |     Ctrl + 2     |    Ctrl + 2     |
+| Toggle sound    |  Command + 3   |     Ctrl + 3     |    Ctrl + 3     |
+| Fullscreen mode |  Command + F   |     Ctrl + F     |    Ctrl + F     |
 
 ## This is a modified version of PPSSPP:
 
