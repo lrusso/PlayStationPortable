@@ -4,7 +4,7 @@ Notes for AI agents (and people) working on this project. Read it whole before w
 
 ## What this is
 
-A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript: the emulator alone, without its interface. `PlayStationPortable.htm` opens from disk (`file://`), the user picks a game, and the page calls `embedPlayStationPortable(config)`. All the settings go in that call and have defaults (section `config.js`): there is no settings screen, menu, or storage.
+A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript: the emulator alone, without its interface. `PlayStationPortable.htm` opens from disk (`file://`), the user picks a game (the page and the `README.md` take only `.iso`: the user asked for it; the emulator also runs CSO, PBP, PRX and ELF, which the tests need), and the page calls `embedPlayStationPortable(config)`. All the settings go in that call and have defaults (section `config.js`): there is no settings screen, menu, or storage.
 
 - The source is `PlayStationPortable.js`: all the code in one file, with one section for each part of PPSSPP. A section starts with a line `//### kirk.js ###...` and its header comment lists them all (CONTENTS). In comments and docs, a name like `kirk.js` means that section. All the sections share the scope of one function: a top level `var` or `function` is seen by every section. (Until 2026-12-26 each section was a file of `src/`, joined by `tools/build.js`; the user had both removed. Do not split it again.)
 - The page loads `PlayStationPortable.min.js`, which `node tools/minify.js` makes from `PlayStationPortable.js`. **Run it after every change**, or the page runs the old code. Never change `PlayStationPortable.min.js` by hand.
@@ -112,6 +112,7 @@ Twenty reviewers compared the port with PPSSPP, part by part, twice in December 
 - **Objects used again.** A player, decoder or parser that opens a second time must start with what the C++ resets, and keep what it keeps.
 - **Events and time.** Every event of the C++ has to exist here too, also those that seem to do nothing (network, sound of the host, cheats): each one ends the slice of the CPU, and without it the games run a few ticks ahead or behind.
 - **A new option** goes in `embed.js` (a key, in `input.js`), in `PlayStationPortable.htm` and in the table of `README.md`, with the minified file made at the same time: the page stops at an option that the file does not know.
+- **The link in `README.md`** to the example names lines of `PlayStationPortable.htm` (the call of `embedPlayStationPortable`): correct them when that file changes, also after `prettier fix`.
 
 ## Tools
 

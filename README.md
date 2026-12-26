@@ -1,6 +1,6 @@
 # PlayStation Portable
 
-A PlayStation Portable emulator designed for running in pure JavaScript pre-ECMAScript 2015 (no WebAssembly). Simply open the link below, click the red icon, and select the `ISO`, `CSO`, `PBP`, `PRX` or `ELF` file that you want to play; it will be loaded automatically. The multiplayer mode is not available in this project.
+A PlayStation Portable emulator designed for running in pure JavaScript pre-ECMAScript 2015 (no WebAssembly). Simply open the link below, click the red icon, and select the `ISO` file that you want to play; it will be loaded automatically. The multiplayer mode is not available in this project.
 
 ## Links:
 
@@ -8,7 +8,7 @@ A PlayStation Portable emulator designed for running in pure JavaScript pre-ECMA
 
 ## How to use it:
 
-An example of loading a local file can be found [here](https://github.com/lrusso/PlayStationPortable/blob/main/PlayStationPortable.htm#L169-L212).
+An example of loading a local file can be found [here](https://github.com/lrusso/PlayStationPortable/blob/main/PlayStationPortable.htm#L165-L208).
 
 ```js
 embedPlayStationPortable({

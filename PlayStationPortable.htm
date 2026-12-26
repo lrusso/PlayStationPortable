@@ -81,11 +81,7 @@
           />
         </svg>
       </button>
-      <input
-        type="file"
-        id="gamefile-input"
-        accept=".iso,.cso,.pbp,.prx,.elf,application/octet-stream"
-      >
+      <input type="file" id="gamefile-input" accept=".iso,application/octet-stream">
     </div>
     <script src="PlayStationPortable.min.js"></script>
     <script>
@@ -140,7 +136,7 @@
 
           gameFileInput.addEventListener("change", function () {
             var file = gameFileInput.files[0]
-            var validExtensions = [".iso", ".cso", ".pbp", ".prx", ".elf"]
+            var validExtensions = [".iso"]
             var isValid = false
 
             if (!file) {
