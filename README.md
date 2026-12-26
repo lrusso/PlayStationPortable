@@ -106,11 +106,6 @@ embedPlayStationPortable({
 | Toggle sound    |  Command + 3   |     Ctrl + 3     |    Ctrl + 3     |
 | Fullscreen mode |  Command + F   |     Ctrl + F     |    Ctrl + F     |
 
-## Saving:
-
-- **Save state** downloads a file with the whole game as it is at that moment, and **Load state** opens one. The files work in PPSSPP too.
-- The saves that a game makes by itself (its memory card) are only kept while the page is open, and are lost when it is closed. A state does not have them inside, as in PPSSPP: to go on another day, save a state.
-
 ## This is a modified version of PPSSPP:
 
 https://github.com/hrydgard/ppsspp
