@@ -8,6 +8,7 @@ A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript:
 
 - The source is `PlayStationPortable.js`: all the code in one file, with one section for each part of PPSSPP. A section starts with a line `//### kirk.js ###...` and its header comment lists them all (CONTENTS). In comments and docs, a name like `kirk.js` means that section. All the sections share the scope of one function: a top level `var` or `function` is seen by every section. (Until 2026-12-26 each section was a file of `src/`, joined by `tools/build.js`; the user had both removed. Do not split it again.)
 - The page loads `PlayStationPortable.min.js`, which `node tools/minify.js` makes from `PlayStationPortable.js`. **Run it after every change**, or the page runs the old code. Never change `PlayStationPortable.min.js` by hand.
+- **The port gives the same values as PPSSPP**: results, timing, pictures and sound, also where PPSSPP is not like a real PSP. No fixes or improvements of our own. A difference is for the user to decide: when one can not be avoided (the browser has no such thing), tell the user, and write it in a `// JS:` comment.
 - Never write in `../ppsspp` or in the user's other repositories: they are read only. No game data in this project.
 - `LICENSE.TXT` is PPSSPP's (GPL 2). `LICENSE-OTHERS.TXT` tells which sections have another license (GPL 3, LGPL 2.1, BSD, zlib) and where its text is: code ported from another work needs its line there. `tools/minify.js` puts the license notice in `PlayStationPortable.min.js`.
 - The user writes in Spanish. Code, comments and docs are in English.
@@ -83,7 +84,7 @@ The game videos (PSMF: H.264 Main and ATRAC3+) need no H.264 decoder of ours: ch
 
 ## What is easy to get wrong
 
-Twenty reviewers compared the port with PPSSPP, part by part, in December 2026. Most of what they found was one of these:
+Twenty reviewers compared the port with PPSSPP, part by part, twice in December 2026. Most of what they found was one of these:
 
 - **State read once.** The C++ asks `gstate_c.IsDirty(...)` every time. A copy (`var dirty = gstate_c.dirty`) is old after a call that can draw or bind something: read it again there.
 - **Order of `Flush()` and `Dirty()`.** What is queued is drawn first, and only then is the state made dirty: the other way round the old batch uses up the flag.
@@ -91,9 +92,8 @@ Twenty reviewers compared the port with PPSSPP, part by part, in December 2026. 
 - **Text.** The PSP has bytes. Look for a byte in `utf8Encode(name)` and not in the characters, and cut lengths in bytes: names in Shift-JIS have to survive a round trip.
 - **Addresses.** Check the whole range before a copy (`Memory_IsValidRange`), and add the offset before folding the mirrors of the VRAM. In the C++ an unsigned subtraction or division of addresses never gives less than 0.
 - **Objects used again.** A player, decoder or parser that opens a second time must start with what the C++ resets, and keep what it keeps.
+- **Events and time.** Every event of the C++ has to exist here too, also those that seem to do nothing (network, sound of the host, cheats): each one ends the slice of the CPU, and without it the games run a few ticks ahead or behind.
 - **A new option** goes in `embed.js` (a key, in `input.js`), in `PlayStationPortable.htm` and in the table of `README.md`, with the minified file made at the same time: the page stops at an option that the file does not know.
-
-Where PPSSPP does something by accident and the port is nearer to a real PSP, the port stays as it is, with a `// JS:` comment.
 
 ## Tools
 
@@ -105,11 +105,11 @@ After a change: `prettier fix`, `eslint`, `minify.js`, `check.js --load` (it rea
 - `node tools/eslint`, from the project folder.
 - `node tools/check.js [--file section] [--load]`: the ES5 checker: syntax and library of ES5 (also of the minified file and of the script of the page), repeated and missing names, variables used too early, storage. `--load` runs the file with the library of ES5 only (`tools/es5only.js`). A later part of the library that is used only when the browser has it must be in its list `OPTIONAL`. It needs acorn (`npm install` in `tools/`); take `tools/node_modules` away before `node tools/prettier fix`, which would format it.
 - `node tools/headless.js`: runs a program or game in Node (see its header). With `--es5` (`runtests.js` and `browser.js` have it too) the emulator only has the library of ES5, and the code that the JIT and the vertex decoder make is checked.
-- `node tools/runtests.js [NAME]... [--core interpreter]`: the programs of pspautotests that PPSSPP passes, by area. It needs their `.prx` files (`--tests DIR`: the submodule of `../ppsspp` is empty until it is fetched). It gives 454 of 544, and the same failures with `--core interpreter` and with `--es5`: 56 of `gpu/` (most need a screen), 33 of `net/` (there is no network) and `video/mpeg/cscmirror`.
+- `node tools/runtests.js [NAME]... [--core interpreter]`: the programs of pspautotests that PPSSPP passes, by area. It needs their `.prx` files (`--tests DIR`: the submodule of `../ppsspp` is empty until it is fetched). It gives 453 of 544, and the same failures with `--core interpreter` and with `--es5`: 57 of `gpu/` (most need a screen; `ge/get` gives what PPSSPP gives with OpenGL), 33 of `net/` (there is no network) and `video/mpeg/cscmirror`.
 - `node tools/makecompat.js [--check]`: writes the tables of compatibility flags of `core.js` from `compat.ini`, with the flags that the code reads. Run it when a section starts to read another one.
-- `node tools/makefonts.js`: writes the table of `flash0fonts.js`.
+- `node tools/makefonts.js`: writes the fonts of `flash0fonts.js` (all those of PPSSPP, also the Japanese and the Korean) and the one that `ppge.js` uses for the dialogs. They are most of the size of the minified file.
 - `node tools/browser.js`: runs a game in headless Chrome, always muted (see its header). **Any Chrome started for a test must have `--mute-audio`**: the user asked for it.
 
-To compare with PPSSPP itself, build its `PPSSPPHeadless` from a copy outside of `../ppsspp`, and run the same `.prx` in both: the text must be the same, also where both differ from the `.expected` file. Always give it `--memstick=DIR`, or it writes in the user's `~/.config/ppsspp`. For pictures, `--graphics=gles --screenshot-save=FILE`. In WebGL 2 a depth just on a limit may come out in another way because of the driver: look at it again without the extensions before calling it an error.
+To compare with PPSSPP itself, build its `PPSSPPHeadless` from a copy outside of `../ppsspp`, and run the same `.prx` in both: the text must be the same, also where both differ from the `.expected` file. Always give it `--memstick=DIR`, or it writes in the user's `~/.config/ppsspp`. For pictures, `--graphics=gles --screenshot-save=FILE`. In WebGL 2 a depth just on a limit may come out in another way because of the driver: look at it again without the extensions before calling it an error. In triangles seen from the side Chrome may choose another level of a texture than the OpenGL of the Mac: a few hundred loose pixels in a 3D scene, the same when the draw is repeated alone in a page of its own. `PPSSPPHeadless` draws the text of the dialogs with another font than the application, which is the one that the port follows. Its JIT also counts a few ticks in another way than its interpreter: compare the timing with `--cpu=interpreter`.
 
 What was tried and left out, and every intended difference with PPSSPP, goes in a `// JS:` comment.

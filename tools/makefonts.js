@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Makes the table of the section flash0fonts.js of PlayStationPortable.js: the free
 // fonts that PPSSPP ships to stand in for those of the firmware (assets/flash0/font),
-// deflated and in base64. Run tools/minify.js after it.
+// deflated and in base64, and the font of its system dialogs. Run tools/minify.js
+// after it.
 //
-// jpn0.pgf and kr0.pgf stay out: 4.7 MB deflated. A page that wants them (or
-// the real fonts of a PSP) gives them in the option "fonts".
+// jpn0.pgf and kr0.pgf are most of the file: 4.7 MB deflated, 6.3 MB in base64.
+// Without them the Japanese and Korean texts of the system would not be drawn, and
+// the games that ask for the Japanese font for any text would get another one.
 //
 // Usage: node tools/makefonts.js [FOLDER]
 //   FOLDER  by default ../ppsspp/assets/flash0/font
@@ -18,14 +20,16 @@ var ROOT = path.join(__dirname, "..")
 var folder =
   process.argv[2] || path.join(ROOT, "..", "ppsspp", "assets", "flash0", "font")
 
+// ltn0 to ltn15, and then jpn0 and kr0.
 function number(name) {
-  return Number(name.replace(/\D/g, ""))
+  var n = Number(name.replace(/\D/g, ""))
+  return /^ltn/.test(name) ? n : 100 + name.charCodeAt(0)
 }
 
 var names = fs
   .readdirSync(folder)
   .filter(function (name) {
-    return /^ltn\d+\.pgf$/.test(name)
+    return /^(ltn\d+|jpn0|kr0)\.pgf$/.test(name)
   })
   .sort(function (a, b) {
     return number(a) - number(b)
@@ -50,6 +54,11 @@ if (start < 0 || end < 0) {
   throw new Error("PlayStationPortable.js has no flash0_fontData")
 }
 start = source.indexOf("\n", start) + 1
-emulator.write(source.slice(0, start) + rows.join("\n") + source.slice(end))
+source = source.slice(0, start) + rows.join("\n") + source.slice(end)
+source = source.replace(/( {2}var ppge_fontData =\s+)"[^"]*"/, function (_, head) {
+  var file = path.join(folder, "..", "..", "Roboto_SemiCondensed-Regular.ttf")
+  return head + JSON.stringify(fs.readFileSync(file).toString("base64"))
+})
+emulator.write(source)
 // eslint-disable-next-line
 console.log(names.length + " fonts, " + source.length + " bytes")
