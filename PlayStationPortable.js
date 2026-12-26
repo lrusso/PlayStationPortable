@@ -13900,7 +13900,9 @@
 
   // Core/System.cpp, Core/Core.cpp, Core/PSPLoaders.cpp, Core/Loaders.cpp,
   // Core/ELF/ParamSFO.cpp, Core/ELF/PBPReader.cpp, Core/Compatibility.cpp,
-  // Core/HDRemaster.cpp, headless/Headless.cpp: what boots a game and runs it.
+  // Core/HDRemaster.cpp, Core/FileLoaders/LocalFileLoader.cpp,
+  // Core/FileLoaders/CachingFileLoader.cpp, headless/Headless.cpp: what boots a
+  // game and runs it.
   //
   // JS: there are no threads. PSP_Init boots at once, and throws an Error with
   // a message for the user when it can not. The debugger, save states, PS1
@@ -14278,7 +14280,8 @@
     UNKNOWN: 23,
   }
 
-  // The file of the user: a view of the ArrayBuffer of the page.
+  // The file of the user, all of it in memory: a view of the ArrayBuffer of the
+  // page.
   function FileLoader(path, data) {
     this.path_ = path
     this.data_ = new Uint8Array(data)
@@ -14318,6 +14321,244 @@
     var start = Math.min(Math.max(0, absolutePos), this.data_.length)
     return this.data_.subarray(start, Math.min(start + bytes, this.data_.length))
   }
+
+  // --- Core/FileLoaders/LocalFileLoader.cpp ---
+
+  // The bytes of a File of the page, or null if they can not be read.
+  //
+  // JS: without workers, a request is the only way to get them at once, and it
+  // only gives text. The byte put before them keeps the browser from taking the
+  // first ones for the mark of another encoding (0xff 0xfe...).
+  function LocalFile_Read(file, position, size) {
+    var part = file.slice(position, position + size)
+    var request = new XMLHttpRequest()
+    var url = ""
+    var text = ""
+    var bytes
+    var i
+    try {
+      url = window.URL.createObjectURL(new Blob(["0", part]))
+      request.open("GET", url, false)
+      request.overrideMimeType("text/plain; charset=x-user-defined")
+      request.send()
+      text = request.responseText
+    } catch (err) {
+      ERROR_LOG("Loader", "The file can not be read at %d", position)
+    }
+    if (url) {
+      window.URL.revokeObjectURL(url)
+    }
+    if (text.length !== size + 1) {
+      return null
+    }
+    bytes = new Uint8Array(size)
+    for (i = 0; i < size; i++) {
+      bytes[i] = text.charCodeAt(i + 1)
+    }
+    return bytes
+  }
+
+  // --- Core/FileLoaders/CachingFileLoader.cpp ---
+
+  // JS: PPSSPP uses this only for the games that it reads from a network. It keeps
+  // 256 MB, reads 4 blocks ahead, and stops reading ahead when that is full: here
+  // the oldest block goes. The message when the file is gone is ours too.
+  var CACHING_BLOCK_SIZE = 65536
+  var CACHING_MAX_BLOCKS_PER_READ = 16
+  var CACHING_MAX_BLOCKS_CACHED = 256
+  var CACHING_BLOCK_READAHEAD = 16
+  var CACHING_RETRY_MS = 100
+  var CACHING_ERROR =
+    "The file of this game can not be read any more: it was moved, changed or " +
+    "deleted, or its disk was taken out."
+
+  // The file of the user, on the disk (a File of the page): what the game asks for
+  // is read then, and what follows it while the game goes on.
+  function CachingFileLoader(path, file) {
+    var count = Math.ceil(file.size / CACHING_BLOCK_SIZE)
+    var i
+    this.path_ = path
+    this.file_ = file
+    this.filesize_ = file.size
+    this.blocks_ = []
+    for (i = 0; i < count; i++) {
+      this.blocks_.push(null)
+    }
+    this.generations_ = new Float64Array(count) // when each block was last used
+    this.generation_ = 0
+    this.cached_ = [] // the blocks that are there
+    this.aheadRunning_ = false
+    this.reportedError_ = false
+    this.retryTime_ = 0
+  }
+
+  CachingFileLoader.prototype = Object.create(FileLoader.prototype)
+
+  CachingFileLoader.prototype.Exists = function () {
+    return this.filesize_ > 0
+  }
+
+  CachingFileLoader.prototype.FileSize = function () {
+    return this.filesize_
+  }
+
+  // The bytes, that nobody writes in later: fewer than asked for at the end, or if
+  // the file can not be read.
+  CachingFileLoader.prototype.View = function (absolutePos, bytes) {
+    var start = Math.min(Math.max(0, absolutePos), this.filesize_)
+    var end = Math.min(start + bytes, this.filesize_)
+    var first = Math.floor(start / CACHING_BLOCK_SIZE)
+    var last = Math.floor((end - 1) / CACHING_BLOCK_SIZE)
+    var out
+    var block
+    var pos
+    var i
+    if (end <= start) {
+      return new Uint8Array(0)
+    }
+    if (first === last) {
+      block = this.ReadFromCache(first, last)
+      pos = first * CACHING_BLOCK_SIZE
+      out = block ? block.subarray(start - pos, end - pos) : new Uint8Array(0)
+    } else {
+      out = new Uint8Array(end - start)
+      for (i = first; i <= last; i++) {
+        block = this.ReadFromCache(i, last)
+        pos = i * CACHING_BLOCK_SIZE
+        if (!block) {
+          return out.subarray(0, Math.max(0, pos - start))
+        }
+        if (i === first) {
+          out.set(block.subarray(start - pos), 0)
+        } else {
+          out.set(i === last ? block.subarray(0, end - pos) : block, pos - start)
+        }
+      }
+    }
+    this.StartReadAhead(last + 1)
+    return out
+  }
+
+  // A block. If it is not there, it is read with those that follow it up to last.
+  // After an error it waits a little to ask again: a compressed game asks for each
+  // sector, and thousands of requests that fail would stop the page.
+  CachingFileLoader.prototype.ReadFromCache = function (i, last) {
+    var count
+    var bytes
+    if (!this.blocks_[i] && Date.now() >= this.retryTime_) {
+      count = this.CountToRead(i, last)
+      bytes = LocalFile_Read(
+        this.file_,
+        i * CACHING_BLOCK_SIZE,
+        this.SizeOfBlocks(i, count)
+      )
+      if (bytes) {
+        this.SaveIntoCache(i, bytes)
+      } else {
+        this.retryTime_ = Date.now() + CACHING_RETRY_MS
+        this.reportedError_ = true
+        Core_Warning(CACHING_ERROR)
+      }
+    }
+    this.generation_ = this.generation_ + 1
+    this.generations_[i] = this.generation_
+    return this.blocks_[i]
+  }
+
+  // How many blocks that are not there follow each other, from one on.
+  CachingFileLoader.prototype.CountToRead = function (first, last) {
+    var i = first
+    last = Math.min(
+      last,
+      first + CACHING_MAX_BLOCKS_PER_READ - 1,
+      this.blocks_.length - 1
+    )
+    while (i <= last && !this.blocks_[i]) {
+      i = i + 1
+    }
+    return i - first
+  }
+
+  // The last block of the file is shorter.
+  CachingFileLoader.prototype.SizeOfBlocks = function (first, count) {
+    var start = first * CACHING_BLOCK_SIZE
+    return Math.min(count * CACHING_BLOCK_SIZE, this.filesize_ - start)
+  }
+
+  CachingFileLoader.prototype.SaveIntoCache = function (first, bytes) {
+    var i = first
+    var pos
+    for (pos = 0; pos < bytes.length; pos = pos + CACHING_BLOCK_SIZE) {
+      if (!this.blocks_[i]) {
+        this.MakeCacheSpace()
+        // A copy, so that a block does not keep in memory all that was read with it.
+        this.blocks_[i] = new Uint8Array(
+          bytes.subarray(pos, pos + CACHING_BLOCK_SIZE)
+        )
+        this.generation_ = this.generation_ + 1
+        this.generations_[i] = this.generation_
+        this.cached_.push(i)
+      }
+      i = i + 1
+    }
+  }
+
+  // Takes out the block that was not used for the longest time.
+  CachingFileLoader.prototype.MakeCacheSpace = function () {
+    var oldest = 0
+    var i
+    if (this.cached_.length < CACHING_MAX_BLOCKS_CACHED) {
+      return
+    }
+    for (i = 1; i < this.cached_.length; i++) {
+      if (
+        this.generations_[this.cached_[i]] < this.generations_[this.cached_[oldest]]
+      ) {
+        oldest = i
+      }
+    }
+    this.blocks_[this.cached_[oldest]] = null
+    this.cached_[oldest] = this.cached_[this.cached_.length - 1]
+    this.cached_.pop()
+  }
+
+  // Reads what comes next while the game goes on, so that it is there when the
+  // game asks for it.
+  CachingFileLoader.prototype.StartReadAhead = function (first) {
+    var that = this
+    var end = Math.min(first + CACHING_BLOCK_READAHEAD, this.blocks_.length)
+    var i = first
+    var start
+    var size
+    var reader
+    if (this.aheadRunning_) {
+      return
+    }
+    while (i < end && this.blocks_[i]) {
+      i = i + 1
+    }
+    if (i >= end) {
+      return
+    }
+    start = i * CACHING_BLOCK_SIZE
+    size = this.SizeOfBlocks(i, this.CountToRead(i, i + CACHING_BLOCK_READAHEAD - 1))
+    reader = new FileReader()
+    reader.onload = function (event) {
+      that.aheadRunning_ = false
+      // Safari fills with zeros what it could not read.
+      if (event.loaded === size) {
+        that.SaveIntoCache(i, new Uint8Array(reader.result))
+      }
+    }
+    // The game gets the error, if it asks for these bytes.
+    reader.onerror = function () {
+      that.aheadRunning_ = false
+    }
+    this.aheadRunning_ = true
+    reader.readAsArrayBuffer(this.file_.slice(start, start + size))
+  }
+
+  // --- Core/Loaders.cpp ---
 
   // Whether the bytes at a position are those characters.
   function core_hasMagic(bytes, pos, text) {
@@ -14433,7 +14674,7 @@
       if (sfo.GetValueString("CATEGORY") === "ME") {
         return { type: T.PSP_PS1_PBP, error: "" }
       }
-      psar = pbp.GetSubFile(PBP_UNKNOWN_PSAR)
+      psar = fileLoader.View(sfo_u32(head, 0x24), 4)
       if (core_hasMagic(psar, 0, "NPUM")) {
         return { type: T.PSP_ISO_NP, error: "" }
       }
@@ -15222,7 +15463,7 @@
     mips_ClearJitCache()
   }
 
-  // Boots a game or program: { name, data: ArrayBuffer, headless, output:
+  // Boots a game or program: { name, data: ArrayBuffer or File, headless, output:
   // function (text), hostFile: function (name) }. output gets what programs
   // print. hostFile returns the bytes of a file of the folder of the program,
   // or null. warning, function (text), gets what the user should know while the
@@ -15247,14 +15488,21 @@
     g_paramSFO = new ParamSFOData()
     g_paramSFORaw = new ParamSFOData()
 
-    fileLoader = new FileLoader(g_CoreParameter.fileToStart, opts.data)
+    fileLoader =
+      opts.data.byteLength !== undefined
+        ? new FileLoader(g_CoreParameter.fileToStart, opts.data)
+        : new CachingFileLoader(g_CoreParameter.fileToStart, opts.data)
     identified = Identify_File(fileLoader)
     g_CoreParameter.fileType = identified.type
     if (
       identified.type < IdentifiedFileType.PSP_PBP ||
       identified.type > IdentifiedFileType.PSP_ISO_NP
     ) {
-      throw new Error(GetBootError(identified.type, identified.error))
+      throw new Error(
+        fileLoader.reportedError_
+          ? CACHING_ERROR
+          : GetBootError(identified.type, identified.error)
+      )
     }
 
     core_booted = true
@@ -15263,7 +15511,7 @@
       GPU_Init()
     } catch (e) {
       PSP_Shutdown()
-      throw e
+      throw fileLoader.reportedError_ ? new Error(CACHING_ERROR) : e
     }
     coreState = CORE_RUNNING_CPU
   }
@@ -44341,6 +44589,18 @@
 
   HostFileSystem.prototype = new MemoryFileSystem(0)
 
+  // The program, which is read when somebody asks for its bytes: this has what the
+  // files here use of a Uint8Array.
+  HostFileSystem.prototype.program = function () {
+    var fileLoader = this.fileLoader
+    return {
+      length: fileLoader.FileSize(),
+      subarray: function (from, to) {
+        return fileLoader.View(from, to - from)
+      },
+    }
+  }
+
   // What there is at a path of the host.
   HostFileSystem.prototype.look = function (path) {
     var program = this.fileLoader ? this.fileLoader.GetPath() : ""
@@ -44354,7 +44614,7 @@
     }
     if (!data && program !== "") {
       if (equalsNoCase(path, program)) {
-        data = this.fileLoader.View(0, this.fileLoader.FileSize())
+        data = this.program()
       } else if (path === "" || startsWithNoCase(program, path + "/")) {
         // The folder it is in.
         data = program.substr(path === "" ? 0 : path.length + 1)
@@ -45002,10 +45262,9 @@
   // Core/FileSystems/BlockDevices.cpp, tlzrc.cpp and ISOFileSystem.cpp: the disc
   // images (ISO, CSO, ZSO and the encrypted ones of PBP files) and their files.
   //
-  // JS: the image is in memory, so the devices read from any byte on and copy
-  // once, from the image to the memory of the PSP. Left out: CHD, and the images
-  // that hold the two layers of a disc as files (UDFFileBlockDevice and
-  // ISOContainerFileBlockDevice).
+  // JS: the devices read from any byte on and copy from what the file loader gives
+  // to the memory of the PSP. Left out: CHD, and the images that hold the two
+  // layers of a disc as files (UDFFileBlockDevice and ISOContainerFileBlockDevice).
 
   var ISO_SECTOR = 2048
 
@@ -45037,7 +45296,8 @@
       return true
     },
     NotifyReadError: function (reason) {
-      if (!this.reportedError) {
+      // If the file is gone, the user knows it already.
+      if (!this.reportedError && !this.fileLoader.reportedError_) {
         this.reportedError = true
         ERROR_LOG("Loader", "Error reading the disc image: %s", reason)
         Core_Warning(
@@ -45079,8 +45339,8 @@
     return (a[o] | (a[o + 1] << 8) | (a[o + 2] << 16) | (a[o + 3] << 24)) >>> 0
   }
 
-  // fileLoader is that of core.js: View(position, size) gives the bytes of the
-  // file without copying them. Throws an Error if the image can't be used.
+  // fileLoader is one of those of core.js: View(position, size) gives the bytes of
+  // the file. Throws an Error if the image can't be used.
   function ConstructBlockDevice(fileLoader) {
     var head
     var magic
@@ -142484,8 +142744,11 @@
           "' does not exist."
       )
     }
-    if (!(config.gameFile instanceof ArrayBuffer)) {
-      throw new Error("Error. 'gameFile' must be an ArrayBuffer.")
+    if (
+      !(config.gameFile instanceof ArrayBuffer) &&
+      !(window["Blob"] && config.gameFile instanceof window["Blob"])
+    ) {
+      throw new Error("Error. 'gameFile' must be a File or an ArrayBuffer.")
     }
     if (
       config.savegameFile !== undefined &&
@@ -142598,12 +142861,40 @@
       return
     }
 
+    if (config.gameFile instanceof ArrayBuffer) {
+      embed_boot(config, keys, wrapper, config.gameFile)
+    } else {
+      embed_openFile(config.gameFile, function (data) {
+        embed_boot(config, keys, wrapper, data)
+      })
+    }
+  }
+
+  // Gives the File itself if the browser can read it while the game runs, and if
+  // not all its bytes.
+  function embed_openFile(file, callback) {
+    var reader
+    if (!file.size || LocalFile_Read(file, 0, 1)) {
+      callback(file)
+      return
+    }
+    reader = new FileReader()
+    reader.onload = function () {
+      callback(reader.result)
+    }
+    reader.onerror = function () {
+      embed_fail("The file of this game can not be read.")
+    }
+    reader.readAsArrayBuffer(file)
+  }
+
+  function embed_boot(config, keys, wrapper, data) {
     try {
       WebAudio_Init()
       WebAudio_SetEnabled(g_Config.bEnableSound)
       PSP_Init({
         name: "",
-        data: config.gameFile,
+        data: data,
         headless: false,
         warning: function (text) {
           embed_showNotice(text, 15000)

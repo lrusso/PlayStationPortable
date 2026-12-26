@@ -66,7 +66,8 @@ var BUILTINS = setOf(
     "decodeURIComponent escape unescape eval arguments Int8Array Uint8Array Uint8ClampedArray " +
     "Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array ArrayBuffer DataView " +
     "window document navigator console setTimeout clearTimeout setInterval clearInterval " +
-    "performance requestAnimationFrame cancelAnimationFrame URL Blob File FileReader Image atob btoa"
+    "performance requestAnimationFrame cancelAnimationFrame URL Blob File FileReader Image atob btoa " +
+    "XMLHttpRequest"
 )
 var STORAGE = setOf("localStorage sessionStorage indexedDB cookie openDatabase")
 // What ES5.1 has: the static members of its objects. The others came later.

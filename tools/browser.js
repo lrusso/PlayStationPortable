@@ -5,7 +5,9 @@
 // speakers of the computer otherwise. The page still makes its sound.
 //
 // Usage: node tools/browser.js [options] [FILE]
-//   FILE           the game, given to embedPlayStationPortable as gameFile
+//   FILE           the game, given to embedPlayStationPortable as gameFile, in a
+//                  Blob, that is read while the game runs as the File of the page
+//   --buffer       give it in an ArrayBuffer, all in memory
 //   --config JSON  more options of embedPlayStationPortable
 //   --steps JSON   what to do, a list of:
 //                  {"wait": ms}  {"until": "expression", "timeout": ms}
@@ -290,7 +292,9 @@ async function main() {
     }
     if (opts.file && !opts.page) {
       await evaluate(
-        "fetch('/game').then(function(r){return r.arrayBuffer()}).then(function(b){" +
+        "fetch('/game').then(function(r){return r." +
+          (opts.buffer ? "arrayBuffer" : "blob") +
+          "()}).then(function(b){" +
           "var c=" +
           opts.config +
           ";c.container='game';c.gameFile=b;" +

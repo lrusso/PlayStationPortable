@@ -166,55 +166,50 @@
 
             container.style.display = "none"
 
-            var filereader = new FileReader()
-            filereader.addEventListener("load", function () {
-              embedPlayStationPortable({
-                container: "game",
-                gameFile: filereader.result,
+            embedPlayStationPortable({
+              container: "game",
+              gameFile: file,
 
-                // graphics
-                renderer: "auto",
-                internalResolution: 2,
-                textureFiltering: "auto",
-                screenFilter: "linear",
-                screenStretch: true,
+              // graphics
+              renderer: "auto",
+              internalResolution: 2,
+              textureFiltering: "auto",
+              screenFilter: "linear",
+              screenStretch: true,
 
-                // sound
-                soundEnabled: true,
-                soundVolume: 100,
+              // sound
+              soundEnabled: true,
+              soundVolume: 100,
 
-                // system
-                language: "english",
-                nickname: "PPSSPP",
-                confirmButton: "cross",
+              // system
+              language: "english",
+              nickname: "PPSSPP",
+              confirmButton: "cross",
 
-                // keys
-                up: "ArrowUp",
-                down: "ArrowDown",
-                left: "ArrowLeft",
-                right: "ArrowRight",
-                cross: "KeyZ",
-                circle: "KeyX",
-                square: "KeyA",
-                triangle: "KeyS",
-                leftTrigger: "KeyQ",
-                rightTrigger: "KeyW",
-                start: "Space",
-                select: "KeyV",
-                analogUp: "KeyI",
-                analogDown: "KeyK",
-                analogLeft: "KeyJ",
-                analogRight: "KeyL",
-                analogLimiter: "ShiftRight",
+              // keys
+              up: "ArrowUp",
+              down: "ArrowDown",
+              left: "ArrowLeft",
+              right: "ArrowRight",
+              cross: "KeyZ",
+              circle: "KeyX",
+              square: "KeyA",
+              triangle: "KeyS",
+              leftTrigger: "KeyQ",
+              rightTrigger: "KeyW",
+              start: "Space",
+              select: "KeyV",
+              analogUp: "KeyI",
+              analogDown: "KeyK",
+              analogLeft: "KeyJ",
+              analogRight: "KeyL",
+              analogLimiter: "ShiftRight",
 
-                cbStarted: function cbStarted() {
-                  pleaseWait.style.display = "none"
-                  startWakeLock()
-                },
-              })
+              cbStarted: function cbStarted() {
+                pleaseWait.style.display = "none"
+                startWakeLock()
+              },
             })
-
-            filereader.readAsArrayBuffer(file)
           })
 
           document.addEventListener("keydown", function (event) {
