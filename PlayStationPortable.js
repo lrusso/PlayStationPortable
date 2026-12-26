@@ -1271,6 +1271,16 @@
     return out
   }
 
+  // The first bytes of a text, as strncpy cuts it: part of a letter may be left.
+  function utf8Cut(s, max) {
+    var bytes
+    if (/^[\u0000-\u007f]*$/.test(s)) {
+      return s.slice(0, max)
+    }
+    bytes = utf8Encode(s)
+    return bytes.length > max ? utf8Decode(bytes, 0, max) : s
+  }
+
   // The string at an address, up to its 0 (or max bytes). null if not valid.
   function Memory_GetString(a, max) {
     var start
@@ -2481,6 +2491,7 @@
       DoPadding(p, 4) // fcr0
     }
     DoArray(p, R, 1, REG_FCR31)
+    fpu_checkModes(R[REG_FCR31])
     if (s <= 3) {
       DoPadding(p, 8) // rng
     }
@@ -3412,7 +3423,7 @@
       s = s.toUpperCase()
     }
     // The text ends at the 0 of a %c.
-    return s.slice(0, 127).split("\0")[0]
+    return utf8Cut(s, 127).split("\0")[0]
   }
 
   // A printf of the emulated program. firstVarArg is the place of the first
@@ -3677,8 +3688,7 @@
   // one, and the browser may change it when it passes through a Number), so the
   // functions here take and return the bits of the floats, as int32: these are
   // the vfpu_X_bits. The ones without _bits, on Numbers, are for callers that
-  // do not care about the bits of a NaN. None looks at the rounding mode of fcr31, as a
-  // PSP: in PPSSPP it is the mode of the computer.
+  // do not care about the bits of a NaN.
   var V_Single = 1
   var V_Pair = 2
   var V_Triple = 3
@@ -4152,32 +4162,48 @@
 
   // vadd, vsub, vmul and vdiv of one lane, with the arithmetic of the computer, as
   // in PPSSPP: denormals stay, a PSP makes them zero, and so do the bits of a NaN.
-  // The rounding is always to the nearest, whatever fcr31 says.
+  // It also follows the mode of fcr31, which a PSP does not.
   function vfpu_add_bits(x, y) {
     i_s32[0] = x
     i_s32[1] = y
-    i_f32[0] = i_f32[0] + i_f32[1]
+    if (fpu_hasModes) {
+      fpu_addScratch()
+    } else {
+      i_f32[0] = i_f32[0] + i_f32[1]
+    }
     return i_s32[0]
   }
 
   function vfpu_sub_bits(x, y) {
     i_s32[0] = x
     i_s32[1] = y
-    i_f32[0] = i_f32[0] - i_f32[1]
+    if (fpu_hasModes) {
+      fpu_subScratch()
+    } else {
+      i_f32[0] = i_f32[0] - i_f32[1]
+    }
     return i_s32[0]
   }
 
   function vfpu_mul_bits(x, y) {
     i_s32[0] = x
     i_s32[1] = y
-    i_f32[0] = i_f32[0] * i_f32[1]
+    if (fpu_hasModes) {
+      fpu_mulScratch()
+    } else {
+      i_f32[0] = i_f32[0] * i_f32[1]
+    }
     return i_s32[0]
   }
 
   function vfpu_div_bits(x, y) {
     i_s32[0] = x
     i_s32[1] = y
-    i_f32[0] = i_f32[0] / i_f32[1]
+    if (fpu_hasModes) {
+      fpu_divScratch()
+    } else {
+      i_f32[0] = i_f32[0] / i_f32[1]
+    }
     return i_s32[0]
   }
 
@@ -5149,6 +5175,9 @@
   // The rounding mode and flush to zero: when these bits are 0, as they nearly
   // always are, a plain fround(a + b) is the right result.
   var FCR31_MODE_MASK = 0x01000003
+  // Some code asked for another mode (js.hasSetRounding). Nearly no game does it,
+  // and until then nothing looks at the mode where it would cost time.
+  var fpu_hasModes = false
   var FCR0_VALUE = 0x00003351
   var FLT_MIN = 1.1754943508222875e-38
 
@@ -5800,11 +5829,21 @@
     FI[(op >>> 11) & 0x1f] = R[(op >>> 16) & 0x1f]
   }
 
+  // UpdateFCR31: the first time that there is a mode, all the code is compiled
+  // again to look at it.
+  function fpu_checkModes(fcr31) {
+    if ((fcr31 & FCR31_MODE_MASK) !== 0 && !fpu_hasModes) {
+      fpu_hasModes = true
+      mips_ClearJitCache()
+    }
+  }
+
   function Int_ctc1(op) {
     var value = R[(op >>> 16) & 0x1f]
     if (((op >>> 11) & 0x1f) === 31) {
       R[REG_FCR31] = value & 0x0181ffff
       R[REG_FPCOND] = (value >>> 23) & 1
+      fpu_checkModes(value)
     }
   }
 
@@ -6132,12 +6171,13 @@
     }
   }
 
-  // The FPU. JS: PPSSPP puts the FPU of the computer in the mode of fcr31. The
-  // browser only rounds to the nearest, so the other three modes are made from
-  // that result and whether the exact one is above or below it. Flush to zero
-  // works as in a real PSP (cpu/fpu/denormal): only for results, and before
-  // rounding. The NaNs too: a new one is 0x7fc00000, and one that comes in goes
-  // out, quiet, the first operand before the second.
+  // The FPU. JS: PPSSPP puts the FPU of the computer in the mode of fcr31 (see
+  // ApplyHostRoundingMode), also for the VFPU. The browser only rounds to the
+  // nearest, so the other three modes are made from that result and whether the
+  // exact one is above or below it. Flush to zero is that of ARM64: for operands
+  // and for results, these before rounding. The NaNs are those of a PSP: a new
+  // one is 0x7fc00000, and one that comes in goes out, quiet, the first operand
+  // before the second.
   var FPU_NAN = 0x7fc00000
 
   function fpu_nan(x, y) {
@@ -6174,22 +6214,25 @@
     return i_f32[0]
   }
 
-  // a + b for any fcr31. Not for NaN.
+  // What an instruction sees of an operand: with flush to zero, a denormal is a
+  // zero with its sign.
+  function fpu_operand(x) {
+    return (R[REG_FCR31] & FCR31_FS) !== 0 && x < FLT_MIN && x > -FLT_MIN ? x * 0 : x
+  }
+
+  // a + b for any fcr31. In these, a NaN gives a NaN.
   function fpu_add(a, b, fcr31) {
-    var s = a + b
-    var r = fround(s)
     var mode = fcr31 & 3
+    var s
+    var r
     var t
     var err
-    if (
-      (fcr31 & FCR31_FS) !== 0 &&
-      s < FLT_MIN &&
-      s > -FLT_MIN &&
-      a !== 0 &&
-      b !== 0 &&
-      s !== 0
-    ) {
-      return s < 0 ? -0 : 0
+    a = fpu_operand(a)
+    b = fpu_operand(b)
+    s = a + b
+    r = fround(s)
+    if ((fcr31 & FCR31_FS) !== 0 && s < FLT_MIN && s > -FLT_MIN && s !== 0) {
+      return s * 0
     }
     if (s === 0) {
       // Rounding down, only +0 + +0 gives +0.
@@ -6209,21 +6252,25 @@
   }
 
   function fpu_mul(a, b, fcr31) {
-    var p = a * b // exact
+    var p = fpu_operand(a) * fpu_operand(b) // exact
     var r = fround(p)
     if ((fcr31 & FCR31_FS) !== 0 && p < FLT_MIN && p > -FLT_MIN) {
-      return p < 0 ? -0 : p === 0 ? p : 0
+      return p * 0
     }
     return fpu_directed(r, p > r ? 1 : p < r ? -1 : 0, fcr31 & 3)
   }
 
   function fpu_div(a, b, fcr31) {
-    var q = a / b
-    var r = fround(q)
+    var q
+    var r
     var p
     var side
+    a = fpu_operand(a)
+    b = fpu_operand(b)
+    q = a / b
+    r = fround(q)
     if ((fcr31 & FCR31_FS) !== 0 && q < FLT_MIN && q > -FLT_MIN) {
-      return q < 0 ? -0 : q === 0 ? q : 0
+      return q * 0
     }
     if (b === 0 || q === Infinity || q === -Infinity) {
       return r
@@ -6234,9 +6281,77 @@
   }
 
   function fpu_sqrt(a, fcr31) {
-    var r = fround(Math.sqrt(a))
-    var p = r * r // exact
+    var r
+    var p
+    a = fpu_operand(a)
+    r = fround(Math.sqrt(a))
+    p = r * r // exact
     return fpu_directed(r, a > p ? 1 : a < p ? -1 : 0, fcr31 & 3)
+  }
+
+  // An int32 to a float.
+  function fpu_convert(i, fcr31) {
+    var r = fround(i)
+    return fpu_directed(r, i > r ? 1 : i < r ? -1 : 0, fcr31 & 3)
+  }
+
+  // The same on i_f32[0] and i_f32[1], which leave the result in i_f32[0]. JS: a
+  // Number for an argument or a result would have to be allocated.
+  function fpu_addScratch() {
+    var fcr31 = R[REG_FCR31]
+    i_f32[0] =
+      (fcr31 & FCR31_MODE_MASK) === 0
+        ? i_f32[0] + i_f32[1]
+        : fpu_add(i_f32[0], i_f32[1], fcr31)
+  }
+
+  function fpu_subScratch() {
+    var fcr31 = R[REG_FCR31]
+    var r = i_f32[0] - i_f32[1]
+    i_f32[0] =
+      (fcr31 & FCR31_MODE_MASK) === 0 || r !== r
+        ? r
+        : fpu_add(i_f32[0], -i_f32[1], fcr31)
+  }
+
+  function fpu_mulScratch() {
+    var fcr31 = R[REG_FCR31]
+    i_f32[0] =
+      (fcr31 & FCR31_MODE_MASK) === 0
+        ? i_f32[0] * i_f32[1]
+        : fpu_mul(i_f32[0], i_f32[1], fcr31)
+  }
+
+  function fpu_divScratch() {
+    var fcr31 = R[REG_FCR31]
+    i_f32[0] =
+      (fcr31 & FCR31_MODE_MASK) === 0
+        ? i_f32[0] / i_f32[1]
+        : fpu_div(i_f32[0], i_f32[1], fcr31)
+  }
+
+  function fpu_sqrtScratch() {
+    i_f32[0] = fpu_sqrt(i_f32[0], R[REG_FCR31])
+  }
+
+  // From i_s32[0].
+  function fpu_convertScratch() {
+    i_f32[0] = fpu_convert(i_s32[0], R[REG_FCR31])
+  }
+
+  // cvt.w.s, which leaves the integer in i_s32[0].
+  function fpu_toIntScratch() {
+    var f = fpu_operand(i_f32[0])
+    var mode = R[REG_FCR31] & 3
+    i_s32[0] = SaturatedFloatToInt(
+      mode === 0
+        ? fpu_roundEven(f)
+        : mode === 1
+          ? f
+          : mode === 2
+            ? Math.ceil(f)
+            : Math.floor(f)
+    )
   }
 
   // Rounds a half to the even one.
@@ -6259,7 +6374,7 @@
   function Int_sqrts(op) {
     var fs = (op >>> 11) & 0x1f
     var fd = (op >>> 6) & 0x1f
-    var a = F[fs]
+    var a = fpu_operand(F[fs])
     if (a !== a) {
       FI[fd] = FI[fs] | 0x00400000
     } else if (a < 0) {
@@ -6292,42 +6407,33 @@
   }
 
   function Int_ceilws(op) {
-    FI[(op >>> 6) & 0x1f] = SaturatedFloatToInt(Math.ceil(F[(op >>> 11) & 0x1f]))
+    FI[(op >>> 6) & 0x1f] = SaturatedFloatToInt(
+      Math.ceil(fpu_operand(F[(op >>> 11) & 0x1f]))
+    )
   }
 
   function Int_floorws(op) {
-    FI[(op >>> 6) & 0x1f] = SaturatedFloatToInt(Math.floor(F[(op >>> 11) & 0x1f]))
+    FI[(op >>> 6) & 0x1f] = SaturatedFloatToInt(
+      Math.floor(fpu_operand(F[(op >>> 11) & 0x1f]))
+    )
   }
 
   function Int_cvtsw(op) {
-    var i = FI[(op >>> 11) & 0x1f]
-    var r = fround(i)
-    if ((R[REG_FCR31] & 3) !== 0) {
-      r = fpu_directed(r, i > r ? 1 : i < r ? -1 : 0, R[REG_FCR31] & 3)
-    }
-    F[(op >>> 6) & 0x1f] = r
+    F[(op >>> 6) & 0x1f] = fpu_convert(FI[(op >>> 11) & 0x1f], R[REG_FCR31])
   }
 
   // Follows the rounding mode, unlike the four above.
   function Int_cvtws(op) {
-    var f = F[(op >>> 11) & 0x1f]
-    var mode = R[REG_FCR31] & 3
-    FI[(op >>> 6) & 0x1f] = SaturatedFloatToInt(
-      mode === 0
-        ? fpu_roundEven(f)
-        : mode === 1
-          ? f
-          : mode === 2
-            ? Math.ceil(f)
-            : Math.floor(f)
-    )
+    i_f32[0] = F[(op >>> 11) & 0x1f]
+    fpu_toIntScratch()
+    FI[(op >>> 6) & 0x1f] = i_s32[0]
   }
 
   // Int_FPUComp: bit 0 of the condition is true for unordered, bit 1 for equal
   // and bit 2 for less.
   function Int_FPUComp(op) {
-    var a = F[(op >>> 11) & 0x1f]
-    var b = F[(op >>> 16) & 0x1f]
+    var a = fpu_operand(F[(op >>> 11) & 0x1f])
+    var b = fpu_operand(F[(op >>> 16) & 0x1f])
     var cond
     if (a !== a || b !== b) {
       cond = op & 1
@@ -6341,51 +6447,51 @@
   function Int_adds(op) {
     var fs = (op >>> 11) & 0x1f
     var ft = (op >>> 16) & 0x1f
-    var r = F[fs] + F[ft]
+    var r =
+      (R[REG_FCR31] & FCR31_MODE_MASK) === 0
+        ? F[fs] + F[ft]
+        : fpu_add(F[fs], F[ft], R[REG_FCR31])
     if (r !== r) {
       FI[(op >>> 6) & 0x1f] = fpu_nan(FI[fs], FI[ft])
     } else {
-      F[(op >>> 6) & 0x1f] =
-        (R[REG_FCR31] & FCR31_MODE_MASK) === 0
-          ? r
-          : fpu_add(F[fs], F[ft], R[REG_FCR31])
+      F[(op >>> 6) & 0x1f] = r
     }
   }
 
   function Int_subs(op) {
     var fs = (op >>> 11) & 0x1f
     var ft = (op >>> 16) & 0x1f
-    var r = F[fs] - F[ft]
+    var r =
+      (R[REG_FCR31] & FCR31_MODE_MASK) === 0
+        ? F[fs] - F[ft]
+        : fpu_add(F[fs], -F[ft], R[REG_FCR31])
     if (r !== r) {
       FI[(op >>> 6) & 0x1f] = fpu_nan(FI[fs], FI[ft])
     } else {
-      F[(op >>> 6) & 0x1f] =
-        (R[REG_FCR31] & FCR31_MODE_MASK) === 0
-          ? r
-          : fpu_add(F[fs], -F[ft], R[REG_FCR31])
+      F[(op >>> 6) & 0x1f] = r
     }
   }
 
   function Int_muls(op) {
     var fs = (op >>> 11) & 0x1f
     var ft = (op >>> 16) & 0x1f
-    var r = F[fs] * F[ft]
+    var r =
+      (R[REG_FCR31] & FCR31_MODE_MASK) === 0
+        ? F[fs] * F[ft]
+        : fpu_mul(F[fs], F[ft], R[REG_FCR31])
     if (r !== r) {
       FI[(op >>> 6) & 0x1f] = fpu_nan(FI[fs], FI[ft])
     } else {
-      F[(op >>> 6) & 0x1f] =
-        (R[REG_FCR31] & FCR31_MODE_MASK) === 0
-          ? r
-          : fpu_mul(F[fs], F[ft], R[REG_FCR31])
+      F[(op >>> 6) & 0x1f] = r
     }
   }
 
   function Int_divs(op) {
     var fs = (op >>> 11) & 0x1f
     var ft = (op >>> 16) & 0x1f
-    var a = F[fs]
-    var b = F[ft]
-    var r = a / b
+    var a = fpu_operand(F[fs])
+    var b = fpu_operand(F[ft])
+    var r
     // The only exception of the FPU that is done: division by zero, for a
     // finite number. The trap is on in the threads of the PSP (fcr31 is
     // 0x00000e00), but games divide by zero all the time, so it is never taken.
@@ -6397,11 +6503,11 @@
       }
     }
     R[REG_FCR31] = fcr31
+    r = (fcr31 & FCR31_MODE_MASK) === 0 ? a / b : fpu_div(a, b, fcr31)
     if (r !== r) {
       FI[(op >>> 6) & 0x1f] = fpu_nan(FI[fs], FI[ft])
     } else {
-      F[(op >>> 6) & 0x1f] =
-        (fcr31 & FCR31_MODE_MASK) === 0 ? r : fpu_div(a, b, fcr31)
+      F[(op >>> 6) & 0x1f] = r
     }
   }
 
@@ -7417,11 +7523,18 @@
     if ((v & 0x7fffffff) > 0x7f800000) {
       return v
     }
-    return v >= FLOAT_ONE ? FLOAT_ONE : v <= 0 ? 0 : v
+    return v >= FLOAT_ONE
+      ? FLOAT_ONE
+      : v <= 0 || (v < 0x00800000 && (R[REG_FCR31] & FCR31_FS) !== 0)
+        ? 0
+        : v
   }
 
   function vfpu_sat1(v) {
     var mag = v & 0x7fffffff
+    if (mag < 0x00800000 && (R[REG_FCR31] & FCR31_FS) !== 0) {
+      return v & 0x80000000
+    }
     if (mag > 0x7f800000 || mag < FLOAT_ONE) {
       return v
     }
@@ -8021,7 +8134,7 @@
     ApplySwizzleS(vi_s, 0, n)
     for (i = 0; i < n; i++) {
       i_s32[0] = vi_s[i]
-      sv = i_f32[0] * mult
+      sv = fpu_operand(i_f32[0]) * mult
       if (mode === 0) {
         sv = fpu_roundEven(sv)
       } else if (mode === 2) {
@@ -8043,7 +8156,7 @@
     ReadVector(vi_s, 0, n, (op >> 8) & 0x7f)
     ApplySwizzleS(vi_s, 0, n)
     for (i = 0; i < n; i++) {
-      i_f32[0] = vi_s[i] * mult
+      i_f32[0] = fpu_convert(vi_s[i], R[REG_FCR31]) * mult
       vi_d[i] = i_s32[0]
     }
     ApplyPrefixD(vi_d, 0, n)
@@ -8635,6 +8748,21 @@
     ApplySwizzleT(vi_t, 0, n)
   }
 
+  // The comparisons see the denormals as zeros with flush to zero.
+  function vfpu_flushST(n) {
+    var i
+    if ((R[REG_FCR31] & FCR31_FS) !== 0) {
+      for (i = 0; i < n; i++) {
+        if ((vi_s[i] & 0x7f800000) === 0) {
+          vi_s[i] &= 0x80000000
+        }
+        if ((vi_t[i] & 0x7f800000) === 0) {
+          vi_t[i] &= 0x80000000
+        }
+      }
+    }
+  }
+
   function Int_Vcmp(op) {
     var n = GetVecSize(op)
     var cc = 0
@@ -8645,6 +8773,7 @@
     var ordered
     var c
     vfpu_readST(op, n)
+    vfpu_flushST(n)
     for (i = 0; i < n; i++) {
       a = vfpu_order(vi_s[i])
       switch (op & 7) {
@@ -8743,6 +8872,7 @@
     var n = GetVecSize(op)
     var i
     vfpu_readST(op, n)
+    vfpu_flushST(n)
     for (i = 0; i < n; i++) {
       vi_d[i] =
         (vi_s[i] & 0x7fffffff) <= 0x7f800000 &&
@@ -9098,7 +9228,15 @@
       ["ab", Math.abs],
       ["SYS", jit_syscall],
       ["PFX", jit_finishPrefix],
-      ["GEN", jit_generalize],
+      ["MODE", jit_changeMode],
+      ["MODES", jit_checkModes],
+      ["FA", fpu_addScratch],
+      ["FS", fpu_subScratch],
+      ["FM", fpu_mulScratch],
+      ["FD", fpu_divScratch],
+      ["FQ", fpu_sqrtScratch],
+      ["FC", fpu_convertScratch],
+      ["FW", fpu_toIntScratch],
       ["END", jit_finishSlice],
       ["J", jit_jump],
       ["G", null], // jit_funcs
@@ -9206,11 +9344,12 @@
   }
 
   // Compares the code of a stale region with the memory. If it is still the same
-  // the region is good again, if not it is dropped.
+  // the region is good again, if not it is dropped. Also if it does not look at
+  // the mode of the FPU and now it has to.
   function jit_revive(id) {
     var region = jit_regions[id]
     var at = (region.pc - RAM_START) >> 2
-    if (!jit_codeIsSame(region)) {
+    if (region.hasModes !== fpu_hasModes || !jit_codeIsSame(region)) {
       jit_regions[id] = null
       jit_blockAt[at] = 0
       return
@@ -9325,13 +9464,32 @@
 
   // The float arithmetic of a region is for the usual mode of the FPU: to the
   // nearest and without flush to zero. The first time that it runs in another
-  // mode, it is compiled again with the functions of the interpreter, which look
-  // at fcr31.
-  function jit_generalize(id) {
+  // mode it is compiled again: with flush to zero if that is all, and if it has to
+  // change once more, with functions that look at fcr31.
+  var JIT_MODE_USUAL = 0
+  var JIT_MODE_FLUSH = 1
+  var JIT_MODE_ANY = 2
+
+  function jit_changeMode(id) {
     var region = jit_regions[id]
-    region.general = true
+    region.mode =
+      region.mode === JIT_MODE_USUAL && (R[REG_FCR31] & FCR31_MODE_MASK) === FCR31_FS
+        ? JIT_MODE_FLUSH
+        : JIT_MODE_ANY
     jit_compile([region])
     return region.pc
+  }
+
+  // The end of a region with a ctc1, while no code looks at the mode. If there is
+  // one now, the regions that wait for this one have to be left.
+  function jit_checkModes(pc) {
+    if ((R[REG_FCR31] & FCR31_MODE_MASK) === 0) {
+      return pc
+    }
+    R[REG_PC] = pc
+    fpu_checkModes(R[REG_FCR31])
+    jit_unwind = true
+    return pc | 1
   }
 
   // The flags of a division in fcr31, as in Int_divs.
@@ -9508,7 +9666,8 @@
     var region = {
       id: jit_regions.length,
       pc: pc,
-      general: false, // follows the mode of the FPU
+      mode: JIT_MODE_USUAL, // of the FPU
+      hasModes: false, // fpu_hasModes when it was compiled
       stale: false,
       code: null,
       instructions: 0,
@@ -10327,6 +10486,7 @@
   // that nothing used.
   var jit_out = []
   var jit_modeChecks = [] // where they go in jit_out
+  var jit_normal = null // the floats that can not be denormals with flush to zero
   var jit_unused = {}
   var jit_temps = []
   var jit_region = null
@@ -11317,6 +11477,62 @@
     return t
   }
 
+  // For the instructions that depend on the mode of the FPU: the one that the
+  // region is compiled for.
+  function jit_mode() {
+    if (!fpu_hasModes) {
+      return JIT_MODE_USUAL
+    }
+    jit_region.float = true
+    return jit_region.mode
+  }
+
+  // An operand, as in fpu_operand.
+  function jit_operand(a) {
+    var mode = jit_mode()
+    if (mode === JIT_MODE_USUAL || jit_normal[a]) {
+      return a
+    }
+    return jit_newFloat(
+      (mode === JIT_MODE_FLUSH ? "" : "(R[35]&16777216)!==0&&") +
+        (a + "<" + FLT_MIN + "&&" + a + ">-" + FLT_MIN + "?" + a + "*0:" + a)
+    ).f
+  }
+
+  // a and b with a sign: + - * or /
+  function jit_math(a, sign, b) {
+    var mode = jit_mode()
+    var v
+    var t
+    if (mode === JIT_MODE_USUAL) {
+      return jit_newFloat("fr(" + a + sign + b + ")")
+    }
+    if (mode === JIT_MODE_ANY) {
+      jit_emit("F0[0]=" + a + ";F0[1]=" + b + ";" + jit_mathNames[sign] + "();")
+      return jit_newFloat("F0[0]")
+    }
+    a = jit_operand(a)
+    b = jit_operand(b)
+    t = jit_temp("t")
+    jit_emit(t + "=" + a + sign + b + ";")
+    v = jit_newFloat(
+      t + "<" + FLT_MIN + "&&" + t + ">-" + FLT_MIN + "?" + t + "*0:fr(" + t + ")"
+    )
+    jit_normal[v.f] = true
+    return v
+  }
+
+  var jit_mathNames = { "+": "FA", "-": "FS", "*": "FM", "/": "FD" }
+
+  // An integer, divided by a power of two.
+  function jit_fromInt(x, scale) {
+    if (jit_mode() !== JIT_MODE_ANY) {
+      return jit_newFloat("fr(" + x + (scale === 1 ? "" : "*" + scale) + ")")
+    }
+    jit_emit("I0[0]=" + x + ";FC();")
+    return jit_newFloat("F0[0]" + (scale === 1 ? "" : "*" + scale))
+  }
+
   function jit_opCop1(op, rs, rt) {
     var fs = (op >>> 11) & 31
     var fd = (op >>> 6) & 31
@@ -11357,12 +11573,7 @@
       case 16:
         break
       case 20: // cvt.s.w
-        if (jit_region.general) {
-          jit_fallback(op)
-          return
-        }
-        jit_region.float = true
-        jit_write(fd, jit_newFloat("fr(" + jit_i(jit_read(fs)) + ")"))
+        jit_write(fd, jit_fromInt(jit_i(jit_read(fs)), 1))
         return
       default:
         jit_fallback(op)
@@ -11370,46 +11581,38 @@
     }
     switch (op & 63) {
       case 0: // add.s
+        a = jit_f(jit_read(fs))
+        b = jit_f(jit_read(rt))
+        jit_write(fd, jit_math(a, "+", b))
+        return
       case 1: // sub.s
+        a = jit_f(jit_read(fs))
+        b = jit_f(jit_read(rt))
+        jit_write(fd, jit_math(a, "-", b))
+        return
       case 2: // mul.s
-      case 3: // div.s
-      case 4: // sqrt.s
-      case 36: // cvt.w.s
-        if (jit_region.general) {
-          jit_fallback(op)
-          return
-        }
-        jit_region.float = true
-        break
-    }
-    switch (op & 63) {
-      case 0:
         a = jit_f(jit_read(fs))
         b = jit_f(jit_read(rt))
-        jit_write(fd, jit_newFloat("fr(" + a + "+" + b + ")"))
-        return
-      case 1:
-        a = jit_f(jit_read(fs))
-        b = jit_f(jit_read(rt))
-        jit_write(fd, jit_newFloat("fr(" + a + "-" + b + ")"))
-        return
-      case 2:
-        a = jit_f(jit_read(fs))
-        b = jit_f(jit_read(rt))
-        v = jit_newFloat("fr(" + a + "*" + b + ")")
+        v = jit_math(a, "*", b)
         jit_checkNaN(v)
         jit_write(fd, v)
         return
-      case 3:
-        a = jit_f(jit_read(fs))
-        b = jit_f(jit_read(rt))
-        v = jit_newFloat("fr(" + a + "/" + b + ")")
+      case 3: // div.s
+        a = jit_operand(jit_f(jit_read(fs)))
+        b = jit_operand(jit_f(jit_read(rt)))
+        v = jit_math(a, "/", b)
         jit_checkNaN(v)
         jit_emit("if(" + b + "===0||(R[35]&32768)!==0)DIV0(" + a + "," + b + ");")
         jit_write(fd, v)
         return
-      case 4:
-        v = jit_newFloat("fr(sq(" + jit_f(jit_read(fs)) + "))")
+      case 4: // sqrt.s
+        a = jit_f(jit_read(fs))
+        if (jit_mode() === JIT_MODE_ANY) {
+          jit_emit("F0[0]=" + a + ";FQ();")
+          v = jit_newFloat("F0[0]")
+        } else {
+          v = jit_newFloat("fr(sq(" + jit_operand(a) + "))")
+        }
         jit_checkNaN(v)
         jit_write(fd, v)
         return
@@ -11424,7 +11627,13 @@
         return
       case 12: // round.w.s
       case 36: // cvt.w.s
-        a = jit_roundEven(jit_f(jit_read(fs)))
+        a = jit_f(jit_read(fs))
+        if ((op & 63) === 36 && jit_mode() === JIT_MODE_ANY) {
+          jit_emit("F0[0]=" + a + ";FW();")
+          jit_write(fd, jit_newBits("I0[0]"))
+          return
+        }
+        a = jit_roundEven(a)
         jit_write(fd, jit_newBits(jit_saturate(a)))
         return
       case 13: // trunc.w.s
@@ -11433,8 +11642,8 @@
         return
       case 14: // ceil.w.s
       case 15: // floor.w.s
+        b = jit_operand(jit_f(jit_read(fs)))
         a = jit_temp("t")
-        b = jit_f(jit_read(fs))
         jit_emit(a + "=" + ((op & 1) !== 0 ? "fl(" : "ce(") + b + ");")
         jit_write(fd, jit_newBits(jit_saturate(a)))
         return
@@ -11488,8 +11697,8 @@
       jit_emit("fc=0;")
       return
     }
-    a = jit_f(jit_read(fs))
-    b = jit_f(jit_read(ft))
+    a = jit_operand(jit_f(jit_read(fs)))
+    b = jit_operand(jit_f(jit_read(ft)))
     switch (op & 7) {
       case 1: // un
         text = "(" + a + "!==" + a + "||" + b + "!==" + b + ")"
@@ -11875,7 +12084,16 @@
         )
         break
       case JIT_END_STOP:
-        jit_exit(node, String(node.a))
+        if (
+          !fpu_hasModes &&
+          node.ops.length !== 0 &&
+          jit_changesMode(node.ops[node.ops.length - 1])
+        ) {
+          jit_storeRegisters(node.modOut, node.modOut2)
+          jit_emit("D[0]=d;return MODES(" + node.a + ")")
+        } else {
+          jit_exit(node, String(node.a))
+        }
         break
     }
   }
@@ -11927,6 +12145,7 @@
   // the interpreter that it needs.
   function jit_translate(region, calls) {
     var graph = jit_collect(region.pc)
+    var source
     var entry
     var first
     var second
@@ -11941,11 +12160,13 @@
     region.entry = graph.entry
     region.list = graph.list
     region.float = false
+    region.hasModes = fpu_hasModes
     jit_analyze(region)
     jit_flow(region)
     jit_measure(region.order)
     jit_out = [""]
     jit_modeChecks = []
+    jit_normal = { 1: region.mode === JIT_MODE_FLUSH }
     jit_unused = {}
     jit_temps = []
     jit_region = region
@@ -11970,10 +12191,12 @@
       ")return END(" +
       region.pc +
       ");"
-    if (region.float) {
-      text = text + ("if((R[35]&16777219)!==0)return GEN(" + region.id + ");")
+    if (region.float && region.mode !== JIT_MODE_ANY) {
+      source =
+        "(R[35]&16777219)!==" + (region.mode === JIT_MODE_FLUSH ? 16777216 : 0)
+      text = text + ("if(" + source + ")return MODE(" + region.id + ");")
       for (i = 0; i < jit_modeChecks.length; i++) {
-        jit_out[jit_modeChecks[i]] = "||(R[35]&16777219)!==0"
+        jit_out[jit_modeChecks[i]] = "||" + source
       }
     }
     list = jit_modeChecks.length !== 0 ? ["p=0"] : []
@@ -12666,7 +12889,7 @@
     if (mode !== 1 && mode !== 3) {
       return v
     }
-    x = jit_f(v)
+    x = jit_operand(jit_f(v))
     return jit_newFloat(
       mode === 1
         ? x + ">0?" + x + "<1?" + x + ":1:" + x + "!==" + x + "?" + x + ":0"
@@ -12912,7 +13135,7 @@
       return false
     }
     for (i = 0; i < n; i++) {
-      values.push(jit_newFloat("fr(" + jit_f(a[i]) + sign + jit_f(b[i]) + ")"))
+      values.push(jit_math(jit_f(a[i]), sign, jit_f(b[i])))
     }
     jit_destination(n, vd, values, jit_state.d)
     return true
@@ -13023,7 +13246,7 @@
         }
         b = jit_f(jit_read(32 + voffset[vt]))
         for (i = 0; i < n; i++) {
-          values.push(jit_newFloat("fr(" + jit_f(a[i]) + "*" + b + ")"))
+          values.push(jit_math(jit_f(a[i]), "*", b))
         }
         jit_destination(n, vd, values, jit_state.d)
         return true
@@ -13034,11 +13257,7 @@
         a = jit_source(3, vs, 0xe4)
         b = jit_source(3, vt, 0xe4)
         for (i = 0; i < 3; i++) {
-          values.push(
-            jit_newFloat(
-              "fr(" + jit_f(a[(i + 1) % 3]) + "*" + jit_f(b[(i + 2) % 3]) + ")"
-            )
-          )
+          values.push(jit_math(jit_f(a[(i + 1) % 3]), "*", jit_f(b[(i + 2) % 3])))
         }
         jit_destination(3, vd, values, jit_state.d)
         return true
@@ -13095,11 +13314,9 @@
       case 6: // vsge
       case 7: // vslt
         for (i = 0; i < n; i++) {
-          values.push(
-            jit_newFloat(
-              jit_f(a[i]) + (sub === 6 ? ">=" : "<") + jit_f(b[i]) + "?1:0"
-            )
-          )
+          x = jit_operand(jit_f(a[i]))
+          y = jit_operand(jit_f(b[i]))
+          values.push(jit_newFloat(x + (sub === 6 ? ">=" : "<") + y + "?1:0"))
         }
         jit_destination(n, vd, values, jit_state.d & 0xf00)
         return true
@@ -13123,10 +13340,10 @@
           c = "true"
           break
         case 8: // EZ
-          c = jit_f(a[i]) + "===0"
+          c = jit_operand(jit_f(a[i])) + "===0"
           break
         case 12: // NZ
-          c = jit_f(a[i]) + "!==0"
+          c = jit_operand(jit_f(a[i])) + "!==0"
           break
         case 9: // EN
         case 13: // NN
@@ -13152,10 +13369,11 @@
             "2139095040"
           break
         default:
+          x = jit_operand(jit_f(a[i]))
           c =
-            jit_f(a[i]) +
+            x +
             ["", "===", "<", "<=", "", "!==", ">=", ">"][condition] +
-            jit_f(b[i])
+            jit_operand(jit_f(b[i]))
       }
       if (n === 1) {
         // Any and all are the same thing.
@@ -13190,6 +13408,7 @@
     var values = []
     var a = null
     var x
+    var y
     var i
     if (type === 0) {
       return jit_vv2op(n, vd, vs, kind)
@@ -13221,17 +13440,19 @@
     for (i = 0; i < n; i++) {
       if (type === 20) {
         // vi2f
-        values.push(
-          jit_newFloat("fr(" + jit_i(a[i]) + "*" + Math.pow(2, -kind) + ")")
-        )
+        values.push(jit_fromInt(jit_i(a[i]), Math.pow(2, -kind)))
       } else {
         // vf2in, vf2iz, vf2iu, vf2id
+        y = jit_f(a[i])
+        if (type >= 18) {
+          y = jit_operand(y)
+        }
         x = jit_temp("t")
         jit_emit(
           x +
             "=" +
             (type === 18 ? "ce(" : type === 19 ? "fl(" : "(") +
-            jit_f(a[i]) +
+            y +
             "*" +
             Math.pow(2, kind) +
             ");"
@@ -13494,19 +13715,17 @@
           other = kind === 2 ? i ^ 1 : i ^ 2
           minus = other < i
           values.push(
-            jit_newFloat(
-              "fr(" +
-                jit_f(a[minus ? other : i]) +
-                (minus ? "-" : "+") +
-                jit_f(a[minus ? i : other]) +
-                ")"
+            jit_math(
+              jit_f(a[minus ? other : i]),
+              minus ? "-" : "+",
+              jit_f(a[minus ? i : other])
             )
           )
         }
         break
       case 4: // vocp
         for (i = 0; i < n; i++) {
-          values.push(jit_newFloat("fr(1-" + jit_f(a[i]) + ")"))
+          values.push(jit_math("1", "-", jit_f(a[i])))
         }
         break
       case 5: // vsocp
@@ -13514,7 +13733,7 @@
           return false
         }
         for (i = 0; i < n; i++) {
-          values.push(jit_saturateLane(jit_newFloat("fr(1-" + jit_f(a[i]) + ")"), 1))
+          values.push(jit_saturateLane(jit_math("1", "-", jit_f(a[i])), 1))
           values.push(jit_saturateLane(a[i], 1))
         }
         jit_destination(n * 2, vd, values, jit_state.d & 0xf00)
@@ -13609,7 +13828,7 @@
         if ((i & 3) < n) {
           values[i] = jit_read(32 + VFPU_MREGS[s + i])
           if (scale !== null) {
-            values[i] = jit_newFloat("fr(" + jit_f(values[i]) + "*" + scale + ")")
+            values[i] = jit_math(jit_f(values[i]), "*", scale)
           }
         }
       }
@@ -20163,6 +20382,7 @@
           (p.bytes[p.pos - 1] << 24)
         regs[REG_FCR31] = regs[REG_FPCOND]
       }
+      fpu_checkModes(regs[REG_FCR31])
       if (s <= 4) {
         hi = regs[REG_HI]
         regs[REG_HI] = regs[REG_LO]
@@ -21716,7 +21936,7 @@
     attr,
     stackAllocator
   ) {
-    var t = new PSPThread(name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH))
+    var t = new PSPThread(utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH))
     var id = kernelObjects.Create(t)
 
     threadqueue.push(id)
@@ -21942,7 +22162,15 @@
       (currentThreadPtr !== null &&
         (currentThreadPtr.nt.attr & PSP_THREAD_ATTR_KERNEL) !== 0)
     var busyCycles = { value: 0 }
-    var retval = __KernelCreateThread(
+    var retval
+    var i
+    for (i = 0; threadName !== null && i < 4; i++) {
+      // The check of __KernelCreateThread also sees what is after a shorter name.
+      if (Memory_Read_U8(R[MIPS_REG_A0] + i) >= 0xf0) {
+        threadName = "badThreadName"
+      }
+    }
+    retval = __KernelCreateThread(
       threadName,
       module,
       entry,
@@ -22789,7 +23017,7 @@
     if ((entrypoint & 0xf0000000) !== 0) {
       return SCE_KERNEL_ERROR_ILLEGAL_ADDR
     }
-    cb = new PSPCallback(name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH))
+    cb = new PSPCallback(utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH))
     id = kernelObjects.Create(cb)
     cb.nc.entrypoint = entrypoint
     cb.nc.threadId = __KernelGetCurThread()
@@ -23957,7 +24185,7 @@
       return SCE_KERNEL_ERROR_ILLEGAL_MASK
     }
 
-    teh = new ThreadEventHandler(name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH))
+    teh = new ThreadEventHandler(utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH))
     teh.threadID = threadID
     teh.mask = mask
     teh.handlerPtr = handlerPtr
@@ -25567,7 +25795,7 @@
 
   function PSPSemaphore(name, attr, initVal, maxVal) {
     this.type = SCE_KERNEL_TMID_Semaphore
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.attr = attr
     this.initCount = initVal
     this.currentCount = initVal
@@ -25898,7 +26126,7 @@
 
   function EventFlag(name, attr, initPattern) {
     this.type = SCE_KERNEL_TMID_EventFlag
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.attr = attr
     this.initPattern = initPattern | 0
     this.currentPattern = initPattern | 0
@@ -26380,7 +26608,7 @@
 
   function PSPMutex(name, attr, initialCount) {
     this.type = SCE_KERNEL_TMID_Mutex
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.attr = attr
     this.initialCount = initialCount
     this.lockLevel = 0
@@ -26415,7 +26643,7 @@
 
   function LwMutex(name, attr, workarea, initialCount) {
     this.type = SCE_KERNEL_TMID_LwMutex
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.attr = attr
     this.workarea = workarea
     this.initialCount = initialCount
@@ -27316,7 +27544,7 @@
   }
 
   BlockAllocator_Block.prototype.SetAllocated = function (tag) {
-    this.tag = typeof tag === "string" ? tag.slice(0, 31) : "---"
+    this.tag = typeof tag === "string" ? utf8Cut(tag, 31) : "---"
   }
 
   BlockAllocator.prototype.Init = function (rangeStart, rangeSize, suballoc) {
@@ -27806,7 +28034,7 @@
   // FPL - Fixed Length Dynamic Memory Pool - every item has the same length
   function FPL(name, attr, blocksize, numBlocks) {
     this.type = SCE_KERNEL_TMID_Fpl
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.attr = attr
     this.blocksize = blocksize
     this.numBlocks = numBlocks
@@ -28066,7 +28294,7 @@
   // makes it each time.
   function VPL(name, attr, poolSize) {
     this.type = SCE_KERNEL_TMID_Vpl
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.attr = attr
     this.poolSize = poolSize
     this.freeSize = poolSize
@@ -28554,7 +28782,7 @@
   // Its address is -1 when it could not be allocated.
   function PartitionMemoryBlock(alloc, name, size, type, alignment) {
     this.type = PPSSPP_KERNEL_TMID_PMB
-    this.name = name.slice(0, 31)
+    this.name = utf8Cut(name, 31)
     this.alloc = alloc
     this.address = -1
     if (size === 0) {
@@ -29260,7 +29488,7 @@
 
   function TLSPL(name, attr, index, blockSize, count) {
     this.type = SCE_KERNEL_TMID_Tlspl
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.attr = attr
     this.index = index
     this.blockSize = blockSize
@@ -30251,7 +30479,7 @@
 
   function Mbx(name, attr) {
     this.type = SCE_KERNEL_TMID_Mbox
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.attr = attr
     this.numWaitThreads = 0
     this.numMessages = 0
@@ -30791,7 +31019,7 @@
 
   function MsgPipe(name, attr, size, buffer) {
     this.type = SCE_KERNEL_TMID_Mpipe
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.attr = attr
     this.bufSize = size
     this.freeSize = size
@@ -32139,7 +32367,7 @@
   // The 64-bit times are Numbers taken as signed: -1 is the highest u64.
   function VTimer(name) {
     this.type = SCE_KERNEL_TMID_VTimer
-    this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+    this.name = utf8Cut(name, KERNELOBJECT_MAX_NAME_LENGTH)
     this.active = 0
     this.base = 0
     this.current = 0
@@ -33549,10 +33777,16 @@
     return addr >= PSP_GetUserMemoryBase() && addr < PSP_GetUserMemoryEnd()
   }
 
+  // The names of the libraries of the imports have 31 bytes at most.
   function FindRedirect(redirects, library, nid) {
     var i
     for (i = 0; i < redirects.length; i++) {
-      if (redirects[i].nid === nid && redirects[i].library === library) {
+      if (
+        redirects[i].nid === nid &&
+        (redirects[i].library === library ||
+          utf8Cut(redirects[i].library, KERNELOBJECT_MAX_NAME_LENGTH) ===
+            utf8Cut(library, KERNELOBJECT_MAX_NAME_LENGTH))
+      ) {
         return redirects[i]
       }
     }
@@ -33713,7 +33947,7 @@
       o = o + 1
     }
     return o < end
-      ? Memory_GetString(addr).slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
+      ? utf8Cut(Memory_GetString(addr), KERNELOBJECT_MAX_NAME_LENGTH)
       : null
   }
 
@@ -33898,7 +34132,7 @@
     var addr
     var i
     module.isFake = true
-    module_setName(module, name.slice(0, 27))
+    module_setName(module, utf8Cut(name, 27))
     nm.entry_addr = 0xffffffff
     nm.gp_value = 0xffffffff
     for (i = 0; i < 4; i++) {
@@ -34064,7 +34298,7 @@
       nm.segmentaddr[i] = nm.segmentsize[i] ? reader.GetSegmentVaddr(i) : 0
     }
     nm.gp_value = Memory_Read_U32(modinfo + 32) >>> 0
-    module_setName(module, modInfoName.slice(0, 27))
+    module_setName(module, utf8Cut(modInfoName, 27))
 
     section = reader.GetSectionByName(".text")
     if (section !== -1) {
@@ -43452,11 +43686,17 @@
     return isWritable ? 436 : 292 // 0664, 0444
   }
 
+  // By the bytes of the names, as strcasecmp: with letters after 0xd7ff the order
+  // of the characters is another one.
   function fs_compareNames(a, b) {
     var x = toLowerASCII(a.name)
     var y = toLowerASCII(b.name)
     if (a.isDirectory !== b.isDirectory) {
       return a.isDirectory ? -1 : 1
+    }
+    if (/[\ud800-\uffff]/.test(x + y)) {
+      x = String.fromCharCode.apply(null, utf8Encode(x))
+      y = String.fromCharCode.apply(null, utf8Encode(y))
     }
     return x < y ? -1 : x > y ? 1 : 0
   }
@@ -43857,7 +44097,7 @@
         if (endsWithNoCase(path, "SAVEDATA")) {
           // Don't let it see savedata from other games.
           gameID = g_paramSFO.GetDiscID()
-          return name.length > 2 && !startsWithNoCase(name, gameID)
+          return utf8Encode(name).length > 2 && !startsWithNoCase(name, gameID)
         }
         // The game scans these folders on startup which can take time.
         return /^(GAME|TEXTURES|PPSSPP_STATE|PLUGINS|SYSTEM|Cheats)$/.test(node.name)
@@ -45495,7 +45735,7 @@
       return null
     }
     sizePos = filename.indexOf("_size")
-    if (sizePos < 0 || filename.length >= 32) {
+    if (sizePos < 0 || utf8Encode(filename).length >= 32) {
       return null
     }
     start = parseInt(filename.substr(8), 16)
@@ -49150,13 +49390,16 @@
     return sceIoChstat(path, args[1], args[2])
   }
 
-  // Case-insensitive, like FAT. Only * and ?.
+  // Case-insensitive, like FAT. Only * and ?, which is one byte.
   function FatPatternMatch(pattern, name) {
-    var source = pattern
+    var source = String.fromCharCode
+      .apply(null, utf8Encode(toLowerASCII(pattern)))
       .replace(/[\\\^$.|+()\[\]{}]/g, "\\$&")
       .replace(/\*+/g, "[\\s\\S]*")
       .replace(/\?/g, "[\\s\\S]")
-    return new RegExp("^" + source + "$", "i").test(name)
+    return new RegExp("^" + source + "$").test(
+      String.fromCharCode.apply(null, utf8Encode(toLowerASCII(name)))
+    )
   }
 
   // The memory stick FAT driver's directory search, which the VSH's media
@@ -49195,10 +49438,40 @@
     return kernelObjects.Create(dir)
   }
 
+  // ConvertUTF8ToUCS2: the characters of more than 16 bits are left out, and what is
+  // not UTF-8 gives what u8_nextchar makes of it.
+  var UTF8_OFFSETS = [0, 0x3080, 0xe2080, 0x3c82080, 0xfa082080, 0x82082080]
+
+  function ConvertUTF8ToUCS2(str) {
+    var bytes = utf8Encode(str)
+    var out = []
+    var i = 0
+    var c
+    var n
+    while (i < bytes.length) {
+      c = 0
+      n = 0
+      do {
+        c = ((c << 6) + bytes[i]) | 0
+        i = i + 1
+        n = n + 1
+      } while (n < 6 && i < bytes.length && (bytes[i] & 0xc0) === 0x80)
+      c = (c - UTF8_OFFSETS[n - 1]) >>> 0
+      if (c === 0) {
+        break
+      }
+      if (c < 0xd800 || (c > 0xdfff && c < 0x10000)) {
+        out.push(c)
+      }
+    }
+    return out
+  }
+
   function WriteGuestUTF16(addr, str, maxChars) {
+    var codes = ConvertUTF8ToUCS2(str)
     var i
-    for (i = 0; i < str.length && i < maxChars - 1; i++) {
-      io_write16(str.charCodeAt(i), addr + i * 2)
+    for (i = 0; i < codes.length && i < maxChars - 1; i++) {
+      io_write16(codes[i], addr + i * 2)
     }
     io_write16(0, addr + i * 2)
   }
@@ -140432,9 +140705,10 @@
 
   // strncpy(dest, name, 27)
   function reg_writeName(dest, name) {
+    var bytes = utf8Encode(name)
     var i
     for (i = 0; i < 27; i++) {
-      Memory_Write_U8(i < name.length ? name.charCodeAt(i) : 0, dest + i)
+      Memory_Write_U8(i < bytes.length ? bytes[i] : 0, dest + i)
     }
   }
 
@@ -142110,6 +142384,7 @@
   var embed_saving = false // a state was asked for
   var embed_save = null // the one that is being compressed
   var embed_loading = null // the state to load
+  var embed_askedAt = 0 // when the user was asked for a file
   var embed_notice = 0 // the timer of the message
 
   function embed_isWhole(v, min, max) {
@@ -142611,9 +142886,15 @@
   // a game that crashed.
   function uploadSavegamePlayStationPortable() {
     var input
+    var now = Date.now()
     if (!core_booted || coreState === CORE_POWERDOWN) {
       return
     }
+    // The browser would show a second dialog when the first one is closed.
+    if (now >= embed_askedAt && now - embed_askedAt < 1000) {
+      return
+    }
+    embed_askedAt = now
     input = document.createElement("input")
     input.type = "file"
     input.accept = ".ppst"
