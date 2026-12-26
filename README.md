@@ -8,7 +8,7 @@ A PlayStation Portable emulator designed for running in pure JavaScript pre-ECMA
 
 ## How to use it:
 
-An example of loading a local file can be found [here](https://github.com/lrusso/PlayStationPortable/blob/main/PlayStationPortable.htm#L163-L211).
+An example of loading a local file can be found [here](https://github.com/lrusso/PlayStationPortable/blob/main/PlayStationPortable.htm#L169-L217).
 
 ```js
 embedPlayStationPortable({
@@ -51,7 +51,7 @@ embedPlayStationPortable({
 | :------------------- | :---------: | :------: | :-----------: | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | container            |   string    |   yes    |       –       | Target element ID.                                                                                                                                          |
 | gameFile             | ArrayBuffer |   yes    |       –       | The game.                                                                                                                                                   |
-| savegameFile         | ArrayBuffer |    no    |       –       | Saves to start with (the ZIP of `downloadSavegamePlayStationPortable`).                                                                                     |
+| savegameFile         | ArrayBuffer |    no    |       –       | State to start with (the file of `downloadSavegamePlayStationPortable`).                                                                                    |
 | fonts                |   object    |    no    |       –       | Fonts of a real PSP, `{ "jpn0.pgf": ArrayBuffer }`, in the place of the free ones that the emulator has.                                                    |
 | renderer             |   string    |    no    |    `auto`     | `auto`, `webgl2` or `webgl1`.                                                                                                                               |
 | internalResolution   |   number    |    no    |       1       | Times 480x272, from 1 to 8.                                                                                                                                 |
@@ -101,10 +101,15 @@ embedPlayStationPortable({
 
 | Action          | macOS Shortcut | Windows Shortcut | Safari Shortcut |
 | :-------------- | :------------: | :--------------: | :-------------: |
-| Download saves  |  Command + 1   |     Ctrl + 1     |    Ctrl + 1     |
-| Upload saves    |  Command + 2   |     Ctrl + 2     |    Ctrl + 2     |
+| Save state      |  Command + 1   |     Ctrl + 1     |    Ctrl + 1     |
+| Load state      |  Command + 2   |     Ctrl + 2     |    Ctrl + 2     |
 | Toggle sound    |  Command + 3   |     Ctrl + 3     |    Ctrl + 3     |
 | Fullscreen mode |  Command + F   |     Ctrl + F     |    Ctrl + F     |
+
+## Saving:
+
+- **Save state** downloads a file with the whole game as it is at that moment, and **Load state** opens one. The files work in PPSSPP too.
+- The saves that a game makes by itself (its memory card) are only kept while the page is open, and are lost when it is closed. A state does not have them inside, as in PPSSPP: to go on another day, save a state.
 
 ## This is a modified version of PPSSPP:
 

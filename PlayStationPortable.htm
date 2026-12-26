@@ -227,19 +227,25 @@
             if (KEY_CTRL && KEY_1) {
               event.preventDefault()
               event.stopPropagation()
-              downloadSavegamePlayStationPortable()
+              if (!event.repeat) {
+                downloadSavegamePlayStationPortable()
+              }
             }
 
             if (KEY_CTRL && KEY_2) {
               event.preventDefault()
               event.stopPropagation()
-              uploadSavegamePlayStationPortable()
+              if (!event.repeat) {
+                uploadSavegamePlayStationPortable()
+              }
             }
 
             if (KEY_CTRL && KEY_3) {
               event.preventDefault()
               event.stopPropagation()
-              toggleSoundPlayStationPortable()
+              if (!event.repeat) {
+                toggleSoundPlayStationPortable()
+              }
             }
 
             if (KEY_CTRL && KEY_F) {

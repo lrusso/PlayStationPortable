@@ -30,13 +30,13 @@
 // CONTENTS:
 //
 //  Base, settings, memory, clock:
-//      common.js config.js memmap.js errorcodes.js coretiming.js
+//      common.js serializer.js config.js memmap.js errorcodes.js coretiming.js
 //  System functions:
 //      hle.js kernelobjects.js
 //  CPU:
 //      mipsstate.js vfpuutils.js interpreter.js interpretervfpu.js jit.js jitvfpu.js
-//  Start of the games:
-//      core.js
+//  Start of the games, saved states:
+//      core.js savestate.js
 //  Kernel:
 //      kernel.js kernelthread.js kernelinterrupt.js kernelsync.js kernelmemory.js
 //      kernelmsg.js kerneltime.js kernelmodule.js
@@ -314,6 +314,484 @@
   function VERBOSE_LOG(channel) {
     if (g_logLevel >= LOG_VERBOSE) {
       writeLog(LOG_VERBOSE, channel, arguments)
+    }
+  }
+
+  //### serializer.js #######################################################
+
+  // Common/Serialize/: reads and writes the saved states. The bytes are those of
+  // PPSSPP, so a state can go from one to the other.
+  //
+  // The C++ passes everything by reference. Here a function that takes a value returns
+  // it, new when reading and the same when writing:
+  //
+  //   Do(p, x)              x = Do_s32(p, x), by the type that x has in C++: Do_bool,
+  //                         Do_u8, Do_s8, Do_u16, Do_s16, Do_u32, Do_s32, Do_u64,
+  //                         Do_s64, Do_float, Do_double, Do_string (std::string)...
+  //                         An enum is an s32 unless it says another type.
+  //   DoVoid(p, bytes, n)   n bytes of an Uint8Array, from the byte "at" on
+  //   DoArray(p, a, n)      n elements of a typed array, from the element "at" on
+  //   Do(p, vector)         DoVector(p, list, function (p, x) { return Do_u32(p, x) }).
+  //                         The list is an Array that keeps being the same one. x is
+  //                         undefined when reading. A std::deque and a std::list have
+  //                         the same bytes.
+  //   Do(p, map)            DoMap(p, map, Do_u32, function (p, x) { ... }): map is an
+  //                         object, written in the order that std::map has
+  //   Do(p, multimap)       DoMultimap(p, map, Do_s32, Do_s32): each key has a list
+  //   Do(p, set)            DoSet(p, list, Do_s32): list is an Array
+  //   DoLinkedList          DoLinkedList(p, list, function (p, x) { ... })
+  //   a struct written      every field, and DoPadding(p, n) for the n bytes that the
+  //   whole                 compiler leaves between two of them or at the end
+  //   auto s = p.Section()  s = p.Section("name", 3, 1), with the last of its versions and
+  //                         the first (without it, only the last one), if (!s) { return },
+  //                         and p.EndSection() where the destructor of s runs (a return
+  //                         after an error needs none, nor one with s = 0)
+  //
+  // JS: there is no pass to measure: the buffer grows.
+  var MODE_READ = 1
+  var MODE_WRITE = 2
+  var MODE_NOOP = 5 // after an error: nothing is read any more
+  var MAX_SANE_STRING_LENGTH = 1024 * 1024
+
+  var ser_f64 = new Float64Array(1)
+  var ser_f32 = new Float32Array(ser_f64.buffer)
+  var ser_u8 = new Uint8Array(ser_f64.buffer)
+
+  // bytes: what is read, or null to write.
+  function PointerWrap(bytes, sizeHint) {
+    this.mode = bytes ? MODE_READ : MODE_WRITE
+    this.bytes = bytes || new Uint8Array(sizeHint || 65536)
+    this.pos = 0
+    this.failed = false
+    this.title = ""
+    this.badTitle = "" // the section that failed
+  }
+
+  PointerWrap.prototype.Remaining = function () {
+    return this.mode === MODE_READ ? this.bytes.length - this.pos : Infinity
+  }
+
+  PointerWrap.prototype.SetError = function () {
+    if (!this.failed) {
+      this.failed = true
+      this.badTitle = this.title
+    }
+    this.mode = MODE_NOOP
+  }
+
+  // Whether so many bytes can be read.
+  PointerWrap.prototype.CheckRead = function (size) {
+    if (this.mode === MODE_READ && !(size <= this.bytes.length - this.pos)) {
+      this.SetError()
+    }
+    return this.mode !== MODE_NOOP
+  }
+
+  // Goes on by so many bytes and returns where they start, or -1 after an error.
+  PointerWrap.prototype.Take = function (size) {
+    var at = this.pos
+    var old
+    if (this.mode === MODE_WRITE) {
+      if (at + size > this.bytes.length) {
+        old = this.bytes
+        this.bytes = new Uint8Array(Math.ceil((at + size) * 1.25) + 65536)
+        this.bytes.set(old.subarray(0, at))
+      }
+    } else if (!this.CheckRead(size)) {
+      return -1
+    }
+    this.pos = at + size
+    return at
+  }
+
+  PointerWrap.prototype.DoMarker = function (prevName) {
+    if (Do_u32(this, 0x42) !== 0x42) {
+      ERROR_LOG("SaveState", "No save marker after %s", prevName)
+      this.SetError()
+    }
+  }
+
+  // Returns the version of the section, or 0 if it is not there or can not be read. The
+  // oldest that can be read is minVersion, or only this one without it. 0: the older
+  // states have not the section, and what comes next is read from the same place.
+  PointerWrap.prototype.Section = function (title, version, minVersion) {
+    var name = title.slice(0, 16)
+    var start = this.pos
+    var found = 0
+    var i = 0
+    this.title = title
+    if (minVersion === undefined) {
+      minVersion = version
+    }
+    // Also the zeros after the title count.
+    ser_text(this, name, 16, 16)
+    while (
+      i < 16 &&
+      this.mode !== MODE_NOOP &&
+      this.bytes[start + i] === (name.charCodeAt(i) || 0)
+    ) {
+      i = i + 1
+    }
+    if (i === 16) {
+      found = Do_s32(this, version)
+    } else if (this.mode === MODE_READ) {
+      this.pos = start
+    }
+    if (this.mode === MODE_NOOP) {
+      return 0
+    }
+    if (found < minVersion || found > version) {
+      WARN_LOG("SaveState", "The section '%s' has the version %d", title, found)
+      this.SetError()
+      return 0
+    }
+    return found
+  }
+
+  PointerWrap.prototype.EndSection = function () {
+    this.DoMarker(this.title)
+  }
+
+  function DoVoid(p, bytes, size, at) {
+    var o = p.Take(size)
+    var first = at || 0
+    if (o < 0) {
+      return
+    }
+    if (p.mode === MODE_READ) {
+      bytes.set(p.bytes.subarray(o, o + size), first)
+    } else {
+      p.bytes.set(bytes.subarray(first, first + size), o)
+    }
+  }
+
+  function DoArray(p, array, count, at) {
+    var size = array.BYTES_PER_ELEMENT
+    DoVoid(
+      p,
+      new Uint8Array(
+        array.buffer,
+        array.byteOffset + (at || 0) * size,
+        count * size
+      ),
+      count * size
+    )
+  }
+
+  // The zeros are also those of a field that this port has not.
+  function DoPadding(p, size) {
+    var at = p.Take(size)
+    if (p.mode === MODE_WRITE) {
+      fillArray(p.bytes, 0, at, at + size)
+    }
+  }
+
+  function Do_u8(p, x) {
+    var at = p.Take(1)
+    if (at < 0) {
+      return x
+    }
+    if (p.mode === MODE_WRITE) {
+      p.bytes[at] = x
+      return x
+    }
+    return p.bytes[at]
+  }
+
+  function Do_s8(p, x) {
+    return (Do_u8(p, x) << 24) >> 24
+  }
+
+  function Do_bool(p, x) {
+    return Do_u8(p, x ? 1 : 0) !== 0
+  }
+
+  function Do_u16(p, x) {
+    var at = p.Take(2)
+    if (at < 0) {
+      return x
+    }
+    if (p.mode === MODE_WRITE) {
+      p.bytes[at] = x
+      p.bytes[at + 1] = x >> 8
+      return x
+    }
+    return p.bytes[at] | (p.bytes[at + 1] << 8)
+  }
+
+  function Do_s16(p, x) {
+    return (Do_u16(p, x) << 16) >> 16
+  }
+
+  function Do_s32(p, x) {
+    var at = p.Take(4)
+    var b = p.bytes
+    if (at < 0) {
+      return x
+    }
+    if (p.mode === MODE_WRITE) {
+      b[at] = x
+      b[at + 1] = x >> 8
+      b[at + 2] = x >> 16
+      b[at + 3] = x >> 24
+      return x
+    }
+    return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+  }
+
+  function Do_u32(p, x) {
+    var v = Do_s32(p, x)
+    return p.mode === MODE_READ ? v >>> 0 : x
+  }
+
+  // The greatest values are rounded to one more than what fits ("for ever").
+  function Do_u64(p, x) {
+    var most = x >= 18446744073709551616
+    var lo = Do_s32(p, most ? -1 : lo32(x) | 0)
+    var hi = Do_s32(p, most ? -1 : hi32(x) | 0)
+    return p.mode === MODE_READ ? u64(lo, hi) : x
+  }
+
+  function Do_s64(p, x) {
+    var most = x >= 9223372036854775808
+    var lo = Do_s32(p, most ? -1 : lo32(x) | 0)
+    var hi = Do_s32(p, most ? 0x7fffffff : hi32(x) | 0)
+    return p.mode === MODE_READ ? s64(lo, hi) : x
+  }
+
+  function Do_float(p, x) {
+    ser_f32[0] = x
+    DoVoid(p, ser_u8, 4)
+    return p.mode === MODE_READ ? ser_f32[0] : x
+  }
+
+  function Do_double(p, x) {
+    ser_f64[0] = x
+    DoVoid(p, ser_u8, 8)
+    return p.mode === MODE_READ ? ser_f64[0] : x
+  }
+
+  // The size of a string in bytes with its 0, or -1 after an error.
+  function ser_stringSize(p, size, unit) {
+    size = Do_s32(p, size)
+    if (size < unit || size % unit !== 0 || size > MAX_SANE_STRING_LENGTH) {
+      WARN_LOG("SaveState", "Bad length of a string: %d", size)
+      p.SetError()
+    }
+    return p.CheckRead(size) ? size : -1
+  }
+
+  function Do_string(p, x) {
+    var bytes = p.mode === MODE_WRITE ? utf8Encode(x) : null
+    var size = ser_stringSize(p, bytes ? bytes.length + 1 : 1, 1)
+    var at = size < 0 ? -1 : p.Take(size)
+    if (at < 0) {
+      return x
+    }
+    if (bytes) {
+      p.bytes.set(bytes, at)
+      p.bytes[at + size - 1] = 0
+      return x
+    }
+    return utf8Decode(p.bytes, at, at + size - 1)
+  }
+
+  // std::u16string: each character is that of a string of JS.
+  function Do_u16string(p, x) {
+    var write = p.mode === MODE_WRITE
+    var size = ser_stringSize(p, write ? (x.length + 1) * 2 : 2, 2)
+    var out = ""
+    var i
+    if (size < 0) {
+      return x
+    }
+    for (i = 0; i + 2 < size; i = i + 2) {
+      if (write) {
+        Do_u16(p, x.charCodeAt(i >> 1))
+      } else {
+        out = out + String.fromCharCode(Do_u16(p, 0))
+      }
+    }
+    DoPadding(p, 2)
+    return write ? x : out
+  }
+
+  // char x[size]: the text up to its 0, and zeros.
+  // JS: what the C++ has after the 0 is not kept.
+  function Do_cstring(p, x, size) {
+    return ser_text(p, x, size, size - 1)
+  }
+
+  function ser_text(p, x, size, max) {
+    var at = p.Take(size)
+    var end = at
+    if (at < 0) {
+      return x
+    }
+    if (p.mode === MODE_WRITE) {
+      fillArray(p.bytes, 0, at, at + size)
+      p.bytes.set(utf8Encode(x).subarray(0, max), at)
+      return x
+    }
+    while (end < at + max && p.bytes[end]) {
+      end = end + 1
+    }
+    return utf8Decode(p.bytes, at, end)
+  }
+
+  // struct tm, as { tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday,
+  // tm_yday, tm_isdst }. It has a number in front since it has the same size everywhere.
+  function Do_tm(p, t) {
+    if (Do_s32(p, 0x13376d74) !== 0x13376d74) {
+      p.SetError()
+    }
+    t.tm_sec = Do_s32(p, t.tm_sec)
+    t.tm_min = Do_s32(p, t.tm_min)
+    t.tm_hour = Do_s32(p, t.tm_hour)
+    t.tm_mday = Do_s32(p, t.tm_mday)
+    t.tm_mon = Do_s32(p, t.tm_mon)
+    t.tm_year = Do_s32(p, t.tm_year)
+    t.tm_wday = Do_s32(p, t.tm_wday)
+    t.tm_yday = Do_s32(p, t.tm_yday)
+    t.tm_isdst = Do_s32(p, t.tm_isdst)
+  }
+
+  function DoVector(p, list, doElement) {
+    var size = Do_u32(p, list.length)
+    var i
+    if (p.mode === MODE_READ) {
+      list.length = 0
+      if (!p.CheckRead(size)) {
+        return
+      }
+    }
+    for (i = 0; i < size && p.mode !== MODE_NOOP; i++) {
+      list[i] = doElement(p, list[i])
+    }
+  }
+
+  function ser_order(a, b) {
+    return a < b ? -1 : a > b ? 1 : 0
+  }
+
+  // The keys of an object are text: doKey tells whether they are numbers.
+  function DoMap(p, map, doKey, doValue) {
+    var keys = Object.keys(map)
+    var text = doKey === Do_string
+    var size = Do_u32(p, keys.length)
+    var i
+    var key
+    if (p.mode === MODE_READ) {
+      for (i = 0; i < keys.length; i++) {
+        delete map[keys[i]]
+      }
+      if (!p.CheckRead(size)) {
+        return
+      }
+      for (i = 0; i < size && p.mode === MODE_READ; i++) {
+        key = doKey(p, text ? "" : 0)
+        map[key] = doValue(p, undefined)
+      }
+      return
+    }
+    if (p.mode === MODE_NOOP) {
+      return
+    }
+    if (!text) {
+      keys = keys.map(Number)
+    }
+    // JS: text in the order of its characters and not of its bytes.
+    keys.sort(ser_order)
+    for (i = 0; i < size; i++) {
+      doKey(p, keys[i])
+      map[keys[i]] = doValue(p, map[keys[i]])
+    }
+  }
+
+  // A std::multimap with numbers as keys: an object with a list for each key.
+  function DoMultimap(p, map, doKey, doValue) {
+    var keys = Object.keys(map).map(Number).sort(ser_order)
+    var size = 0
+    var i
+    var j
+    var key
+    for (i = 0; i < keys.length; i++) {
+      size = size + map[keys[i]].length
+    }
+    size = Do_u32(p, size)
+    if (p.mode === MODE_READ) {
+      for (i = 0; i < keys.length; i++) {
+        delete map[keys[i]]
+      }
+      if (!p.CheckRead(size)) {
+        return
+      }
+      for (i = 0; i < size && p.mode === MODE_READ; i++) {
+        key = doKey(p, 0)
+        map[key] = map[key] || []
+        map[key].push(doValue(p, undefined))
+      }
+      return
+    }
+    for (i = 0; i < keys.length; i++) {
+      for (j = 0; j < map[keys[i]].length; j++) {
+        doKey(p, keys[i])
+        doValue(p, map[keys[i]][j])
+      }
+    }
+  }
+
+  function DoSet(p, list, doElement) {
+    if (p.mode === MODE_WRITE) {
+      list.sort(ser_order)
+    }
+    DoVector(p, list, doElement)
+  }
+
+  function DoLinkedList(p, list, doElement) {
+    var i = 0
+    var more
+    if (p.mode === MODE_READ) {
+      list.length = 0
+    }
+    while (true) {
+      more = Do_u8(p, i < list.length ? 1 : 0)
+      if (p.mode === MODE_NOOP || more === 0) {
+        return
+      }
+      if (more !== 1) {
+        p.SetError()
+        return
+      }
+      list[i] = doElement(p, list[i])
+      i = i + 1
+    }
+  }
+
+  // FixedSizeQueue::DoState and DoStateCompact, of 16 bits: what old states have in them
+  // is not used.
+  function DoOldQueue(p, size, compact) {
+    var count
+    if (Do_s32(p, size) !== size) {
+      p.SetError()
+      return
+    }
+    if (compact) {
+      count = Do_s32(p, 0)
+      if (count < 0 || count > size) {
+        p.SetError()
+        return
+      }
+      DoPadding(p, count * 2)
+    } else {
+      DoPadding(p, size * 2 + 12)
+    }
+    p.DoMarker("FixedSizeQueue")
+  }
+
+  function DoIgnoreUnusedLinkedList(p) {
+    if (Do_u8(p, 0) !== 0) {
+      p.SetError()
     }
   }
 
@@ -819,6 +1297,43 @@
     for (i = 0; i < n; i++) {
       HEAPU8[o + i] = i < bytes.length && i < n - 1 ? bytes[i] : 0
     }
+  }
+
+  function Memory_DoState(p) {
+    var s
+    var size
+    s = p.Section("Memory", 3, 1)
+    if (!s) {
+      return
+    }
+    if (s >= 2) {
+      g_PSPModel = Do_s32(p, g_PSPModel)
+      p.DoMarker("PSPModel")
+    } else if (p.mode === MODE_READ) {
+      g_PSPModel = PSP_MODEL_FAT
+    }
+    if (s >= 3) {
+      size = Do_u32(p, g_MemorySize)
+    } else {
+      // JS: with g_RemasterMode PPSSPP keeps the size that it has.
+      size = g_PSPModel === PSP_MODEL_FAT ? 0x2000000 : 0x4000000
+      if (g_RemasterMode) {
+        size = g_MemorySize
+      }
+    }
+    if (size === 0 || size > MEM_SIZE - RAM_START || (size & 0xfffff) !== 0) {
+      ERROR_LOG("SaveState", "Implausible memory size: %08x", size)
+      p.SetError()
+      return
+    }
+    g_MemorySize = size
+    DoVoid(p, HEAPU8, g_MemorySize, RAM_START)
+    p.DoMarker("RAM")
+    DoVoid(p, HEAPU8, VRAM_SIZE, VRAM_START)
+    p.DoMarker("VRAM")
+    DoVoid(p, HEAPU8, SCRATCHPAD_SIZE, SCRATCHPAD_START)
+    p.DoMarker("ScratchPad")
+    p.EndSection()
   }
 
   //### errorcodes.js #######################################################
@@ -1659,7 +2174,10 @@
     while (ct_first && ct_first.time <= CoreTiming_GetTicks()) {
       evt = ct_first
       ct_first = evt.next
-      ct_types[evt.type].callback(evt.userdata, CoreTiming_GetTicks() - evt.time)
+      // A type that is not there comes from a damaged state.
+      if (evt.type >= 0 && evt.type < ct_types.length) {
+        ct_types[evt.type].callback(evt.userdata, CoreTiming_GetTicks() - evt.time)
+      }
     }
     ct_depth = ct_depth - 1
   }
@@ -1711,6 +2229,123 @@
     if (downcount[0] === 0) {
       downcount[0] = -1
     }
+  }
+
+  // Saved states: the types of the events have the numbers of the state, and each
+  // module puts its own again with CoreTiming_RestoreRegisterEvent.
+  var MAX_EVENT_TYPES = 4096
+  var ct_restored = {}
+  var ct_nextRestoreId = -1
+
+  function AntiCrashCallback() {
+    core_fail("Savestate broken: an unregistered event was called.")
+  }
+
+  // Returns the number of the type.
+  function CoreTiming_RestoreRegisterEvent(type, name, callback) {
+    if (ct_restored[type] || type < -1 || type >= MAX_EVENT_TYPES) {
+      type = -1
+    }
+    if (type === -1) {
+      if (ct_nextRestoreId < 0) {
+        ct_nextRestoreId = ct_types.length
+      }
+      type = ct_nextRestoreId
+      ct_nextRestoreId = ct_nextRestoreId + 1
+    }
+    while (type >= ct_types.length) {
+      ct_types.push({ name: "INVALID EVENT", callback: AntiCrashCallback })
+    }
+    ct_types[type] = { name: name, callback: callback }
+    ct_restored[type] = true
+    return type
+  }
+
+  // JS: scePsmfPlayer has an address in the high half, which does not fit in a
+  // Number: see __PsmfPlayerStatusChange. The others only have an uid there, or are
+  // negative.
+  function ct_doUserdata(p, ev) {
+    var x = ev.userdata
+    var lo
+    var hi
+    if (p.mode !== MODE_READ && ev.type !== eventPsmfPlayerStatusChange) {
+      return Do_s64(p, x)
+    }
+    lo = Do_u32(p, x % 0x1000)
+    hi = Do_s32(p, Math.floor(x / 0x1000))
+    if (p.mode !== MODE_READ) {
+      return x
+    }
+    return Math.abs(hi) < 0x200000 ? s64(lo, hi) : (hi >>> 0) * 0x1000 + lo
+  }
+
+  function ct_doEvent(p, x) {
+    var ev = x || { time: 0, type: 0, userdata: 0, next: null }
+    ev.time = Do_s64(p, ev.time)
+    ev.userdata = ct_doUserdata(p, ev)
+    ev.type = Do_s32(p, ev.type)
+    return ev
+  }
+
+  function CoreTiming_DoState(p) {
+    var s
+    var events = []
+    var count
+    var ev
+    var i
+    s = p.Section("CoreTiming", 3, 1)
+    if (!s) {
+      return
+    }
+    count = Do_s32(p, ct_types.length)
+    if (count < 0 || count > MAX_EVENT_TYPES) {
+      p.SetError()
+      return
+    }
+    if (p.mode === MODE_READ) {
+      ct_types.length = Math.max(count, ct_types.length)
+      for (i = 0; i < ct_types.length; i++) {
+        ct_types[i] = { name: "INVALID EVENT", callback: AntiCrashCallback }
+      }
+      ct_nextRestoreId = count
+    }
+    ct_restored = {}
+    for (ev = ct_first; ev; ev = ev.next) {
+      events.push(ev)
+    }
+    DoLinkedList(p, events, function (q, x) {
+      var event = ct_doEvent(q, x)
+      if (s < 3) {
+        DoPadding(q, 4) // the struct was written whole
+      }
+      return event
+    })
+    if (p.mode === MODE_READ) {
+      ct_first = null
+      for (i = events.length - 1; i >= 0; i--) {
+        events[i].next = ct_first
+        ct_first = events[i]
+      }
+    }
+    DoIgnoreUnusedLinkedList(p)
+    CPU_HZ = Do_s32(p, CPU_HZ)
+    if (CPU_HZ <= 0) {
+      p.SetError()
+      CPU_HZ = 222000000
+      return
+    }
+    ct_slicelength = Do_s32(p, ct_slicelength)
+    ct_globalTimer = Do_s64(p, ct_globalTimer)
+    ct_idledCycles = Do_s64(p, ct_idledCycles)
+    if (s >= 2) {
+      ct_lastGlobalTimeTicks = Do_s64(p, ct_lastGlobalTimeTicks)
+      ct_lastGlobalTimeUs = Do_s64(p, ct_lastGlobalTimeUs)
+    } else if (p.mode === MODE_READ) {
+      ct_lastGlobalTimeTicks = 0
+      ct_lastGlobalTimeUs = 0
+    }
+    __AudioCPUMHzChange()
+    p.EndSection()
   }
 
   //### mipsstate.js ########################################################
@@ -1788,6 +2423,82 @@
     VFPU_CTRL[14] = 0x3f800000
     VFPU_CTRL[15] = 0x3f800000
     R[REG_FCR31] = 0
+  }
+
+  // MIPSState::DoState.
+  // The order of the registers of the VFPU in the states from before voffset[].
+  function mips_reorderOldV(v) {
+    var old = new Uint32Array(new Uint32Array(v.buffer, v.byteOffset, 128))
+    var bits = new Uint32Array(v.buffer, v.byteOffset, 128)
+    var i
+    for (i = 0; i < 128; i++) {
+      bits[voffset[i]] = old[i]
+    }
+  }
+
+  function mips_DoState(p) {
+    var s
+    var jit
+    s = p.Section("MIPSState", 6, 1)
+    if (!s) {
+      return
+    }
+    if (p.mode === MODE_READ) {
+      mips_InitRegisters()
+      mips_ClearJitCache()
+    }
+    // JS: our JIT has nothing to keep, so this is what PPSSPP writes without one
+    // (DoDummyJitState): startDefaultPrefix and hasSetRounding.
+    jit = p.Section("Jit", 2, 1)
+    if (!jit) {
+      return
+    }
+    Do_bool(
+      p,
+      VFPU_CTRL[VFPU_CTRL_SPREFIX] === 0xe4 &&
+        VFPU_CTRL[VFPU_CTRL_TPREFIX] === 0xe4 &&
+        VFPU_CTRL[VFPU_CTRL_DPREFIX] === 0
+    )
+    if (jit >= 2) {
+      Do_bool(p, true)
+    }
+    p.EndSection()
+
+    DoArray(p, R, 32)
+    DoArray(p, F, 32)
+    DoArray(p, V, 128)
+    if (s <= 2 && p.mode === MODE_READ) {
+      mips_reorderOldV(V)
+    }
+    DoArray(p, VFPU_CTRL, 16)
+    DoArray(p, R, 1, REG_PC)
+    DoArray(p, R, 1, REG_NEXTPC)
+    DoArray(p, downcount, 1)
+    DoArray(p, R, 1, REG_HI)
+    DoArray(p, R, 1, REG_LO)
+    DoArray(p, R, 1, REG_FPCOND)
+    if (s <= 1) {
+      DoPadding(p, 4) // fcr0
+    }
+    DoArray(p, R, 1, REG_FCR31)
+    if (s <= 3) {
+      DoPadding(p, 8) // rng
+    }
+    R[REG_INDELAYSLOT] = Do_bool(p, R[REG_INDELAYSLOT]) ? 1 : 0
+    DoArray(p, R, 1, REG_LLBIT)
+    // debugCount
+    DoPadding(p, 4)
+    if (s >= 5) {
+      DoArray(p, COP0, 32)
+    } else if (p.mode === MODE_READ) {
+      fillArray(COP0, 0)
+    }
+    if (s >= 6) {
+      DoArray(p, COP0_CTRL, 32)
+    } else if (p.mode === MODE_READ) {
+      fillArray(COP0_CTRL, 0)
+    }
+    p.EndSection()
   }
 
   //### hle.js ##############################################################
@@ -2034,28 +2745,31 @@
   // return hleDelayResult(result, "reason", us): the thread gets the result
   // after us microseconds, and the others run meanwhile. result may be 64 bits.
   function hleDelayResult(result, reason, us) {
-    var thread
+    var high
     if (__KernelIsDispatchEnabled() && !__IsInInterrupt()) {
-      thread = __KernelGetCurThread()
-      hle_delayed[thread] = result
-      hle_delayedHigh[thread] =
+      high =
         hle_currentFunc !== null && /[IX]/.test(hle_currentFunc.ret)
           ? hi32(result)
           : 0
-      CoreTiming_ScheduleEvent(usToCycles(us), hle_delayedResultEvent, thread)
+      CoreTiming_ScheduleEvent(
+        usToCycles(us),
+        hle_delayedResultEvent,
+        s64(__KernelGetCurThread(), high)
+      )
       __KernelWaitCurThread(WAITTYPE_HLEDELAY, 1, result | 0, 0, false, reason)
     }
     return result
   }
 
-  var hle_delayed = {}
-  var hle_delayedHigh = {} // the high word, for v1
-
-  function hle_delayResultFinish(threadID) {
-    var result = hle_delayed[threadID]
-    delete hle_delayed[threadID]
+  // The top 32 bits of userdata are the top 32 bits of the 64 bit result (for v1).
+  function hle_delayResultFinish(userdata) {
+    var threadID = lo32(userdata)
     if (__KernelGetWaitID(threadID, WAITTYPE_HLEDELAY) === 1) {
-      __KernelResumeThreadFromWait64(threadID, result, hle_delayedHigh[threadID])
+      __KernelResumeThreadFromWait64(
+        threadID,
+        __KernelGetWaitValue(threadID),
+        hi32(userdata)
+      )
       __KernelReSchedule("woke from hle delay")
     }
   }
@@ -2063,13 +2777,11 @@
   // Ends the hleDelayResult of a thread early. Returns whether it was in one.
   // eslint-disable-next-line no-unused-vars
   function hleWakeDelayedThread(threadID) {
-    var result = hle_delayed[threadID]
     if (__KernelGetWaitID(threadID, WAITTYPE_HLEDELAY) !== 1) {
       return false
     }
-    delete hle_delayed[threadID]
     CoreTiming_UnscheduleEvent(hle_delayedResultEvent, threadID)
-    __KernelResumeThreadFromWait(threadID, result)
+    __KernelResumeThreadFromWait(threadID, __KernelGetWaitValue(threadID))
     return true
   }
 
@@ -2082,13 +2794,94 @@
     )
   }
 
+  // An error of JavaScript leaves a system call half done, which the C++ does not have:
+  // a state may be loaded after it.
+  function hle_Abandon() {
+    hle_afterSyscall = HLE_AFTER_NOTHING
+    hle_enqueuedCalls = []
+    hle_splitEatCycles = 0
+    g_inMipsCallReturn = false
+    g_startThreadHandoff = 0
+    audioMixing = false
+    audioMixingInSyscall = false
+    ct_depth = 0
+    g_elfAllocatorOverride = null
+    de_Reset()
+  }
+
+  function HLEDoState(p) {
+    var s
+    var actions
+    var actionTypeID
+    var i
+    s = p.Section("HLE", 3, 1)
+    if (!s) {
+      return
+    }
+    // Whatever the settings say now, the modules of this state were loaded with these.
+    if (s >= 3) {
+      g_effectiveDisableHLE = Do_s32(p, g_effectiveDisableHLE)
+    } else if (p.mode === MODE_READ) {
+      // Those that were made before any other module of a game could run.
+      HLECheckModuleAvailability(HLE_OLD_DISABLED)
+    }
+    hle_currentFunc = null
+
+    hle_delayedResultEvent = Do_s32(p, hle_delayedResultEvent)
+    hle_delayedResultEvent = CoreTiming_RestoreRegisterEvent(
+      hle_delayedResultEvent,
+      "HLEDelayedResult",
+      hle_delayResultFinish
+    )
+
+    actions = s >= 2 ? Do_s32(p, hle_callActions.length) : 0
+    if (p.mode === MODE_READ) {
+      hle_callActions = []
+      // Each action takes at least its type id.
+      if (actions < 0 || actions > p.Remaining() / 4) {
+        p.SetError()
+        return
+      }
+    }
+    for (i = 0; i < actions && !p.failed; i++) {
+      actionTypeID = Do_s32(
+        p,
+        hle_callActions[i] ? hle_callActions[i].actionTypeID : -1
+      )
+      if (p.mode === MODE_READ) {
+        hle_callActions[i] = null
+        if (actionTypeID !== -1) {
+          // The modules only restore their saved type IDs later, so the IDs here are
+          // looked up in the numbers of this boot, and the type is picked by the name of
+          // the section its state starts with.
+          if (!p.CheckRead(16)) {
+            return
+          }
+          hle_callActions[i] = __KernelCreateActionForState(actionTypeID, p)
+          if (!hle_callActions[i]) {
+            ERROR_LOG(
+              "SaveState",
+              "Unable to load state: unknown action type %d",
+              actionTypeID
+            )
+            p.SetError()
+            return
+          }
+        }
+      }
+      if (hle_callActions[i]) {
+        hle_callActions[i].DoState(p)
+      }
+    }
+    p.EndSection()
+  }
+
   function HLEShutdown() {
     hle_moduleDB = []
     hle_moduleIndex = {}
     hle_afterSyscall = HLE_AFTER_NOTHING
     hle_enqueuedCalls = []
     hle_callActions = []
-    hle_delayed = {}
     hle_currentFunc = null
     hle_splitEatCycles = 0
     hle_unimplemented = {}
@@ -2697,6 +3490,7 @@
   var SCE_KERNEL_TMID_DelayThread = 65
   var SCE_KERNEL_TMID_SuspendThread = 66
   var SCE_KERNEL_TMID_DormantThread = 67
+  var SCE_KERNEL_TMID_Tlspl_v0 = 0x1001
   var PPSSPP_KERNEL_TMID_Module = 0x100001
   var PPSSPP_KERNEL_TMID_PMB = 0x100002
   var PPSSPP_KERNEL_TMID_File = 0x100003
@@ -2704,6 +3498,53 @@
   var PPSSPP_KERNEL_TMID_Heap = 0x100005
 
   var KERNELOBJECT_MAX_NAME_LENGTH = 31
+
+  // KernelObjectPool::CreateByIDType, for the saved states: null if there is no such
+  // type. The objects are empty until their DoState reads them.
+  function kobj_createByIDType(type) {
+    switch (type) {
+      case SCE_KERNEL_TMID_Alarm:
+        return __KernelAlarmObject()
+      case SCE_KERNEL_TMID_EventFlag:
+        return __KernelEventFlagObject()
+      case SCE_KERNEL_TMID_Mbox:
+        return __KernelMbxObject()
+      case SCE_KERNEL_TMID_Fpl:
+        return __KernelMemoryFPLObject()
+      case SCE_KERNEL_TMID_Vpl:
+        return __KernelMemoryVPLObject()
+      case PPSSPP_KERNEL_TMID_PMB:
+        return __KernelMemoryPMBObject()
+      case PPSSPP_KERNEL_TMID_Module:
+        return __KernelModuleObject()
+      case SCE_KERNEL_TMID_Mpipe:
+        return __KernelMsgPipeObject()
+      case SCE_KERNEL_TMID_Mutex:
+        return __KernelMutexObject()
+      case SCE_KERNEL_TMID_LwMutex:
+        return __KernelLwMutexObject()
+      case SCE_KERNEL_TMID_Semaphore:
+        return __KernelSemaphoreObject()
+      case SCE_KERNEL_TMID_Callback:
+        return __KernelCallbackObject()
+      case SCE_KERNEL_TMID_Thread:
+        return __KernelThreadObject()
+      case SCE_KERNEL_TMID_VTimer:
+        return __KernelVTimerObject()
+      case SCE_KERNEL_TMID_Tlspl:
+      case SCE_KERNEL_TMID_Tlspl_v0:
+        return __KernelTlsplObject()
+      case PPSSPP_KERNEL_TMID_File:
+        return new FileNode()
+      case PPSSPP_KERNEL_TMID_DirList:
+        return new DirListing()
+      case SCE_KERNEL_TMID_ThreadEventHandler:
+        return __KernelThreadEventHandlerObject()
+      case PPSSPP_KERNEL_TMID_Heap:
+        return __KernelHeapObject()
+    }
+    return null
+  }
 
   var kernelObjects = {
     maxCount: 4096,
@@ -2758,6 +3599,60 @@
       }
       this.pool[uid - this.handleOffset] = undefined
       return true
+    },
+
+    DoState: function (p) {
+      var occupied = new Uint8Array(this.maxCount)
+      var type
+      var obj
+      var i
+      if (!p.Section("KernelObjectPool", 1)) {
+        return
+      }
+      if (Do_s32(p, this.maxCount) !== this.maxCount) {
+        ERROR_LOG(
+          "sceKernel",
+          "Unable to load state: different kernel object storage."
+        )
+        p.SetError()
+        return
+      }
+      if (p.mode === MODE_READ) {
+        // The current thread is deleted with the rest. Nothing should look at it until
+        // sceKernelThread loads the new one.
+        __KernelForgetCurrentThread()
+        // JS: what the destructors free, the memory and the files, is loaded later.
+        this.Clear()
+      }
+      this.nextID = Do_s32(p, this.nextID)
+      for (i = 0; i < this.pool.length; i++) {
+        occupied[i] = this.pool[i] ? 1 : 0
+      }
+      DoVoid(p, occupied, this.maxCount)
+      for (i = 0; i < this.maxCount && !p.failed; i++) {
+        if (!occupied[i]) {
+          continue
+        }
+        obj = this.pool[i]
+        type = Do_s32(p, obj ? obj.type : 0)
+        if (p.mode !== MODE_WRITE) {
+          obj = kobj_createByIDType(type)
+          // The rest can't be read without knowing its size.
+          if (!obj) {
+            ERROR_LOG(
+              "SaveState",
+              "Unable to load state: could not find object type %d.",
+              type
+            )
+            p.SetError()
+            return
+          }
+          obj.uid = i + this.handleOffset
+          this.pool[i] = obj
+        }
+        obj.DoState(p)
+      }
+      p.EndSection()
     },
 
     // func(obj) for each object of the type, until it returns false.
@@ -14087,6 +14982,8 @@
     Interpreter_SkipInvalid(g_Config.iCpuCore === CPU_CORE_JIT)
     mips_ClearJitCache()
     CoreTiming_Init()
+    MMIO_Init()
+    mecore_state = null
     HLEInit()
     MountFileSystems()
 
@@ -14214,7 +15111,6 @@
     }
   }
 
-  // eslint-disable-next-line no-unused-vars
   function Core_IsBlocked() {
     return core_blockCount > 0
   }
@@ -14387,6 +15283,1615 @@
     core_fail("HLE error: " + message)
   }
 
+  //### savestate.js ########################################################
+
+  // Core/SaveState.cpp, Common/Serialize/Serializer.cpp (the file): the saved states.
+  // Left out: slots, rewind, undo and all that is of the interface.
+  //
+  // A state is a .ppst of PPSSPP: SaveState_Save() takes it and SaveState_Compress gives
+  // the bytes of its file. SaveState_Load(bytes) reads them, and throws an Error with a
+  // message for the user if it can not. Only while SaveState_CanRun().
+
+  var STATE_HEADER_SIZE = 48 + 128
+  var STATE_REVISION = 5
+  var STATE_MAX_SIZE = 0x10000000
+  var STATE_COMPRESS_NONE = 0
+  var STATE_COMPRESS_SNAPPY = 1
+  var STATE_COMPRESS_ZSTD = 2
+  // The version of PPSSPP that this port follows.
+  var PPSSPP_GIT_VERSION = "v2.0.2"
+
+  var saveStateGeneration = 0
+  var saveDataGeneration = 0
+  var lastSaveDataGeneration = 0
+  var saveStateInitialGitVersion = ""
+
+  function SaveState_Init() {
+    saveStateGeneration = 0
+    saveDataGeneration = 0
+    lastSaveDataGeneration = 0
+    saveStateInitialGitVersion = ""
+    reporting_everUnsupported = false
+  }
+
+  // The dialog of the saves calls it when the game saves.
+  function SaveState_NotifySaveData() {
+    saveDataGeneration = saveDataGeneration + 1
+    lastSaveDataGeneration = saveDataGeneration
+  }
+
+  function state_bootType(type) {
+    if (
+      type === IdentifiedFileType.PSP_ISO ||
+      type === IdentifiedFileType.PSP_ISO_NP
+    ) {
+      return 1
+    }
+    if (type === IdentifiedFileType.PSP_PBP) {
+      return 2
+    }
+    return type === IdentifiedFileType.PSP_ELF ? 3 : 0
+  }
+
+  // SaveStart::DoState: the whole state, in the order of PPSSPP.
+  function SaveStart_DoState(p, countsAsSave) {
+    var s
+    var discID
+    s = p.Section("SaveStart", 6, 1)
+    if (!s) {
+      return
+    }
+    if (s >= 6) {
+      discID = Do_cstring(p, g_paramSFO.GetValueString("DISC_ID"), 16)
+      Do_cstring(p, g_paramSFO.GetValueString("DISC_VERSION"), 8)
+      Do_u8(p, state_bootType(g_CoreParameter.fileType))
+    }
+    if (s >= 6 && discID !== g_paramSFO.GetValueString("DISC_ID")) {
+      WARN_LOG("SaveState", "The state is of another game: %s", discID)
+    }
+    if (p.mode === MODE_WRITE && countsAsSave) {
+      saveStateGeneration = saveStateGeneration + 1
+    }
+    if (s >= 2) {
+      saveStateGeneration = Do_s32(p, saveStateGeneration)
+      saveStateInitialGitVersion = Do_string(
+        p,
+        saveStateInitialGitVersion || PPSSPP_GIT_VERSION
+      )
+    } else {
+      saveStateGeneration = 1
+    }
+    // The saves of the game, not the states.
+    saveDataGeneration = s >= 3 ? Do_s32(p, saveDataGeneration) : 0
+    if (s <= 2) {
+      CoreTiming_DoState(p)
+    }
+
+    Memory_DoState(p)
+    if (s >= 3) {
+      CoreTiming_DoState(p)
+    }
+    MemoryStick_DoState(p)
+    mips_DoState(p)
+    HLEDoState(p)
+    __KernelDoState(p)
+    Achievements_DoState(p)
+    // The kernel objects may close files, so the file systems go last.
+    pspFileSystem_DoState(p)
+    if (s >= 4) {
+      MMIO_DoState(p)
+    } else if (p.mode === MODE_READ) {
+      MMIO_Init()
+    }
+    if (s >= 5) {
+      MeCore_DoState(p)
+    } else if (p.mode === MODE_READ) {
+      mecore_state = null
+    }
+    p.EndSection()
+  }
+
+  // JS: there are no reports, but a state says whether PPSSPP would send them.
+  var reporting_everUnsupported = false
+
+  function Reporting_DoState(p) {
+    if (p.Section("Reporting", 1, 0)) {
+      reporting_everUnsupported = Do_bool(p, reporting_everUnsupported)
+      p.EndSection()
+    } else {
+      reporting_everUnsupported = true
+    }
+  }
+
+  // JS: there are no achievements.
+  function Achievements_DoState(p) {
+    var size
+    if (!p.Section("Achievements", 1, 0)) {
+      return
+    }
+    size = Do_u32(p, 0)
+    p.Take(size)
+    p.EndSection()
+  }
+
+  // Core/HW/MMIO.cpp, GpioMMIO.cpp.
+  // JS: the hardware registers are not here. A state has some of them: they are kept
+  // as they come, or as they are when nothing has used them.
+  var mmio_gpioRegs = new Uint32Array(64)
+  // The serial port of Syscon: data[16], dataIndex, responseLen, dataExhausted and
+  // alarm.
+  var mmio_syscon = new Uint8Array(29)
+  // The memory at 0xBFC00000, where both CPUs start.
+  var mmio_bootPage = new Uint32Array(1024)
+
+  function MMIO_Init() {
+    fillArray(mmio_gpioRegs, 0)
+    fillArray(mmio_syscon, 0)
+    mmio_syscon[24] = 1
+    MMIO_ResetBootPage()
+  }
+
+  function MMIO_ResetBootPage() {
+    fillArray(mmio_bootPage, 0)
+    mmio_bootPage.set([0x4002b000, 0x1440000e, 0, 0x1000ffff, 0])
+  }
+
+  function MMIO_DoState(p) {
+    var s
+    s = p.Section("MMIO", 2, 1)
+    if (!s) {
+      return
+    }
+    if (!p.Section("GpioMMIO", 1)) {
+      return
+    }
+    DoArray(p, mmio_gpioRegs, 64)
+    p.EndSection()
+    if (!p.Section("SysconSerialMMIO", 1)) {
+      return
+    }
+    DoArray(p, mmio_syscon, 29)
+    p.EndSection()
+    if (s >= 2) {
+      DoArray(p, mmio_bootPage, 1024)
+    } else if (p.mode === MODE_READ) {
+      MMIO_ResetBootPage()
+    }
+    p.EndSection()
+  }
+
+  // Core/MIPS/MeCore.cpp, that PPSSPP has for the programs that are not games.
+  // JS: the Media Engine is not here. The one that comes in a state stands still,
+  // and goes on from there if the state goes back to PPSSPP. null if there is none.
+  var mecore_state = null
+
+  function MeCore_DoState(p) {
+    var present
+    if (!p.Section("MeCore", 1)) {
+      return
+    }
+    present = Do_bool(p, mecore_state !== null)
+    if (!present) {
+      mecore_state = null
+    } else {
+      if (p.mode === MODE_READ) {
+        // It is the last thing of the state: after it there are only two marks.
+        mecore_state = new Uint8Array(Math.max(p.Remaining() - 8, 0))
+      }
+      DoVoid(p, mecore_state, mecore_state.length)
+    }
+    p.EndSection()
+  }
+
+  // Core/HLE/PopsBoot.cpp.
+  // JS: there are no PS1 games, nor can their states be loaded.
+  function __PopsBootDoState(p) {
+    var s
+    s = p.Section("PopsBoot", 3, 0)
+    if (!s) {
+      return
+    }
+    // g_popsBoot, g_popsConvertedPBP, g_popsInitPath, whether there is a
+    // g_popsInitThread, g_popsManLayout and g_popsImageLoadState
+    if (Do_bool(p, false)) {
+      p.SetError()
+    }
+    // DoHelperThread writes whether there is one.
+    DoPadding(p, 6 + (s >= 2 ? 4 : 0) + (s >= 3 ? 4 : 0))
+    p.EndSection()
+  }
+
+  // Not in the middle of a system call that waits for the GE, nor while the browser
+  // still has to give something (Core_Block).
+  function SaveState_CanRun() {
+    return (
+      core_booted &&
+      coreState !== CORE_RUNNING_GE &&
+      coreState !== CORE_POWERDOWN &&
+      !Core_IsBlocked() &&
+      __KernelIsRunning()
+    )
+  }
+
+  // The state without its file, or null: MeasureAndSavePtr.
+  function state_write(countsAsSave) {
+    var p = new PointerWrap(null, g_MemorySize + 0xc00000)
+    SaveStart_DoState(p, countsAsSave)
+    if (p.failed) {
+      ERROR_LOG("SaveState", "Save state failure at %s", p.badTitle)
+      return null
+    }
+    return p.bytes.subarray(0, p.pos)
+  }
+
+  // LoadPtr. Returns "" or the section that failed.
+  function state_read(bytes) {
+    var p = new PointerWrap(bytes)
+    try {
+      SaveStart_DoState(p, false)
+    } catch (e) {
+      // JS: where a broken state would make the C++ crash.
+      ERROR_LOG("SaveState", "%s", e.message)
+      p.SetError()
+    }
+    return p.failed ? p.badTitle : ""
+  }
+
+  // --- The file ---
+
+  // Takes the state as it is now. Its file is made by SaveState_Compress, later.
+  function SaveState_Save() {
+    var state = state_write(true)
+    var title = g_paramSFO.GetValueString("TITLE")
+    if (!state) {
+      throw new Error("Failed to save state")
+    }
+    if (!title) {
+      // A program that is not a game
+      title = g_CoreParameter.fileToStart
+      title = title.slice(title.lastIndexOf("/") + 1)
+    }
+    return { title: title, file: new ZstdWriter(state, STATE_HEADER_SIZE) }
+  }
+
+  // Compresses some more, and returns the bytes of the file when it is done: PPSSPP
+  // does it in another thread.
+  function SaveState_Compress(save) {
+    var p
+    var data = save.file.run()
+    if (!data) {
+      return null
+    }
+    p = new PointerWrap(null, STATE_HEADER_SIZE)
+    Do_s32(p, STATE_REVISION)
+    Do_s32(p, STATE_COMPRESS_ZSTD)
+    Do_u32(p, data.length - STATE_HEADER_SIZE)
+    Do_u32(p, save.file.src.length)
+    Do_cstring(p, PPSSPP_GIT_VERSION, 32)
+    Do_cstring(p, save.title, 128)
+    data.set(p.bytes.subarray(0, STATE_HEADER_SIZE))
+    return data
+  }
+
+  var state_savedBy = ""
+
+  // Reads the file. Throws an Error if it is not one.
+  function state_readFile(bytes) {
+    var bad = "Failed to load state"
+    var p = new PointerWrap(bytes)
+    var revision = Do_s32(p, 0)
+    var compress = Do_s32(p, 0)
+    var expected = Do_u32(p, 0)
+    var size = Do_u32(p, 0)
+    var start = revision === STATE_REVISION ? STATE_HEADER_SIZE : 48
+    var out
+    // Use the version that wrote it as a guess for saveStateInitialGitVersion.
+    state_savedBy = ser_text(p, "", 32, 32)
+    if (
+      p.failed ||
+      revision < 4 ||
+      revision > STATE_REVISION ||
+      expected !== bytes.length - start ||
+      (compress && size > STATE_MAX_SIZE)
+    ) {
+      throw new Error(bad)
+    }
+    bytes = bytes.subarray(start)
+    if (compress === STATE_COMPRESS_NONE) {
+      return bytes
+    }
+    try {
+      if (compress === STATE_COMPRESS_SNAPPY) {
+        out = snappy_uncompress(bytes, size)
+      } else if (compress === STATE_COMPRESS_ZSTD) {
+        out = zstd_decompress(bytes, size)
+      }
+    } catch (e) {
+      ERROR_LOG("SaveState", "%s", e.message)
+    }
+    if (!out) {
+      throw new Error(bad)
+    }
+    return out
+  }
+
+  // [major, minor, revision, commits] of "v1.2.3-45-gabcdef0", or null.
+  function state_version(text) {
+    var m = /^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-(\d+)-g[0-9a-f]+)?/.exec(text)
+    return m && [m[1] | 0, m[2] | 0, m[3] | 0, m[4] | 0]
+  }
+
+  // Only a state from a newer version is expected to fail.
+  // JS: the first versions of eight sections are not read here (VPL 1, sceMpeg 1 and 2,
+  // MpegContext 1, PsmfPlayer 1 to 3, sceDisplay 1, sceFont 1, sceNet 1 to 3, sceNetAdhoc
+  // 1 to 7), nor states without names of sections: they fail with the other message.
+  function state_failureMessage(savedBy, failed) {
+    var state = state_version(savedBy)
+    var ours = state_version(PPSSPP_GIT_VERSION)
+    var i = 0
+    while (state && i < 3 && state[i] === ours[i]) {
+      i = i + 1
+    }
+    if (state && state[i] > ours[i]) {
+      return "Failed to load state: Savestate is from a newer version of PPSSPP!"
+    }
+    return "Failed to load state (" + failed + ")"
+  }
+
+  // The name that PPSSPP gives to its first one.
+  function SaveState_FileName() {
+    return (
+      g_paramSFO.GetValueString("DISC_ID") +
+      "_" +
+      g_paramSFO.GetValueString("DISC_VERSION") +
+      "_0.ppst"
+    )
+  }
+
+  // Returns a warning for the user, or "".
+  function SaveState_Load(bytes) {
+    var state = state_readFile(bytes)
+    // A state that fails half way leaves a mix: go back to what there was.
+    var before = state_write(false)
+    var failed
+    // JS: PPSSPP boots the game that the state is of (PeekBootInfo). Before version 6
+    // the state does not say it.
+    failed = utf8Decode(state, 20, 20 + 15).split("\0")[0]
+    if (state[16] >= 6 && failed !== g_paramSFO.GetValueString("DISC_ID")) {
+      throw new Error("The state is of another game (" + failed + ").")
+    }
+    saveStateInitialGitVersion = state_savedBy
+    failed = state_read(state)
+    if (failed) {
+      ERROR_LOG("SaveState", "Load state failure at %s", failed)
+      if (!before || state_read(before)) {
+        // Nothing of it can be used.
+        core_fail("The state could not be loaded")
+      }
+      throw new Error(state_failureMessage(state_savedBy, failed))
+    }
+    // It replaces whatever crashed.
+    core_errorText = ""
+    if (coreState === CORE_RUNTIME_ERROR) {
+      coreState = CORE_RUNNING_CPU
+    }
+    if (
+      saveDataGeneration !== lastSaveDataGeneration &&
+      saveDataGeneration !== 0 &&
+      lastSaveDataGeneration !== 0
+    ) {
+      return saveDataGeneration < lastSaveDataGeneration
+        ? "Loaded. Game may refuse to save over newer savedata."
+        : "Loaded. Game may refuse to save over different savedata."
+    }
+    return ""
+  }
+
+  // --- Snappy: only reading (its format; the library itself is not here) ---
+
+  // Copies what there is already in out, also where both parts overlap.
+  function state_copy(out, at, offset, n) {
+    var end = at + n
+    if (offset >= n && n > 32) {
+      out.set(out.subarray(at - offset, end - offset), at)
+      return
+    }
+    while (at < end) {
+      out[at] = out[at - offset]
+      at = at + 1
+    }
+  }
+
+  // Returns the bytes, or null if they are damaged.
+  function snappy_uncompress(src, size) {
+    var out = new Uint8Array(size)
+    var end = src.length
+    var pos = 0
+    var at = 0
+    var shift = 0
+    var total = 0
+    var offset
+    var tag
+    var n
+    do {
+      tag = src[pos]
+      total = (total | ((tag & 0x7f) << shift)) >>> 0
+      shift = shift + 7
+      pos = pos + 1
+    } while (tag & 0x80 && shift < 32)
+    if (total !== size) {
+      return null
+    }
+    while (pos < end) {
+      tag = src[pos]
+      pos = pos + 1
+      n = (tag >> 2) + 1
+      if ((tag & 3) === 0) {
+        if (n > 60) {
+          shift = n - 60
+          n = 0
+          for (offset = 0; offset < shift; offset++) {
+            n = (n | (src[pos + offset] << (offset * 8))) >>> 0
+          }
+          n = n + 1
+          pos = pos + shift
+        }
+        if (n > end - pos || n > size - at) {
+          return null
+        }
+        if (n > 32) {
+          out.set(src.subarray(pos, pos + n), at)
+        } else {
+          for (offset = 0; offset < n; offset++) {
+            out[at + offset] = src[pos + offset]
+          }
+        }
+        pos = pos + n
+        at = at + n
+        continue
+      }
+      if ((tag & 3) === 1) {
+        n = ((tag >> 2) & 7) + 4
+        offset = ((tag >> 5) << 8) | src[pos]
+        pos = pos + 1
+      } else {
+        offset = src[pos] | (src[pos + 1] << 8)
+        pos = pos + 2
+        if ((tag & 3) === 3) {
+          offset = (offset | (src[pos] << 16) | (src[pos + 1] << 24)) >>> 0
+          pos = pos + 2
+        }
+      }
+      if (!offset || offset > at || n > size - at) {
+        return null
+      }
+      state_copy(out, at, offset, n)
+      at = at + n
+    }
+    return at === size ? out : null
+  }
+
+  // --- Zstandard: reading (RFC 8878; the library itself is not here) ---
+
+  var ZSTD_LL_EXTRA = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7,
+    8, 9, 10, 11, 12, 13, 14, 15, 16,
+  ]
+  var ZSTD_ML_EXTRA = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16,
+  ]
+  // The tables of the codes when a block has none: [bits, how often each one is]
+  var ZSTD_LL_DEFAULT = [
+    6,
+    [
+      4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3,
+      2, 1, 1, 1, 1, 1, -1, -1, -1, -1,
+    ],
+  ]
+  var ZSTD_OF_DEFAULT = [
+    5,
+    [
+      1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+      -1, -1, -1,
+    ],
+  ]
+  var ZSTD_ML_DEFAULT = [
+    6,
+    [
+      1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+      -1, -1,
+    ],
+  ]
+
+  var zstd_src = null
+  var zstd_at = 0 // the next byte
+  var zstd_end = 0 // of the block
+  // A stream that is read from its end: from the byte "from", with so many bits left.
+  var zstd_from = 0
+  var zstd_bits = 0
+
+  function zstd_fail() {
+    throw new Error("Damaged Zstandard data")
+  }
+
+  function zstd_log2(x) {
+    var n = 0
+    while (x > 1) {
+      x = x >>> 1
+      n = n + 1
+    }
+    return n
+  }
+
+  function zstd_openStream(from, to) {
+    var last = to > from ? zstd_src[to - 1] : 0
+    if (!last) {
+      zstd_fail()
+    }
+    zstd_from = from
+    // The highest bit that is set only tells where it ends.
+    zstd_bits = (to - from - 1) * 8 + zstd_log2(last)
+  }
+
+  // Up to 24 bits. Those before the start of the stream are 0.
+  function zstd_read(n) {
+    var pos = zstd_bits - n
+    var at
+    zstd_bits = pos
+    if (n === 0) {
+      return 0
+    }
+    if (pos < 0) {
+      if (pos <= -n) {
+        return 0
+      }
+      at = zstd_from
+      return (
+        (((zstd_src[at] | (zstd_src[at + 1] << 8) | (zstd_src[at + 2] << 16)) &
+          ((1 << (n + pos)) - 1)) <<
+          -pos) >>>
+        0
+      )
+    }
+    at = zstd_from + (pos >> 3)
+    return (
+      ((zstd_src[at] |
+        (zstd_src[at + 1] << 8) |
+        (zstd_src[at + 2] << 16) |
+        (zstd_src[at + 3] << 24)) >>>
+        (pos & 7)) &
+      ((1 << n) - 1)
+    )
+  }
+
+  function zstd_makeTable(log, counts) {
+    var size = 1 << log
+    var symbols = new Uint8Array(size)
+    var bits = new Uint8Array(size)
+    var bases = new Uint16Array(size)
+    var next = []
+    var high = size
+    var step = (size >> 1) + (size >> 3) + 3
+    var pos = 0
+    var i
+    var j
+    var s
+    for (s = 0; s < counts.length; s++) {
+      next[s] = counts[s]
+      if (counts[s] === -1) {
+        high = high - 1
+        symbols[high] = s
+        next[s] = 1
+      }
+    }
+    for (s = 0; s < counts.length; s++) {
+      for (j = 0; j < counts[s]; j++) {
+        symbols[pos] = s
+        do {
+          pos = (pos + step) & (size - 1)
+        } while (pos >= high)
+      }
+    }
+    for (i = 0; i < size; i++) {
+      s = symbols[i]
+      bits[i] = log - zstd_log2(next[s])
+      bases[i] = (next[s] << bits[i]) - size
+      next[s] = next[s] + 1
+    }
+    return { log: log, symbols: symbols, bits: bits, bases: bases }
+  }
+
+  // How often each code is, as it is written before the data.
+  function zstd_readTable(maxLog, maxSymbol) {
+    var pos = 0 // in bits
+    var start = zstd_at
+    var counts = []
+    var log
+    var left
+    var n
+    var v
+    var low
+
+    function read(count) {
+      var at = start + (pos >> 3)
+      var x =
+        zstd_src[at] |
+        (zstd_src[at + 1] << 8) |
+        (zstd_src[at + 2] << 16) |
+        (zstd_src[at + 3] << 24)
+      x = (x >>> (pos & 7)) & ((1 << count) - 1)
+      pos = pos + count
+      return x
+    }
+
+    log = read(4) + 5
+    if (log > maxLog) {
+      zstd_fail()
+    }
+    left = 1 << log
+    while (left > 0 && counts.length <= maxSymbol) {
+      n = zstd_log2(left + 1) + 1
+      v = read(n)
+      low = (1 << (n - 1)) - 1
+      if ((v & low) < (1 << n) - 2 - left) {
+        // It has one bit less.
+        pos -= 1
+        v = v & low
+      } else if (v > low) {
+        v -= (1 << n) - 2 - left
+      }
+      v -= 1
+      counts.push(v)
+      left -= Math.abs(v)
+      if (v === 0) {
+        do {
+          v = read(2)
+          for (n = 0; n < v; n++) {
+            counts.push(0)
+          }
+        } while (v === 3 && counts.length <= maxSymbol)
+      }
+    }
+    zstd_at = start + ((pos + 7) >> 3)
+    if (left !== 0 || counts.length > maxSymbol + 1 || zstd_at > zstd_end) {
+      zstd_fail()
+    }
+    return zstd_makeTable(log, counts)
+  }
+
+  // The codes of the literals: { log, symbols, bits }, by the next log bits.
+  function zstd_readHuffman() {
+    var first = zstd_src[zstd_at]
+    var weights = []
+    var total = 0
+    var pos = 0
+    var end
+    var table
+    var a
+    var b
+    var log
+    var i
+    var j
+    var w
+    zstd_at = zstd_at + 1
+    if (first >= 128) {
+      for (i = 0; i < first - 127; i++) {
+        w = zstd_src[zstd_at + (i >> 1)]
+        weights.push(i & 1 ? w & 15 : w >> 4)
+      }
+      zstd_at = zstd_at + ((first - 126) >> 1)
+    } else {
+      end = zstd_at + first
+      table = zstd_readTable(6, 255)
+      zstd_openStream(zstd_at, end)
+      a = zstd_read(table.log)
+      b = zstd_read(table.log)
+      while (weights.length < 255) {
+        weights.push(table.symbols[a])
+        a = table.bases[a] + zstd_read(table.bits[a])
+        if (zstd_bits < 0) {
+          weights.push(table.symbols[b])
+          break
+        }
+        // The two take turns.
+        i = a
+        a = b
+        b = i
+      }
+      zstd_at = end
+    }
+    for (i = 0; i < weights.length; i++) {
+      total = total + ((1 << weights[i]) >> 1)
+    }
+    log = zstd_log2(total) + 1
+    // The last one is not written: it is what is left.
+    w = (1 << log) - total
+    if (!total || log > 11 || w & (w - 1) || weights.length > 255) {
+      zstd_fail()
+    }
+    weights.push(zstd_log2(w) + 1)
+    table = {
+      log: log,
+      symbols: new Uint8Array(1 << log),
+      bits: new Uint8Array(1 << log),
+    }
+    for (w = 1; w <= log; w++) {
+      for (i = 0; i < weights.length; i++) {
+        if (weights[i] === w) {
+          for (j = 0; j < 1 << (w - 1); j++) {
+            table.symbols[pos] = i
+            table.bits[pos] = log + 1 - w
+            pos = pos + 1
+          }
+        }
+      }
+    }
+    return table
+  }
+
+  function zstd_readLiterals(table, from, to, out, at, end) {
+    var src = zstd_src
+    var symbols = table.symbols
+    var bits = table.bits
+    var log = table.log
+    var mask = (1 << log) - 1
+    var left
+    var pos
+    var i
+    var v
+    zstd_openStream(from, to)
+    left = zstd_bits
+    while (at < end && left >= log) {
+      pos = left - log
+      i = from + (pos >> 3)
+      v = ((src[i] | (src[i + 1] << 8) | (src[i + 2] << 16)) >> (pos & 7)) & mask
+      out[at] = symbols[v]
+      left -= bits[v]
+      at = at + 1
+    }
+    while (at < end) {
+      // The last ones, with zeros after the end
+      zstd_bits = left
+      v = zstd_read(log)
+      out[at] = symbols[v]
+      left -= bits[v]
+      at = at + 1
+    }
+    if (left !== 0) {
+      zstd_fail()
+    }
+  }
+
+  // The part of a block with the literals. h keeps the tables from block to block.
+  function zstd_literalsSection(h) {
+    var src = zstd_src
+    var at = zstd_at
+    var type = src[at] & 3
+    var format = (src[at] >> 2) & 3
+    var head
+    var size
+    var packed
+    var out
+    var from
+    var part
+    var i
+    var n
+    if (type < 2) {
+      head = format === 1 ? 2 : format === 3 ? 3 : 1
+      size = src[at] >> (head === 1 ? 3 : 4)
+      if (head > 1) {
+        size = size | (src[at + 1] << 4)
+      }
+      if (head > 2) {
+        size = size | (src[at + 2] << 12)
+      }
+      zstd_at = at + head + (type ? 1 : size)
+      if (zstd_at > zstd_end) {
+        zstd_fail()
+      }
+      if (!type) {
+        return src.subarray(at + head, zstd_at)
+      }
+      out = new Uint8Array(size)
+      fillArray(out, src[at + head])
+      return out
+    }
+    n = format < 2 ? 10 : format === 2 ? 14 : 18
+    head = (4 + n * 2) >> 3
+    // Two numbers of n bits after the first four
+    size =
+      ((src[at] | (src[at + 1] << 8) | (src[at + 2] << 16)) >> 4) & ((1 << n) - 1)
+    i = 4 + n
+    packed =
+      ((src[at + (i >> 3)] |
+        (src[at + (i >> 3) + 1] << 8) |
+        (src[at + (i >> 3) + 2] << 16)) >>
+        (i & 7)) &
+      ((1 << n) - 1)
+    zstd_at = at + head
+    from = zstd_at + packed
+    if (from > zstd_end) {
+      zstd_fail()
+    }
+    if (type === 2) {
+      h.huffman = zstd_readHuffman()
+    } else if (!h.huffman) {
+      zstd_fail()
+    }
+    at = zstd_at
+    zstd_at = from
+    out = new Uint8Array(size)
+    if (format === 0) {
+      zstd_readLiterals(h.huffman, at, from, out, 0, size)
+      return out
+    }
+    // Four streams, after the sizes of the first three
+    part = (size + 3) >> 2
+    from = at + 6
+    for (i = 0; i < 4; i++) {
+      n = i < 3 ? src[at + i * 2] | (src[at + i * 2 + 1] << 8) : zstd_at - from
+      if (n > zstd_at - from) {
+        zstd_fail()
+      }
+      zstd_readLiterals(
+        h.huffman,
+        from,
+        from + n,
+        out,
+        part * i,
+        i < 3 ? part * (i + 1) : size
+      )
+      from = from + n
+    }
+    return out
+  }
+
+  function zstd_sequenceTable(mode, old, normal, maxLog, maxSymbol) {
+    if (mode === 0) {
+      return zstd_makeTable(normal[0], normal[1])
+    }
+    if (mode === 1) {
+      zstd_at = zstd_at + 1
+      return {
+        log: 0,
+        symbols: [zstd_src[zstd_at - 1]],
+        bits: [0],
+        bases: [0],
+      }
+    }
+    if (mode === 2) {
+      return zstd_readTable(maxLog, maxSymbol)
+    }
+    return old || zstd_fail()
+  }
+
+  function zstd_bases(first, extra) {
+    var out = []
+    var i
+    for (i = 0; i < extra.length; i++) {
+      out[i] = first
+      first = first + (1 << extra[i])
+    }
+    return out
+  }
+
+  // A compressed block. Returns where the output goes on.
+  function zstd_block(h, out, at) {
+    var literals = zstd_literalsSection(h)
+    var src = zstd_src
+    var used = 0
+    var offsets = h.offsets
+    var count = src[zstd_at]
+    var modes
+    var ll
+    var ml
+    var of
+    var stateL
+    var stateM
+    var stateO
+    var code
+    var offset
+    var match
+    var n
+    var i
+    zstd_at = zstd_at + 1
+    if (count >= 128) {
+      if (count < 255) {
+        count = ((count - 128) << 8) + src[zstd_at]
+        zstd_at = zstd_at + 1
+      } else {
+        count = src[zstd_at] + (src[zstd_at + 1] << 8) + 0x7f00
+        zstd_at = zstd_at + 2
+      }
+    }
+    if (count) {
+      modes = src[zstd_at]
+      zstd_at = zstd_at + 1
+      ll = zstd_sequenceTable(modes >> 6, h.ll, ZSTD_LL_DEFAULT, 9, 35)
+      of = zstd_sequenceTable((modes >> 4) & 3, h.of, ZSTD_OF_DEFAULT, 8, 31)
+      ml = zstd_sequenceTable((modes >> 2) & 3, h.ml, ZSTD_ML_DEFAULT, 9, 52)
+      h.ll = ll
+      h.of = of
+      h.ml = ml
+      zstd_openStream(zstd_at, zstd_end)
+      stateL = zstd_read(ll.log)
+      stateO = zstd_read(of.log)
+      stateM = zstd_read(ml.log)
+    }
+    for (i = 0; i < count; i++) {
+      code = of.symbols[stateO]
+      if (code > 27) {
+        // Farther than what a state has
+        zstd_fail()
+      }
+      offset = 1 << code
+      if (code > 16) {
+        offset = offset + (zstd_read(code - 16) << 16)
+        code = 16
+      }
+      offset = offset + zstd_read(code)
+      code = ml.symbols[stateM]
+      match = h.mlBases[code] + zstd_read(ZSTD_ML_EXTRA[code])
+      code = ll.symbols[stateL]
+      n = h.llBases[code] + zstd_read(ZSTD_LL_EXTRA[code])
+      if (offset > 3) {
+        offset -= 3
+        offsets[2] = offsets[1]
+        offsets[1] = offsets[0]
+        offsets[0] = offset
+      } else {
+        // One of the last ones
+        code = n ? offset - 1 : offset
+        offset = code === 3 ? offsets[0] - 1 : offsets[code]
+        if (code > 1) {
+          offsets[2] = offsets[1]
+        }
+        if (code > 0) {
+          offsets[1] = offsets[0]
+        }
+        offsets[0] = offset
+      }
+      if (
+        zstd_bits < 0 ||
+        used + n > literals.length ||
+        at + n + match > out.length ||
+        offset < 1 ||
+        offset > at + n
+      ) {
+        zstd_fail()
+      }
+      if (n > 32) {
+        out.set(literals.subarray(used, used + n), at)
+        at = at + n
+        used = used + n
+      } else {
+        while (n > 0) {
+          out[at] = literals[used]
+          at = at + 1
+          used = used + 1
+          n -= 1
+        }
+      }
+      state_copy(out, at, offset, match)
+      at = at + match
+      if (i + 1 < count) {
+        stateL = ll.bases[stateL] + zstd_read(ll.bits[stateL])
+        stateM = ml.bases[stateM] + zstd_read(ml.bits[stateM])
+        stateO = of.bases[stateO] + zstd_read(of.bits[stateO])
+      }
+    }
+    if ((count && zstd_bits !== 0) || at + literals.length - used > out.length) {
+      zstd_fail()
+    }
+    out.set(literals.subarray(used), at)
+    return at + literals.length - used
+  }
+
+  // Returns the bytes. Throws an Error if they are damaged.
+  function zstd_decompress(src, size) {
+    var out = new Uint8Array(size)
+    var at = 0
+    var h
+    var flags
+    var head
+    var type
+    var first
+    var last
+    var hash
+    var n
+    zstd_src = src
+    zstd_at = 0
+    while (zstd_at < src.length) {
+      n = zstd_at
+      head = src[n] | (src[n + 1] << 8) | (src[n + 2] << 16) | (src[n + 3] << 24)
+      if ((head & -16) === 0x184d2a50) {
+        // Not data
+        zstd_at = n + 8 + (src[n + 4] | (src[n + 5] << 8) | (src[n + 6] << 16))
+        continue
+      }
+      flags = src[n + 4]
+      if (head !== (0xfd2fb528 | 0) || flags & 3) {
+        zstd_fail()
+      }
+      // The sizes of the window and of the data: the output is all in one piece.
+      type = flags >> 6
+      zstd_at = n + 5 + (flags & 0x20 ? 0 : 1)
+      zstd_at = zstd_at + (type ? 1 << type : flags & 0x20 ? 1 : 0)
+      h = {
+        huffman: null,
+        ll: null,
+        ml: null,
+        of: null,
+        offsets: [1, 4, 8],
+        llBases: zstd_bases(0, ZSTD_LL_EXTRA),
+        mlBases: zstd_bases(3, ZSTD_ML_EXTRA),
+      }
+      last = 0
+      first = at
+      while (!last) {
+        n = zstd_at
+        head = src[n] | (src[n + 1] << 8) | (src[n + 2] << 16)
+        last = head & 1
+        type = (head >> 1) & 3
+        head = head >> 3
+        zstd_at = n + 3
+        zstd_end = zstd_at + (type === 1 ? 1 : head)
+        if (zstd_end > src.length || type === 3 || (type < 2 && head > size - at)) {
+          zstd_fail()
+        }
+        if (type === 0) {
+          out.set(src.subarray(zstd_at, zstd_end), at)
+          at = at + head
+        } else if (type === 1) {
+          fillArray(out, src[zstd_at], at, at + head)
+          at = at + head
+        } else {
+          at = zstd_block(h, out, at)
+        }
+        zstd_at = zstd_end
+      }
+      if (flags & 4) {
+        n = zstd_at
+        head = src[n] | (src[n + 1] << 8) | (src[n + 2] << 16) | (src[n + 3] << 24)
+        zstd_at = n + 4
+        hash = xxh_start()
+        xxh_update(hash, out, first, first + ((at - first) & -32))
+        if (zstd_at > src.length || head !== xxh_finish(hash, out, first, at)) {
+          zstd_fail()
+        }
+      }
+    }
+    zstd_src = null
+    return at === size ? out : null
+  }
+
+  // --- Zstandard: writing ---
+
+  // Blocks of 128 KB whose literals are not packed, and always the tables of
+  // ZSTD_LL_DEFAULT and the others. Larger than what the library makes, but quick.
+  var ZSTD_BLOCK = 0x20000
+  var ZSTD_WINDOW_LOG = 21
+  var ZSTD_MIN_MATCH = 4
+  var zstd_encoders = null
+  var zstd_out = null
+  var zstd_hold = 0 // bits that do not make a byte yet
+  var zstd_held = 0
+
+  // FSE_buildCTable_wksp
+  function zstd_makeEncoder(log, counts) {
+    var symbols = zstd_makeTable(log, counts).symbols
+    var size = 1 << log
+    var first = []
+    var next = []
+    var states = new Uint16Array(size)
+    var bits = new Int32Array(counts.length)
+    var total = 0
+    var most
+    var i
+    var n
+    for (i = 0; i < counts.length; i++) {
+      n = Math.abs(counts[i])
+      next[i] = total
+      first[i] = total - n
+      // How many bits a state gives (in the high half), less where it changes.
+      most = n > 1 ? log - zstd_log2(n - 1) : log
+      bits[i] = (most << 16) - (n << most)
+      total = total + n
+    }
+    for (i = 0; i < size; i++) {
+      n = symbols[i]
+      states[next[n]] = size + i
+      next[n] = next[n] + 1
+    }
+    return { log: log, states: states, first: new Int32Array(first), bits: bits }
+  }
+
+  // The code of each of the small lengths.
+  function zstd_codes(bases, count) {
+    var out = new Uint8Array(count)
+    var code = 0
+    var i
+    for (i = 0; i < count; i++) {
+      while (bases[code + 1] <= i) {
+        code = code + 1
+      }
+      out[i] = code
+    }
+    return out
+  }
+
+  function zstd_makeEncoders() {
+    var ll = zstd_bases(0, ZSTD_LL_EXTRA)
+    var ml = zstd_bases(0, ZSTD_ML_EXTRA)
+    zstd_encoders = {
+      ll: zstd_makeEncoder(ZSTD_LL_DEFAULT[0], ZSTD_LL_DEFAULT[1]),
+      of: zstd_makeEncoder(ZSTD_OF_DEFAULT[0], ZSTD_OF_DEFAULT[1]),
+      ml: zstd_makeEncoder(ZSTD_ML_DEFAULT[0], ZSTD_ML_DEFAULT[1]),
+      llCodes: zstd_codes(ll, 64),
+      mlCodes: zstd_codes(ml, 128),
+      llBases: ll,
+      mlBases: ml,
+    }
+  }
+
+  // Up to 24 bits
+  function zstd_write(value, n) {
+    var hold = zstd_hold | ((value & ((1 << n) - 1)) << zstd_held)
+    var held = zstd_held + n
+    while (held >= 8) {
+      zstd_out[zstd_at] = hold
+      zstd_at = zstd_at + 1
+      hold = hold >>> 8
+      held -= 8
+    }
+    zstd_hold = hold
+    zstd_held = held
+  }
+
+  function zstd_firstState(e, code) {
+    var n = (e.bits[code] + 0x8000) >> 16
+    return e.states[(((n << 16) - e.bits[code]) >> n) + e.first[code]]
+  }
+
+  function zstd_nextState(e, state, code) {
+    var n = (state + e.bits[code]) >> 16
+    zstd_write(state, n)
+    return e.states[(state >> n) + e.first[code]]
+  }
+
+  function ZstdWriter(src, free) {
+    var size = src.length
+    if (!zstd_encoders) {
+      zstd_makeEncoders()
+    }
+    this.src = src
+    // Three bytes for each block that can not be made smaller
+    this.out = new Uint8Array(free + 32 + size + 3 * Math.ceil(size / ZSTD_BLOCK))
+    this.table = new Int32Array(0x10000)
+    fillArray(this.table, -0x40000000)
+    this.sequences = new Int32Array((ZSTD_BLOCK / ZSTD_MIN_MATCH) * 3)
+    this.pos = 0
+    this.hash = xxh_start()
+    // The magic number, what the header has, the window and the size
+    this.out.set(
+      [
+        0x28,
+        0xb5,
+        0x2f,
+        0xfd,
+        0x84,
+        (ZSTD_WINDOW_LOG - 10) << 3,
+        size,
+        size >> 8,
+        size >> 16,
+        size >> 24,
+      ],
+      free
+    )
+    this.at = free + 10
+  }
+
+  // Looks for what is there already. Returns how many sequences there are: literals,
+  // bytes that are the same, how far back.
+  ZstdWriter.prototype.findMatches = function (start, end) {
+    var src = this.src
+    var table = this.table
+    var sequences = this.sequences
+    var limit = end - ZSTD_MIN_MATCH
+    var far = 1 << ZSTD_WINDOW_LOG
+    var pos = start
+    var literal = start
+    var skip = 64
+    var n = 0
+    var hash
+    var from
+    var last
+    var v
+    while (pos <= limit) {
+      v =
+        src[pos] | (src[pos + 1] << 8) | (src[pos + 2] << 16) | (src[pos + 3] << 24)
+      hash = imul(v, 0x9e3779b1) >>> 16
+      from = table[hash]
+      table[hash] = pos
+      if (
+        pos - from > far ||
+        (src[from] |
+          (src[from + 1] << 8) |
+          (src[from + 2] << 16) |
+          (src[from + 3] << 24)) !==
+          v
+      ) {
+        // The longer nothing is found, the larger the steps.
+        pos = pos + (skip >> 6)
+        skip = skip + 1
+        continue
+      }
+      last = pos + 4
+      v = pos - from
+      while (last < end && src[last] === src[last - v]) {
+        last = last + 1
+      }
+      while (pos > literal && from > 0 && src[pos - 1] === src[from - 1]) {
+        pos -= 1
+        from -= 1
+      }
+      sequences[n] = pos - literal
+      sequences[n + 1] = last - pos
+      sequences[n + 2] = v
+      n = n + 3
+      pos = last
+      literal = last
+      skip = 64
+    }
+    return n / 3
+  }
+
+  // ZSTD_encodeSequences: from the last one to the first.
+  ZstdWriter.prototype.writeSequences = function (count) {
+    var e = zstd_encoders
+    var sequences = this.sequences
+    var ll = e.ll
+    var ml = e.ml
+    var of = e.of
+    var stateL = 0
+    var stateM = 0
+    var stateO = 0
+    var i
+    var l
+    var m
+    var o
+    var codeL
+    var codeM
+    var codeO
+    zstd_hold = 0
+    zstd_held = 0
+    for (i = count * 3 - 3; i >= 0; i -= 3) {
+      l = sequences[i]
+      m = sequences[i + 1] - 3
+      o = sequences[i + 2] + 3
+      codeL = l < 64 ? e.llCodes[l] : zstd_log2(l) + 19
+      codeM = m < 128 ? e.mlCodes[m] : zstd_log2(m) + 36
+      codeO = zstd_log2(o)
+      if (i === count * 3 - 3) {
+        stateM = zstd_firstState(ml, codeM)
+        stateO = zstd_firstState(of, codeO)
+        stateL = zstd_firstState(ll, codeL)
+      } else {
+        stateO = zstd_nextState(of, stateO, codeO)
+        stateM = zstd_nextState(ml, stateM, codeM)
+        stateL = zstd_nextState(ll, stateL, codeL)
+      }
+      zstd_write(l - e.llBases[codeL], ZSTD_LL_EXTRA[codeL])
+      zstd_write(m - e.mlBases[codeM], ZSTD_ML_EXTRA[codeM])
+      zstd_write(o, codeO)
+    }
+    zstd_write(stateM, ml.log)
+    zstd_write(stateO, of.log)
+    zstd_write(stateL, ll.log)
+    // A bit that tells where it ends
+    zstd_write(1, 1)
+    if (zstd_held) {
+      zstd_write(0, 8 - zstd_held)
+    }
+  }
+
+  ZstdWriter.prototype.writeBlock = function (start, end) {
+    var src = this.src
+    var out = this.out
+    var sequences = this.sequences
+    var count = this.findMatches(start, end)
+    var last = end === src.length ? 1 : 0
+    var head = this.at
+    var literals = end - start
+    var size = end - start
+    var type = 2
+    var pos = start
+    var i
+    for (i = 0; i < count; i++) {
+      literals -= sequences[i * 3 + 1]
+    }
+    zstd_out = out
+    zstd_at = head + 3
+    // Not worth it, if there is not a byte less for each four of a sequence
+    if (literals + count * 4 + 16 < size) {
+      i = (literals << 4) | 12
+      out[zstd_at] = i
+      out[zstd_at + 1] = i >> 8
+      out[zstd_at + 2] = i >> 16
+      zstd_at = zstd_at + 3
+      for (i = 0; i < count; i++) {
+        out.set(src.subarray(pos, pos + sequences[i * 3]), zstd_at)
+        zstd_at = zstd_at + sequences[i * 3]
+        pos = pos + sequences[i * 3] + sequences[i * 3 + 1]
+      }
+      out.set(src.subarray(pos, end), zstd_at)
+      zstd_at = zstd_at + end - pos
+      if (count < 128) {
+        out[zstd_at] = count
+      } else if (count < 0x7f00) {
+        out[zstd_at] = (count >> 8) + 128
+        out[zstd_at + 1] = count
+        zstd_at = zstd_at + 1
+      } else {
+        out[zstd_at] = 255
+        out[zstd_at + 1] = count - 0x7f00
+        out[zstd_at + 2] = (count - 0x7f00) >> 8
+        zstd_at = zstd_at + 2
+      }
+      // The three tables are the default ones.
+      out[zstd_at + 1] = 0
+      zstd_at = zstd_at + 2
+      this.writeSequences(count)
+      size = zstd_at - head - 3
+    }
+    if (size >= end - start) {
+      type = 0
+      size = end - start
+      out.set(src.subarray(start, end), head + 3)
+    }
+    i = last | (type << 1) | (size << 3)
+    out[head] = i
+    out[head + 1] = i >> 8
+    out[head + 2] = i >> 16
+    this.at = head + 3 + size
+    zstd_out = null
+  }
+
+  // One more block. Returns all that is written after the last one, or null.
+  ZstdWriter.prototype.run = function () {
+    var src = this.src
+    var end = Math.min(this.pos + ZSTD_BLOCK, src.length)
+    var sum
+    this.writeBlock(this.pos, end)
+    xxh_update(this.hash, src, this.pos, this.pos + ((end - this.pos) & -32))
+    this.pos = end
+    if (end < src.length) {
+      return null
+    }
+    sum = xxh_finish(this.hash, src, 0, end)
+    this.out[this.at] = sum
+    this.out[this.at + 1] = sum >> 8
+    this.out[this.at + 2] = sum >> 16
+    this.out[this.at + 3] = sum >> 24
+    return this.out.subarray(0, this.at + 4)
+  }
+
+  // --- XXH64: the checksum of a file of Zstandard is its low half ---
+
+  // A 64 bit product is made of pieces of 16 bits.
+  var XXH_P1 = [0x85ebca87 | 0, 0x9e3779b1 | 0]
+  var XXH_P2 = [0x27d4eb4f, 0xc2b2ae3d | 0]
+  var XXH_P3 = [0x9e3779f9 | 0, 0x165667b1]
+  var XXH_P4 = [0xc2b2ae63 | 0, 0x85ebca77 | 0]
+  var XXH_P5 = [0x165667c5, 0x27d4eb2f]
+  var xxh_lo = 0
+  var xxh_hi = 0
+
+  function xxh_add(lo, hi) {
+    var sum = (xxh_lo >>> 0) + (lo >>> 0)
+    xxh_hi = (xxh_hi + hi + (sum > 0xffffffff ? 1 : 0)) | 0
+    xxh_lo = sum | 0
+  }
+
+  function xxh_mul(p) {
+    var a = xxh_lo & 0xffff
+    var b = xxh_lo >>> 16
+    var c = p[0] & 0xffff
+    var d = p[0] >>> 16
+    var ac = a * c
+    var mid = b * c + (ac >>> 16)
+    var mid2 = (mid % 0x10000) + a * d
+    xxh_hi =
+      (b * d +
+        Math.floor(mid / 0x10000) +
+        Math.floor(mid2 / 0x10000) +
+        imul(xxh_lo, p[1]) +
+        imul(xxh_hi, p[0])) |
+      0
+    xxh_lo = ((mid2 & 0xffff) << 16) | (ac & 0xffff)
+  }
+
+  function xxh_rotl(n) {
+    var lo = xxh_lo
+    var hi = xxh_hi
+    if (n >= 32) {
+      lo = xxh_hi
+      hi = xxh_lo
+      n -= 32
+    }
+    xxh_lo = n ? (lo << n) | (hi >>> (32 - n)) : lo
+    xxh_hi = n ? (hi << n) | (lo >>> (32 - n)) : hi
+  }
+
+  function xxh_xorShift(n) {
+    var lo = xxh_lo
+    var hi = xxh_hi
+    if (n >= 32) {
+      xxh_lo = lo ^ (hi >>> (n - 32))
+    } else {
+      xxh_lo = lo ^ ((lo >>> n) | (hi << (32 - n)))
+      xxh_hi = hi ^ (hi >>> n)
+    }
+  }
+
+  // One of the four lanes, 32 bytes apart: the hot loop, with everything in it.
+  function xxh_lane(b, at, end, lo, hi) {
+    var x
+    var y
+    var a
+    var c
+    var ac
+    var mid
+    var mid2
+    for (; at < end; at = at + 32) {
+      x = b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+      y = b[at + 4] | (b[at + 5] << 8) | (b[at + 6] << 16) | (b[at + 7] << 24)
+      // lane += data * P2
+      a = x & 0xffff
+      c = x >>> 16
+      ac = a * 0xeb4f
+      mid = c * 0xeb4f + (ac >>> 16)
+      mid2 = (mid & 0xffff) + a * 0x27d4
+      y =
+        (c * 0x27d4 +
+          (mid >>> 16) +
+          (mid2 >>> 16) +
+          imul(x, 0xc2b2ae3d) +
+          imul(y, 0x27d4eb4f)) |
+        0
+      x = (mid2 << 16) | (ac & 0xffff)
+      mid = (lo >>> 0) + (x >>> 0)
+      hi = (hi + y + (mid > 0xffffffff ? 1 : 0)) | 0
+      lo = mid | 0
+      // rotl 31
+      x = (lo << 31) | (hi >>> 1)
+      hi = (hi << 31) | (lo >>> 1)
+      lo = x
+      // *= P1
+      a = lo & 0xffff
+      c = lo >>> 16
+      ac = a * 0xca87
+      mid = c * 0xca87 + (ac >>> 16)
+      mid2 = (mid & 0xffff) + a * 0x85eb
+      hi =
+        (c * 0x85eb +
+          (mid >>> 16) +
+          (mid2 >>> 16) +
+          imul(lo, 0x9e3779b1) +
+          imul(hi, 0x85ebca87)) |
+        0
+      lo = (mid2 << 16) | (ac & 0xffff)
+    }
+    xxh_lo = lo
+    xxh_hi = hi
+  }
+
+  function xxh_word(b, at, n) {
+    var lo = b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+    xxh_lo = lo
+    xxh_hi =
+      n === 8
+        ? b[at + 4] | (b[at + 5] << 8) | (b[at + 6] << 16) | (b[at + 7] << 24)
+        : 0
+  }
+
+  // The four lanes: P1 + P2, P2, 0 and -P1
+  function xxh_start() {
+    xxh_lo = XXH_P1[0]
+    xxh_hi = XXH_P1[1]
+    xxh_add(XXH_P2[0], XXH_P2[1])
+    return [[xxh_lo, xxh_hi], XXH_P2, [0, 0], [-XXH_P1[0] | 0, ~XXH_P1[1]]]
+  }
+
+  // Goes on by a multiple of 32 bytes.
+  function xxh_update(lanes, b, from, to) {
+    var i
+    for (i = 0; i < 4; i++) {
+      xxh_lane(b, from + i * 8, to, lanes[i][0], lanes[i][1])
+      lanes[i] = [xxh_lo, xxh_hi]
+    }
+  }
+
+  // The rest of the bytes: those of from to to, all together.
+  function xxh_finish(lanes, b, from, to) {
+    var size = to - from
+    var end = from + (size & -32)
+    var hash
+    var i
+    if (size >= 32) {
+      hash = [0, 0]
+      for (i = 0; i < 4; i++) {
+        xxh_lo = lanes[i][0]
+        xxh_hi = lanes[i][1]
+        xxh_rotl([1, 7, 12, 18][i])
+        xxh_add(hash[0], hash[1])
+        hash = [xxh_lo, xxh_hi]
+      }
+      for (i = 0; i < 4; i++) {
+        xxh_lo = lanes[i][0]
+        xxh_hi = lanes[i][1]
+        xxh_mul(XXH_P2)
+        xxh_rotl(31)
+        xxh_mul(XXH_P1)
+        xxh_lo = xxh_lo ^ hash[0]
+        xxh_hi = xxh_hi ^ hash[1]
+        xxh_mul(XXH_P1)
+        xxh_add(XXH_P4[0], XXH_P4[1])
+        hash = [xxh_lo, xxh_hi]
+      }
+    } else {
+      hash = XXH_P5
+      end = from
+    }
+    xxh_lo = hash[0]
+    xxh_hi = hash[1]
+    xxh_add(size | 0, 0)
+    while (end + 8 <= to) {
+      hash = [xxh_lo, xxh_hi]
+      xxh_word(b, end, 8)
+      xxh_mul(XXH_P2)
+      xxh_rotl(31)
+      xxh_mul(XXH_P1)
+      xxh_lo = xxh_lo ^ hash[0]
+      xxh_hi = xxh_hi ^ hash[1]
+      xxh_rotl(27)
+      xxh_mul(XXH_P1)
+      xxh_add(XXH_P4[0], XXH_P4[1])
+      end = end + 8
+    }
+    if (end + 4 <= to) {
+      hash = [xxh_lo, xxh_hi]
+      xxh_word(b, end, 4)
+      xxh_mul(XXH_P1)
+      xxh_lo = xxh_lo ^ hash[0]
+      xxh_hi = xxh_hi ^ hash[1]
+      xxh_rotl(23)
+      xxh_mul(XXH_P2)
+      xxh_add(XXH_P3[0], XXH_P3[1])
+      end = end + 4
+    }
+    while (end < to) {
+      hash = [xxh_lo, xxh_hi]
+      xxh_lo = b[end]
+      xxh_hi = 0
+      xxh_mul(XXH_P5)
+      xxh_lo = xxh_lo ^ hash[0]
+      xxh_hi = xxh_hi ^ hash[1]
+      xxh_rotl(11)
+      xxh_mul(XXH_P1)
+      end = end + 1
+    }
+    xxh_xorShift(33)
+    xxh_mul(XXH_P2)
+    xxh_xorShift(29)
+    xxh_mul(XXH_P3)
+    xxh_xorShift(32)
+    return xxh_lo
+  }
+
   //### kernel.js ###########################################################
 
   // Core/HLE/sceKernel.cpp: starts and stops the parts of the system, the tables
@@ -14410,6 +16915,30 @@
   function __CheatInit() {
     CheatEvent = CoreTiming_RegisterEvent("CheatEvent", hleCheat)
     CoreTiming_ScheduleEvent(msToCycles(1000), CheatEvent, 0)
+  }
+
+  function __CheatDoState(p) {
+    var s
+    s = p.Section("CwCheat", 2, 0)
+    if (!s) {
+      if (p.mode === MODE_READ) {
+        CheatEvent = CoreTiming_RestoreRegisterEvent(-1, "CheatEvent", hleCheat)
+        CoreTiming_RemoveEvent(CheatEvent)
+        CoreTiming_ScheduleEvent(msToCycles(1000), CheatEvent, 0)
+      }
+      return
+    }
+    CheatEvent = CoreTiming_RestoreRegisterEvent(
+      Do_s32(p, CheatEvent),
+      "CheatEvent",
+      hleCheat
+    )
+    if (s < 2) {
+      // Before this we did not have a checkpoint, so force one in.
+      CoreTiming_RemoveEvent(CheatEvent)
+      CoreTiming_ScheduleEvent(msToCycles(1000), CheatEvent, 0)
+    }
+    p.EndSection()
   }
 
   function __KernelInit() {
@@ -14527,6 +17056,8 @@
       __VaudioInit()
     }
     __CheatInit()
+    __KUBridgeInit()
+    __SystemCtrlInit()
     if (typeof __HeapInit === "function") {
       __HeapInit()
     }
@@ -14566,6 +17097,7 @@
     if (typeof __NpDrmInit === "function") {
       __NpDrmInit()
     }
+    SaveState_Init()
     if (typeof __PPGeInit === "function") {
       __PPGeInit()
     }
@@ -14681,6 +17213,94 @@
     CoreTiming_ClearPendingEvents()
     CoreTiming_UnregisterAllEvents()
     kernelRunning = false
+  }
+
+  function __KernelDoState(p) {
+    var s
+    s = p.Section("Kernel", 2, 1)
+    if (!s) {
+      return
+    }
+    kernelRunning = Do_bool(p, kernelRunning)
+    kernelObjects.DoState(p)
+    if (s >= 2) {
+      registeredExitCbId = Do_s32(p, registeredExitCbId)
+    } else if (p.mode === MODE_READ) {
+      registeredExitCbId = 0
+    }
+    p.EndSection()
+
+    if (!p.Section("Kernel Modules", 1)) {
+      return
+    }
+    __InterruptsDoState(p)
+    // Memory needs to be after kernel objects, which may free kernel memory.
+    __KernelMemoryDoState(p)
+    __KernelThreadingDoState(p)
+    __KernelAlarmDoState(p)
+    __KernelVTimerDoState(p)
+    __KernelEventFlagDoState(p)
+    __KernelMbxDoState(p)
+    __KernelModuleDoState(p)
+    __KernelMsgPipeDoState(p)
+    __KernelMutexDoState(p)
+    __KernelSemaDoState(p)
+    __KernelTimeDoState(p)
+    p.EndSection()
+
+    if (!p.Section("HLE Modules", 1)) {
+      return
+    }
+    __AtracDoState(p)
+    __AudioDoState(p)
+    __CccDoState(p)
+    __CtrlDoState(p)
+    __DisplayDoState(p)
+    __FontDoState(p)
+    __GeDoState(p)
+    __ImposeDoState(p)
+    __IoDoState(p)
+    __JpegDoState(p)
+    __Mp3DoState(p)
+    __MpegDoState(p)
+    __MpegBaseDoState(p)
+    __VideocodecDoState(p)
+    __KUBridgeDoState(p)
+    __SystemCtrlDoState(p)
+    __NetDoState(p)
+    __NetAdhocDoState(p)
+    __PowerDoState(p)
+    __PsmfDoState(p)
+    __PsmfPlayerDoState(p)
+    __RtcDoState(p)
+    __SasDoState(p)
+    __SslDoState(p)
+    __UmdDoState(p)
+    __UtilityDoState(p)
+    __UsbDoState(p)
+    __VaudioDoState(p)
+    __HeapDoState(p)
+    __PPGeDoState(p)
+    __CheatDoState(p)
+    __sceAudiocodecDoState(p)
+    __VideoPmpDoState(p)
+    __AACDoState(p)
+    __UsbGpsDoState(p)
+    __UsbMicDoState(p)
+    __RegDoState(p)
+    __DmacDoState(p)
+    __UsbCamDoState(p)
+    __NpDrmDoState(p)
+    __PopsBootDoState(p)
+    p.EndSection()
+
+    if (!p.Section("Kernel Cleanup", 1)) {
+      return
+    }
+    __InterruptsDoStateLate(p)
+    __KernelThreadingDoStateLate(p)
+    Reporting_DoState(p)
+    p.EndSection()
   }
 
   function __KernelIsRunning() {
@@ -16332,7 +18952,6 @@
   var WAITTYPE_USB = 26 // fake
   // eslint-disable-next-line no-unused-vars
   var WAITTYPE_PLUGIN = 27 // fake
-  // eslint-disable-next-line no-unused-vars
   var NUM_WAITTYPES = 28
 
   var waitTypeNames = [
@@ -16841,6 +19460,66 @@
       this.types = []
       this.idGen = 0
     },
+
+    registerActionType: function (creator) {
+      this.types.push(creator)
+      return this.types.length - 1
+    },
+
+    restoreActionType: function (actionType, creator) {
+      while (actionType >= this.types.length) {
+        this.types.push(null)
+      }
+      this.types[actionType] = creator
+    },
+
+    createActionByType: function (actionType) {
+      var creator = this.types[actionType]
+      var a = creator ? creator() : null
+      if (a) {
+        a.actionTypeID = actionType
+      }
+      return a
+    },
+
+    // marker: { bytes, pos }, where the state of an action starts with the title of
+    // its section.
+    actionTypeMatchesSection: function (actionType, marker) {
+      var a = this.createActionByType(actionType)
+      var p = new PointerWrap(null, 1024)
+      var i = 0
+      if (!a) {
+        return false
+      }
+      a.DoState(p)
+      while (i < 16 && p.bytes[i] === marker.bytes[marker.pos + i]) {
+        i = i + 1
+      }
+      return i === 16
+    },
+
+    findActionTypeBySection: function (marker) {
+      var i
+      for (i = 0; i < this.types.length; i++) {
+        if (this.actionTypeMatchesSection(i, marker)) {
+          return i
+        }
+      }
+      return -1
+    },
+
+    DoState: function (p) {
+      if (!p.Section("MipsCallManager", 1)) {
+        return
+      }
+      DoMap(p, this.calls, Do_u32, function (q, x) {
+        var call = x || new MipsCall()
+        call.DoState(q)
+        return call
+      })
+      this.idGen = Do_u32(p, this.idGen)
+      p.EndSection()
+    },
   }
 
   // A call into game code. These can be pending on a thread. It is also what
@@ -16869,37 +19548,127 @@
     }
   }
 
-  // An action is any object with run(mc). The types are for the sections that
-  // follow the C++ and register a function that creates theirs.
-  // eslint-disable-next-line no-unused-vars
-  function __KernelRegisterActionType(creator) {
-    mipsCalls.types.push(creator)
-    return mipsCalls.types.length - 1
+  MipsCall.prototype.DoState = function (p) {
+    var s
+    var noAction
+    var actionTypeID
+    var i
+    s = p.Section("MipsCall", 2, 1)
+    if (!s) {
+      return
+    }
+    this.entryPoint = Do_u32(p, this.entryPoint)
+    this.cbId = Do_s32(p, this.cbId)
+    this.args = this.args || []
+    for (i = 0; i < 6; i++) {
+      // JS: those above numArgs are not defined in the C++.
+      this.args[i] = Do_s32(p, this.args[i] || 0)
+    }
+    this.numArgs = Do_s32(p, this.numArgs)
+    if (this.numArgs < 0 || this.numArgs > 6) {
+      ERROR_LOG(
+        "sceKernel",
+        "Savestate failure: invalid MipsCall arg count %d",
+        this.numArgs
+      )
+      p.SetError()
+      return
+    }
+    // legacySavedIdRegister and legacySavedRa
+    DoPadding(p, 8)
+    this.savedPc = Do_s32(p, this.savedPc)
+    this.savedV0 = Do_s32(p, this.savedV0)
+    this.savedV1 = Do_s32(p, this.savedV1)
+    this.tag = Do_string(p, this.tag)
+    this.savedId = Do_s32(p, this.savedId)
+    this.reschedAfter = Do_bool(p, this.reschedAfter)
+
+    // The type 0 is a real one, so version 1 lost those actions.
+    noAction = s >= 2 ? -1 : 0
+    actionTypeID = Do_s32(p, this.doAfter ? this.doAfter.actionTypeID : noAction)
+    if (actionTypeID !== noAction) {
+      if (p.mode === MODE_READ) {
+        this.doAfter = __KernelCreateAction(actionTypeID)
+      }
+      if (!this.doAfter) {
+        p.SetError()
+        return
+      }
+      this.doAfter.DoState(p)
+    }
+    p.EndSection()
   }
 
-  // eslint-disable-next-line no-unused-vars
+  // PSPAction: an object with run(mc), DoState(p) and actionTypeID, made with
+  // __KernelCreateAction(type) as in the C++. creator is a function that returns a
+  // new one, with nothing in its fields yet. The types have the numbers of PPSSPP,
+  // since the modules register theirs in the same order.
+  function __KernelRegisterActionType(creator) {
+    return mipsCalls.registerActionType(creator)
+  }
+
+  function __KernelRestoreActionType(actionType, creator) {
+    // JS: an assert there.
+    if (actionType >= 0) {
+      mipsCalls.restoreActionType(actionType, creator)
+    }
+  }
+
   function __KernelCreateAction(actionType) {
-    var creator = mipsCalls.types[actionType]
-    return creator ? creator() : null
+    return mipsCalls.createActionByType(actionType)
+  }
+
+  // For an action in a saved state that starts at the place of p. Before the modules
+  // have restored their action types, the saved type may name another one, so this
+  // picks the type by its section name.
+  function __KernelCreateActionForState(actionType, p) {
+    var found
+    if (!mipsCalls.actionTypeMatchesSection(actionType, p)) {
+      found = mipsCalls.findActionTypeBySection(p)
+      if (found >= 0) {
+        WARN_LOG(
+          "SaveState",
+          "Action type %d in savestate is %d here",
+          actionType,
+          found
+        )
+        actionType = found
+      }
+    }
+    return mipsCalls.createActionByType(actionType)
   }
 
   // Core/HLE/ThreadQueueList.h: the ready threads, a queue for each priority.
-  // eslint-disable-next-line no-unused-vars
+  // JS: the queues are arrays, but first and capacity say where that of the C++ has
+  // its first thread and how large it is: the saved states have the size.
   var NUM_THREAD_QUEUES = 128
   var threadReadyQueue = {
     queues: [],
     used: [], // the priorities ever used, best first
+    first: new Int32Array(NUM_THREAD_QUEUES),
+    capacity: new Int32Array(NUM_THREAD_QUEUES),
 
     clear: function () {
       this.queues = []
       this.used = []
+      fillArray(this.first, 0)
+      fillArray(this.capacity, 0)
     },
 
     prepare: function (priority) {
-      var i
-      if (this.queues[priority]) {
-        return
+      if (!this.queues[priority]) {
+        this.link(priority, 32)
       }
+    },
+
+    // Initialize a priority level and link to other queues.
+    link: function (priority, size) {
+      var i = 32
+      while (i < size) {
+        i = i * 2
+      }
+      this.capacity[priority] = i
+      this.first[priority] = i >> 1
       this.queues[priority] = []
       i = this.used.length
       this.used.push(priority)
@@ -16910,6 +19679,23 @@
       this.used[i] = priority
     },
 
+    // Move or grow as necessary to maintain free space on both sides.
+    rebalance: function (priority) {
+      var size = this.queues[priority].length
+      if (size >= this.capacity[priority] - 2) {
+        this.capacity[priority] = this.capacity[priority] * 2
+      }
+      this.first[priority] = (this.capacity[priority] - size) >> 1
+    },
+
+    // A thread was added at the end.
+    pushed: function (priority) {
+      var end = this.first[priority] + this.queues[priority].length
+      if (end === this.capacity[priority]) {
+        this.rebalance(priority)
+      }
+    },
+
     // They return 0 when there is none.
     pop_first: function () {
       var i
@@ -16917,6 +19703,7 @@
       for (i = 0; i < this.used.length; i++) {
         q = this.queues[this.used[i]]
         if (q.length > 0) {
+          this.first[this.used[i]] = this.first[this.used[i]] + 1
           return q.shift()
         }
       }
@@ -16929,6 +19716,7 @@
       for (i = 0; i < this.used.length && this.used[i] < priority; i++) {
         q = this.queues[this.used[i]]
         if (q.length > 0) {
+          this.first[this.used[i]] = this.first[this.used[i]] + 1
           return q.shift()
         }
       }
@@ -16949,10 +19737,15 @@
 
     push_front: function (priority, threadID) {
       this.queues[priority].unshift(threadID)
+      this.first[priority] = this.first[priority] - 1
+      if (this.first[priority] === 0) {
+        this.rebalance(priority)
+      }
     },
 
     push_back: function (priority, threadID) {
       this.queues[priority].push(threadID)
+      this.pushed(priority)
     },
 
     remove: function (priority, threadID) {
@@ -16978,11 +19771,79 @@
       var q = this.queues[priority]
       if (q && q.length > 1) {
         q.push(q.shift())
+        this.first[priority] = this.first[priority] + 1
+        this.pushed(priority)
       }
     },
 
     empty: function (priority) {
       return !this.queues[priority] || this.queues[priority].length === 0
+    },
+
+    // Whether func is true for every queued thread.
+    all_of: function (func) {
+      var i
+      var j
+      var q
+      for (i = 0; i < this.used.length; i++) {
+        q = this.queues[this.used[i]]
+        for (j = 0; j < q.length; j++) {
+          if (!func(q[j])) {
+            return false
+          }
+        }
+      }
+      return true
+    },
+
+    DoState: function (p) {
+      var i
+      var j
+      var size
+      var capacity
+      var q
+      if (!p.Section("ThreadQueueList", 1)) {
+        return
+      }
+      if (Do_s32(p, NUM_THREAD_QUEUES) !== NUM_THREAD_QUEUES) {
+        ERROR_LOG("sceKernel", "Savestate loading error: invalid data")
+        p.SetError()
+        return
+      }
+      if (p.mode === MODE_READ) {
+        this.clear()
+      }
+      for (i = 0; i < NUM_THREAD_QUEUES; i++) {
+        size = Do_s32(p, this.queues[i] ? this.queues[i].length : 0)
+        capacity = Do_s32(p, this.capacity[i])
+        if (p.mode === MODE_READ) {
+          if (
+            capacity < 0 ||
+            capacity > kernelObjects.maxCount * 2 ||
+            size < 0 ||
+            size > Math.max(capacity - 2, 0)
+          ) {
+            ERROR_LOG(
+              "sceKernel",
+              "Savestate loading error: invalid thread queue data"
+            )
+            p.SetError()
+            return
+          }
+        }
+        if (capacity === 0 || p.failed) {
+          continue
+        }
+        if (p.mode === MODE_READ) {
+          this.link(i, capacity)
+          this.first[i] = (this.capacity[i] - size) >> 1
+        }
+        q = this.queues[i]
+        for (j = 0; j < size; j++) {
+          q[j] = Do_s32(p, q[j])
+        }
+      }
+      p.EndSection()
     },
   }
 
@@ -17029,6 +19890,21 @@
     this.r[REG_LO] = 0xdeadbeef
   }
 
+  // JS: Do(p, context), which writes the struct whole.
+  PSPThreadContext.prototype.DoState = function (p) {
+    if (p.mode === MODE_READ) {
+      // The registers that only R has
+      fillArray(this.r, 0)
+    }
+    DoArray(p, this.r, 32)
+    DoArray(p, this.f, 32)
+    DoArray(p, this.v, 128)
+    DoArray(p, this.vfpuCtrl, 16)
+    // pc, lo, hi, fcr31 and fpcond, and other[5], which nothing uses
+    DoArray(p, this.r, 5, REG_PC)
+    DoPadding(p, 4)
+  }
+
   // NativeCallback, a struct of the PSP: 56 bytes.
   var NATIVECALLBACK_SIZE = 56
 
@@ -17045,6 +19921,24 @@
       notifyCount: 0,
       notifyArg: 0,
     }
+  }
+
+  PSPCallback.prototype.DoState = function (p) {
+    var nc = this.nc
+    if (!p.Section("Callback", 1)) {
+      return
+    }
+    nc.size = Do_u32(p, nc.size)
+    nc.name = Do_cstring(p, nc.name, 32)
+    this.name = nc.name
+    nc.threadId = Do_s32(p, nc.threadId)
+    nc.entrypoint = Do_u32(p, nc.entrypoint)
+    nc.commonArgument = Do_u32(p, nc.commonArgument)
+    nc.notifyCount = Do_s32(p, nc.notifyCount)
+    nc.notifyArg = Do_s32(p, nc.notifyArg)
+    // Saved values were moved to mips call, ignoring here.
+    DoPadding(p, 20)
+    p.EndSection()
   }
 
   // NativeThread, a struct of the PSP: 104 bytes. runForClocks is a Number.
@@ -17212,6 +20106,99 @@
     this.FreeStack()
   }
 
+  function kthread_doStackInfo(p, x) {
+    var stack = x || { start: 0, end: 0 }
+    stack.start = Do_u32(p, stack.start)
+    stack.end = Do_u32(p, stack.end)
+    return stack
+  }
+
+  PSPThread.prototype.DoState = function (p) {
+    var s
+    var regs
+    var hi
+    var nt = this.nt
+    s = p.Section("Thread", 7, 1)
+    if (!s) {
+      return
+    }
+    nt.nativeSize = Do_u32(p, nt.nativeSize)
+    nt.name = Do_cstring(p, nt.name, 32)
+    this.name = nt.name
+    nt.attr = Do_s32(p, nt.attr)
+    nt.status = Do_u32(p, nt.status)
+    nt.entrypoint = Do_u32(p, nt.entrypoint)
+    nt.initialStack = Do_u32(p, nt.initialStack)
+    nt.stackSize = Do_u32(p, nt.stackSize)
+    nt.gpreg = Do_u32(p, nt.gpreg)
+    nt.initialPriority = Do_s32(p, nt.initialPriority)
+    nt.currentPriority = Do_s32(p, nt.currentPriority)
+    nt.waitType = Do_s32(p, nt.waitType)
+    nt.waitID = Do_s32(p, nt.waitID)
+    nt.wakeupCount = Do_s32(p, nt.wakeupCount)
+    nt.exitStatus = Do_s32(p, nt.exitStatus)
+    nt.runForClocks = Do_u64(p, nt.runForClocks)
+    nt.numInterruptPreempts = Do_s32(p, nt.numInterruptPreempts)
+    nt.numThreadPreempts = Do_s32(p, nt.numThreadPreempts)
+    nt.numReleases = Do_s32(p, nt.numReleases)
+
+    this.waitInfo.waitValue = Do_u32(p, this.waitInfo.waitValue)
+    this.waitInfo.timeoutPtr = Do_u32(p, this.waitInfo.timeoutPtr)
+    this.moduleId = Do_s32(p, this.moduleId)
+    this.isProcessingCallbacks = Do_bool(p, this.isProcessingCallbacks)
+    this.currentMipscallId = Do_s32(p, this.currentMipscallId)
+    this.currentCallbackId = Do_s32(p, this.currentCallbackId)
+    this.context.DoState(p)
+    if (p.mode === MODE_READ) {
+      regs = this.context.r
+      if (s <= 3) {
+        mips_reorderOldV(this.context.v)
+      }
+      if (s <= 2) {
+        // other[5], that DoState passes over
+        regs[REG_FPCOND] =
+          p.bytes[p.pos - 4] |
+          (p.bytes[p.pos - 3] << 8) |
+          (p.bytes[p.pos - 2] << 16) |
+          (p.bytes[p.pos - 1] << 24)
+        regs[REG_FCR31] = regs[REG_FPCOND]
+      }
+      if (s <= 4) {
+        hi = regs[REG_HI]
+        regs[REG_HI] = regs[REG_LO]
+        regs[REG_LO] = hi
+      }
+    }
+    DoVector(p, this.callbacks, Do_s32)
+    DoVector(p, this.pendingMipsCalls, Do_u32)
+    DoVector(p, this.pushedStacks, kthread_doStackInfo)
+    kthread_doStackInfo(p, this.currentStack)
+    if (s >= 2) {
+      DoVector(p, this.waitingThreads, Do_s32)
+      DoMap(p, this.pausedWaits, Do_s32, Do_u64)
+    } else if (p.mode === MODE_READ) {
+      this.waitingThreads = []
+      this.pausedWaits = {}
+    }
+    this.hasWaited = s >= 6 ? Do_bool(p, this.hasWaited) : true
+    this.waitPausedForCallback = s >= 7 && Do_bool(p, this.waitPausedForCallback)
+
+    // These index waitTypeFuncs and the ready queues.
+    if (
+      p.mode === MODE_READ &&
+      (nt.waitType >>> 0 >= NUM_WAITTYPES ||
+        nt.currentPriority >>> 0 >= NUM_THREAD_QUEUES ||
+        nt.initialPriority >>> 0 >= NUM_THREAD_QUEUES)
+    ) {
+      ERROR_LOG(
+        "sceKernel",
+        "Savestate failure: invalid thread wait type or priority"
+      )
+      p.SetError()
+    }
+    p.EndSection()
+  }
+
   // retval may need 64 bits: then it goes in v0 and v1.
   PSPThread.prototype.setReturnValue = function (retval) {
     var r = this.uid === currentThread ? R : this.context.r
@@ -17277,6 +20264,9 @@
   //////////////////////////////////////////////////////////////////////////
   // STATE BEGIN
   //////////////////////////////////////////////////////////////////////////
+  // No longer used (callback nesting is tracked per thread), only kept for the states.
+  var g_inCbCount = 0
+  var currentCallbackThreadID = 0
   var readyCallbacksCount = 0
   // Syscalls keeping the CPU busy, see __KernelBusyDelayResult().
   var busySyscalls = [] // { threadID, remainingCycles, counting }
@@ -17303,6 +20293,9 @@
   var threadIdleID = [0, 0]
   var eventScheduledWakeup = -1
   var dispatchEnabled = true
+  var actionAfterCallback = -1
+  var actionAfterMipsCall = -1
+  var actionAfterExitCallback = -1
   // When inside a callback, delays are "paused", and rechecked after the
   // callback returns.
   var pausedDelays = {}
@@ -17341,7 +20334,6 @@
     currentThreadPtr = thread
   }
 
-  // eslint-disable-next-line no-unused-vars
   function __KernelForgetCurrentThread() {
     __SetCurrentThread(null, 0)
   }
@@ -17507,6 +20499,8 @@
     // Don't clear waitTypeFuncs here: __KernelMemoryInit() registers VPL and
     // FPL before this runs.
     __SetCurrentThread(null, 0)
+    g_inCbCount = 0
+    currentCallbackThreadID = 0
     readyCallbacksCount = 0
     lastContextSwitchUs = 0
     g_startThreadHandoff = 0
@@ -17548,6 +20542,11 @@
       __KernelBusySyscallDone
     )
     busySyscalls = []
+    actionAfterMipsCall = __KernelRegisterActionType(ActionAfterMipsCall_Create)
+    actionAfterCallback = __KernelRegisterActionType(ActionAfterCallback_Create)
+    actionAfterExitCallback = __KernelRegisterActionType(
+      ActionAfterExitCallback_Create
+    )
     g_exitCallbackPending = false
     registeredExitCbId = 0
 
@@ -17595,6 +20594,151 @@
       __KernelThreadEndEndCallback,
       hleThreadEndTimeout
     )
+  }
+
+  function kthread_doBusySyscall(p, x) {
+    var busy = x || { threadID: 0, remainingCycles: 0, counting: false }
+    busy.threadID = Do_s32(p, busy.threadID)
+    busy.remainingCycles = Do_s64(p, busy.remainingCycles)
+    busy.counting = Do_bool(p, busy.counting)
+    return busy
+  }
+
+  function kthread_isThread(id) {
+    return id === 0 || kthread_get(id) !== null
+  }
+
+  // The states from before all the waits had one event have one for each kind.
+  function __KernelRestoreOldWaitTimeoutEvent(p, name) {
+    CoreTiming_RestoreRegisterEvent(Do_s32(p, -1), name, __KernelWaitTimeoutFired)
+  }
+
+  function __KernelThreadingDoState(p) {
+    var s
+    if (p.mode === MODE_READ) {
+      // Set again if an ActionAfterExitCallback is loaded, later with the mips calls.
+      g_exitCallbackPending = false
+    }
+    s = p.Section("sceKernelThread", 7, 1)
+    if (!s) {
+      return
+    }
+    g_inCbCount = Do_s32(p, g_inCbCount)
+    currentCallbackThreadID = Do_s32(p, currentCallbackThreadID)
+    readyCallbacksCount = Do_s32(p, readyCallbacksCount)
+    idleThreadHackAddr = Do_u32(p, idleThreadHackAddr)
+    threadReturnHackAddr = Do_u32(p, threadReturnHackAddr)
+    cbReturnHackAddr = Do_u32(p, cbReturnHackAddr)
+    intReturnHackAddr = Do_u32(p, intReturnHackAddr)
+    extendReturnHackAddr = Do_u32(p, extendReturnHackAddr)
+    moduleReturnHackAddr = Do_u32(p, moduleReturnHackAddr)
+    hleReturnHackAddr = s >= 4 ? Do_u32(p, hleReturnHackAddr) : 0
+
+    currentThread = Do_s32(p, currentThread)
+    DoVector(p, threadqueue, Do_s32)
+    threadIdleID[0] = Do_s32(p, threadIdleID[0])
+    threadIdleID[1] = Do_s32(p, threadIdleID[1])
+    dispatchEnabled = Do_bool(p, dispatchEnabled)
+
+    threadReadyQueue.DoState(p)
+
+    eventScheduledWakeup = Do_s32(p, eventScheduledWakeup)
+    eventScheduledWakeup = CoreTiming_RestoreRegisterEvent(
+      eventScheduledWakeup,
+      "ScheduledWakeup",
+      hleScheduledWakeup
+    )
+    eventWaitTimeout = Do_s32(p, eventWaitTimeout)
+    eventWaitTimeout = CoreTiming_RestoreRegisterEvent(
+      eventWaitTimeout,
+      "WaitTimeout",
+      __KernelWaitTimeoutFired
+    )
+    actionAfterMipsCall = Do_s32(p, actionAfterMipsCall)
+    __KernelRestoreActionType(actionAfterMipsCall, ActionAfterMipsCall_Create)
+    actionAfterCallback = Do_s32(p, actionAfterCallback)
+    __KernelRestoreActionType(actionAfterCallback, ActionAfterCallback_Create)
+    if (s >= 5) {
+      actionAfterExitCallback = Do_s32(p, actionAfterExitCallback)
+      __KernelRestoreActionType(
+        actionAfterExitCallback,
+        ActionAfterExitCallback_Create
+      )
+    } else {
+      // Older states numbered the action types without this one, so the slot it got at
+      // boot may now be restored to another type (sceMpeg's).
+      actionAfterExitCallback = __KernelRegisterActionType(
+        ActionAfterExitCallback_Create
+      )
+    }
+
+    DoMap(p, pausedDelays, Do_s32, Do_u64)
+
+    if (s >= 6) {
+      eventBusySyscallDone = Do_s32(p, eventBusySyscallDone)
+      DoVector(p, busySyscalls, kthread_doBusySyscall)
+    } else {
+      eventBusySyscallDone = -1
+      busySyscalls.length = 0
+    }
+    eventBusySyscallDone = CoreTiming_RestoreRegisterEvent(
+      eventBusySyscallDone,
+      "BusySyscallDone",
+      __KernelBusySyscallDone
+    )
+    g_chanceAccumulator = s >= 7 ? Do_s32(p, g_chanceAccumulator) : 50
+
+    if (
+      p.mode === MODE_READ &&
+      !(
+        kthread_isThread(currentThread) &&
+        threadReadyQueue.all_of(kthread_isThread) &&
+        kthread_isThread(threadIdleID[0]) &&
+        kthread_isThread(threadIdleID[1])
+      )
+    ) {
+      ERROR_LOG(
+        "SaveState",
+        "Unable to load state: current, idle or ready thread isn't a thread"
+      )
+      threadReadyQueue.clear()
+      currentThread = 0
+      p.SetError()
+      return
+    }
+
+    __SetCurrentThread(kthread_get(currentThread), currentThread)
+
+    if (s >= 2) {
+      DoMap(p, threadEventHandlers, Do_s32, function (q, x) {
+        var handlers = x || []
+        DoVector(q, handlers, Do_s32)
+        return handlers
+      })
+    }
+    if (s >= 3) {
+      DoVector(p, pendingDeleteThreads, Do_s32)
+    }
+
+    if (p.mode === MODE_READ) {
+      // Only on load: a save must not change what the game can observe.
+      lastContextSwitchUs = CoreTiming_GetGlobalTimeUs()
+    }
+    p.EndSection()
+  }
+
+  function __KernelThreadingDoStateLate(p) {
+    // We do this late to give modules time to register actions.
+    mipsCalls.DoState(p)
+    p.DoMarker("sceKernelThread Late")
+  }
+
+  function __KernelThreadObject() {
+    return new PSPThread("")
+  }
+
+  function __KernelCallbackObject() {
+    return new PSPCallback("")
   }
 
   // callback(threadID)
@@ -19803,16 +22947,52 @@
   }
 
   // Saves the state of the thread, to go back to it after a mips call.
-  function ActionAfterMipsCall(thread, chainedAction) {
-    this.chainedAction = chainedAction
-    this.threadID = thread.uid
-    this.status = thread.nt.status
-    this.waitType = thread.nt.waitType
-    this.waitID = thread.nt.waitID
-    this.waitValue = thread.waitInfo.waitValue
-    this.timeoutPtr = thread.waitInfo.timeoutPtr
-    this.isProcessingCallbacks = thread.isProcessingCallbacks
-    this.currentCallbackId = thread.currentCallbackId
+  function ActionAfterMipsCall() {
+    this.actionTypeID = 0
+    this.threadID = 0
+    this.status = 0
+    this.waitType = WAITTYPE_NONE
+    this.waitID = 0
+    this.waitValue = 0
+    this.timeoutPtr = 0
+    this.isProcessingCallbacks = false
+    this.currentCallbackId = 0
+    this.chainedAction = null
+  }
+
+  function ActionAfterMipsCall_Create() {
+    return new ActionAfterMipsCall()
+  }
+
+  ActionAfterMipsCall.prototype.DoState = function (p) {
+    var chainedActionType
+    if (!p.Section("ActionAfterMipsCall", 1)) {
+      return
+    }
+    this.threadID = Do_s32(p, this.threadID)
+    this.status = Do_s32(p, this.status)
+    this.waitType = Do_s32(p, this.waitType)
+    this.waitID = Do_s32(p, this.waitID)
+    this.waitValue = Do_u32(p, this.waitValue)
+    this.timeoutPtr = Do_u32(p, this.timeoutPtr)
+    this.isProcessingCallbacks = Do_bool(p, this.isProcessingCallbacks)
+    this.currentCallbackId = Do_s32(p, this.currentCallbackId)
+
+    chainedActionType = Do_s32(
+      p,
+      this.chainedAction ? this.chainedAction.actionTypeID : 0
+    )
+    if (chainedActionType !== 0) {
+      if (p.mode === MODE_READ) {
+        this.chainedAction = __KernelCreateAction(chainedActionType)
+      }
+      if (!this.chainedAction) {
+        p.SetError()
+        return
+      }
+      this.chainedAction.DoState(p)
+    }
+    p.EndSection()
   }
 
   ActionAfterMipsCall.prototype.run = function (call) {
@@ -19996,6 +23176,7 @@
     cbId
   ) {
     var funcs
+    var after
     var call
     var callId
     var called = false
@@ -20005,7 +23186,18 @@
     }
 
     if (thread) {
-      afterAction = new ActionAfterMipsCall(thread, afterAction)
+      after = __KernelCreateAction(actionAfterMipsCall)
+      after.chainedAction = afterAction
+      after.threadID = thread.uid
+      after.status = thread.nt.status
+      after.waitType = thread.nt.waitType
+      after.waitID = thread.nt.waitID
+      after.waitValue = thread.waitInfo.waitValue
+      after.timeoutPtr = thread.waitInfo.timeoutPtr
+      after.isProcessingCallbacks = thread.isProcessingCallbacks
+      after.currentCallbackId = thread.currentCallbackId
+
+      afterAction = after
 
       if (thread.nt.waitType !== WAITTYPE_NONE) {
         // If it's a callback, tell the wait to stop.  A thread that already
@@ -20275,6 +23467,7 @@
   function __KernelRunCallbackOnThread(cbId, thread, reschedAfter) {
     var cb = kthread_getCallback(cbId)
     var args
+    var action
     if (!cb) {
       ERROR_LOG("sceKernel", "__KernelRunCallbackOnThread: Bad cbId %i", cbId)
       return
@@ -20290,10 +23483,12 @@
     // threads/callbacks/combos).
     downcount[0] -= 1800
 
+    action = __KernelCreateAction(actionAfterCallback)
+    action.cbId = cbId
     __KernelCallAddress(
       thread,
       cb.nc.entrypoint,
-      new ActionAfterCallback(cbId),
+      action,
       args,
       3,
       reschedAfter,
@@ -20301,8 +23496,20 @@
     )
   }
 
-  function ActionAfterCallback(cbId) {
-    this.cbId = cbId
+  function ActionAfterCallback() {
+    this.actionTypeID = 0
+    this.cbId = -1
+  }
+
+  function ActionAfterCallback_Create() {
+    return new ActionAfterCallback()
+  }
+
+  ActionAfterCallback.prototype.DoState = function (p) {
+    if (p.Section("ActionAfterCallback", 1)) {
+      this.cbId = Do_s32(p, this.cbId)
+      p.EndSection()
+    }
   }
 
   ActionAfterCallback.prototype.run = function () {
@@ -20545,7 +23752,29 @@
   }
 
   function ActionAfterExitCallback() {
-    // nothing to keep
+    this.actionTypeID = 0
+    // JS: set there when the quit screen of the HOME button asked for the exit, that
+    // then ends in the XMB. There is none here: it is only kept for the states.
+    this.toVSH = false
+  }
+
+  function ActionAfterExitCallback_Create() {
+    return new ActionAfterExitCallback()
+  }
+
+  ActionAfterExitCallback.prototype.DoState = function (p) {
+    var s
+    s = p.Section("ActionAfterExitCallback", 2, 1)
+    if (!s) {
+      return
+    }
+    this.toVSH = s >= 2 && Do_bool(p, this.toVSH)
+    if (p.mode === MODE_READ) {
+      // The dispatch is still in flight in the loaded state (see
+      // __KernelThreadingDoState.)
+      g_exitCallbackPending = true
+    }
+    p.EndSection()
   }
 
   ActionAfterExitCallback.prototype.run = function () {
@@ -20583,7 +23812,7 @@
     __KernelCallAddress(
       thread,
       cb.nc.entrypoint,
-      new ActionAfterExitCallback(),
+      __KernelCreateAction(actionAfterExitCallback),
       [0, 0, cb.nc.commonArgument],
       3,
       true,
@@ -20638,6 +23867,24 @@
     this.mask = 0
     this.handlerPtr = 0
     this.commonArg = 0
+  }
+
+  ThreadEventHandler.prototype.DoState = function (p) {
+    if (!p.Section("ThreadEventHandler", 1)) {
+      return
+    }
+    Do_u32(p, NATIVETHREADEVENTHANDLER_SIZE)
+    this.name = Do_cstring(p, this.name, 32)
+    this.threadID = Do_s32(p, this.threadID)
+    this.mask = Do_s32(p, this.mask)
+    this.handlerPtr = Do_u32(p, this.handlerPtr)
+    this.commonArg = Do_u32(p, this.commonArg)
+    p.EndSection()
+  }
+
+  function __KernelThreadEventHandlerObject() {
+    // Default object to load from state.
+    return new ThreadEventHandler("")
   }
 
   function kthread_triggerHandlers(handlers, threadID, type) {
@@ -20756,6 +24003,7 @@
   // Core/HLE/HLEHelperThread.cpp: a kernel thread that runs our code.
   //   new HLEHelperThread(name, instructions, instrCount, prio, stacksize)
   //   new HLEHelperThread(name, module, func, prio, stacksize)
+  //   new HLEHelperThread(), for the saved states
   // Where the C++ deletes it, call its Delete().
   function HLEHelperThread(threadName, code, count, prio, stacksize) {
     var instructions = code
@@ -20763,6 +24011,9 @@
     var i
     this.id_ = 0
     this.entry_ = 0
+    if (threadName === undefined) {
+      return
+    }
     if (typeof code === "string") {
       // jr ra, with the syscall in its delay slot.
       bytes = 8
@@ -20812,6 +24063,14 @@
       stacksize,
       0x00001000
     )
+  }
+
+  HLEHelperThread.prototype.DoState = function (p) {
+    if (p.Section("HLEHelperThread", 1)) {
+      this.id_ = Do_s32(p, this.id_)
+      this.entry_ = Do_u32(p, this.entry_)
+      p.EndSection()
+    }
   }
 
   HLEHelperThread.prototype.Start = function (a0, a1) {
@@ -20961,9 +24220,10 @@
   // constructor and change run(pend) and handleResult(pend) in their prototype.
   function IntrHandler(intrNumber) {
     this.intrNumber = intrNumber
-    // By number: { enabled, intrNumber, subIntrNumber, handlerAddress,
-    // handlerArg } or null.
-    this.subIntrHandlers = []
+    // By number: { enabled, intrNumber, subIntrNumber, handlerAddress, handlerArg }.
+    // The numbers are in subIntrOrder, from low to high.
+    this.subIntrHandlers = {}
+    this.subIntrOrder = []
     this.baseHandler_ = 0
     this.baseArg_ = 0
     this.baseEnabled_ = false
@@ -21052,12 +24312,19 @@
       handlerAddress: 0,
       handlerArg: 0,
     }
+    if (!this.has(subIntrNum)) {
+      this.subIntrOrder.push(subIntrNum)
+      this.subIntrOrder.sort(ser_order)
+    }
     this.subIntrHandlers[subIntrNum] = handler
     return handler
   }
 
   IntrHandler.prototype.remove = function (subIntrNum) {
-    this.subIntrHandlers[subIntrNum] = null
+    if (this.has(subIntrNum)) {
+      delete this.subIntrHandlers[subIntrNum]
+      this.subIntrOrder.splice(this.subIntrOrder.indexOf(subIntrNum), 1)
+    }
   }
 
   IntrHandler.prototype.has = function (subIntrNum) {
@@ -21077,7 +24344,8 @@
   }
 
   IntrHandler.prototype.clear = function () {
-    this.subIntrHandlers = []
+    this.subIntrHandlers = {}
+    this.subIntrOrder = []
     this.setBaseHandler(0, 0)
   }
 
@@ -21101,6 +24369,7 @@
   IntrHandler.prototype.queueUp = function (subintr) {
     var count = 0
     var handler
+    var number
     var i
     if (subintr === PSP_INTR_SUB_NONE) {
       pendingInterrupts.push({ intr: this.intrNumber, subintr: subintr })
@@ -21108,19 +24377,87 @@
     }
     // Just call execute on all the subintr handlers for this interrupt.
     // They will get queued up.
-    for (i = 0; i < this.subIntrHandlers.length; i++) {
-      handler = this.subIntrHandlers[i]
+    for (i = 0; i < this.subIntrOrder.length; i++) {
+      number = this.subIntrOrder[i]
+      handler = this.subIntrHandlers[number]
       if (
-        handler &&
-        (subintr === PSP_INTR_SUB_ALL || i === subintr) &&
+        (subintr === PSP_INTR_SUB_ALL || number === subintr) &&
         handler.enabled &&
         handler.handlerAddress !== 0
       ) {
-        pendingInterrupts.push({ intr: this.intrNumber, subintr: i })
+        pendingInterrupts.push({ intr: this.intrNumber, subintr: number })
         count = count + 1
       }
     }
     return count
+  }
+
+  IntrHandler.prototype.DoState = function (p) {
+    var s
+    s = p.Section("IntrHandler", 3, 1)
+    if (!s) {
+      return
+    }
+    this.intrNumber = Do_s32(p, this.intrNumber)
+    DoMap(p, this.subIntrHandlers, Do_s32, intr_doSubIntrHandler)
+    if (p.mode === MODE_READ) {
+      this.subIntrOrder = Object.keys(this.subIntrHandlers).map(Number)
+      this.subIntrOrder.sort(ser_order)
+    }
+    if (s >= 2) {
+      this.baseHandler_ = Do_u32(p, this.baseHandler_)
+      this.baseArg_ = Do_u32(p, this.baseArg_)
+      this.baseEnabled_ = Do_bool(p, this.baseEnabled_)
+    } else if (p.mode === MODE_READ) {
+      this.setBaseHandler(0, 0)
+    }
+    // A state saved inside a handler is charged its exit cost on the way out, so the
+    // costs have to come from the state.
+    if (s >= 3) {
+      this.entryCycles_ = Do_s32(p, this.entryCycles_)
+      this.exitCycles_ = Do_s32(p, this.exitCycles_)
+    }
+    if (
+      p.mode === MODE_READ &&
+      (this.intrNumber < 0 || this.intrNumber >= PSP_NUMBER_INTERRUPTS)
+    ) {
+      ERROR_LOG(
+        "sceIntc",
+        "Savestate failure: invalid interrupt handler %d",
+        this.intrNumber
+      )
+      p.SetError()
+    }
+    p.EndSection()
+  }
+
+  // A struct written whole.
+  function intr_doSubIntrHandler(p, x) {
+    var sub = x || {
+      enabled: false,
+      intrNumber: 0,
+      subIntrNumber: 0,
+      handlerAddress: 0,
+      handlerArg: 0,
+    }
+    sub.enabled = Do_bool(p, sub.enabled)
+    DoPadding(p, 3)
+    sub.intrNumber = Do_s32(p, sub.intrNumber)
+    sub.subIntrNumber = Do_s32(p, sub.subIntrNumber)
+    sub.handlerAddress = Do_u32(p, sub.handlerAddress)
+    sub.handlerArg = Do_u32(p, sub.handlerArg)
+    return sub
+  }
+
+  // PendingInterrupt::DoState
+  function intr_doPendingInterrupt(p, x) {
+    var pend = x || { intr: 0, subintr: 0 }
+    if (p.Section("PendingInterrupt", 1)) {
+      pend.intr = Do_s32(p, pend.intr)
+      pend.subintr = Do_s32(p, pend.subintr)
+      p.EndSection()
+    }
+    return pend
   }
 
   function __InterruptsInit() {
@@ -21135,6 +24472,58 @@
     // JS: the handler of the Media Engine is not here, since it isn't emulated.
     intState.reset()
     threadBeforeInterrupt = 0
+  }
+
+  function __InterruptsDoState(p) {
+    var i
+    if (!p.Section("sceKernelInterrupt", 1)) {
+      return
+    }
+    if (Do_s32(p, PSP_NUMBER_INTERRUPTS) !== PSP_NUMBER_INTERRUPTS) {
+      ERROR_LOG(
+        "sceIntc",
+        "Savestate failure: wrong number of interrupts, can't load."
+      )
+      p.SetError()
+      return
+    }
+
+    // InterruptState::DoState
+    if (!p.Section("InterruptState", 1)) {
+      return
+    }
+    intState.DoState(p)
+    p.EndSection()
+
+    DoVector(p, pendingInterrupts, intr_doPendingInterrupt)
+    for (i = 0; p.mode === MODE_READ && i < pendingInterrupts.length; i++) {
+      if (
+        pendingInterrupts[i].intr < 0 ||
+        pendingInterrupts[i].intr >= PSP_NUMBER_INTERRUPTS
+      ) {
+        ERROR_LOG(
+          "sceIntc",
+          "Savestate failure: invalid pending interrupt %d",
+          pendingInterrupts[i].intr
+        )
+        pendingInterrupts = []
+        p.SetError()
+        return
+      }
+    }
+    interruptsEnabled = Do_s32(p, interruptsEnabled ? 1 : 0) !== 0
+    inInterrupt = Do_bool(p, inInterrupt)
+    threadBeforeInterrupt = Do_s32(p, threadBeforeInterrupt)
+    p.EndSection()
+  }
+
+  function __InterruptsDoStateLate(p) {
+    var i
+    // We do these later to ensure the handlers have been registered.
+    for (i = 0; i < PSP_NUMBER_INTERRUPTS; i++) {
+      intrHandlers[i].DoState(p)
+    }
+    p.DoMarker("sceKernelInterrupt Late")
   }
 
   function __InterruptsShutdown() {
@@ -22163,6 +25552,19 @@
     }
   }
 
+  // For the states: size, name[32] and attr, with which the native structs start.
+  function sync_DoInfo(p, ko, size) {
+    Do_u32(p, size)
+    ko.name = Do_cstring(p, ko.name, KERNELOBJECT_MAX_NAME_LENGTH + 1)
+    ko.attr = Do_u32(p, ko.attr)
+  }
+
+  // waitingThreads, when it is of thread ids, and pausedWaits.
+  function sync_DoWaits(p, ko) {
+    DoVector(p, ko.waitingThreads, Do_s32)
+    DoMap(p, ko.pausedWaits, Do_s32, Do_u64)
+  }
+
   function PSPSemaphore(name, attr, initVal, maxVal) {
     this.type = SCE_KERNEL_TMID_Semaphore
     this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
@@ -22176,6 +25578,19 @@
     this.pausedWaits = {}
   }
 
+  PSPSemaphore.prototype.DoState = function (p) {
+    if (!p.Section("Semaphore", 1)) {
+      return
+    }
+    sync_DoInfo(p, this, 56)
+    this.initCount = Do_s32(p, this.initCount)
+    this.currentCount = Do_s32(p, this.currentCount)
+    this.maxCount = Do_s32(p, this.maxCount)
+    this.numWaitThreads = Do_s32(p, this.numWaitThreads)
+    sync_DoWaits(p, this)
+    p.EndSection()
+  }
+
   function __KernelSemaInit() {
     __KernelRegisterWaitTypeFuncs(
       WAITTYPE_SEMA,
@@ -22183,6 +25598,21 @@
       __KernelSemaEndCallback,
       __KernelSemaTimeout
     )
+  }
+
+  function __KernelSemaDoState(p) {
+    var s = p.Section("sceKernelSema", 2, 1)
+    if (s === 1) {
+      __KernelRestoreOldWaitTimeoutEvent(p, "SemaphoreTimeout")
+    }
+    if (s) {
+      p.EndSection()
+    }
+  }
+
+  function __KernelSemaphoreObject() {
+    // Default object to load from state.
+    return new PSPSemaphore("", 0, 0, 0)
   }
 
   // Returns whether the thread should be removed.
@@ -22477,12 +25907,35 @@
     this.pausedWaits = {}
   }
 
+  EventFlag.prototype.DoState = function (p) {
+    if (!p.Section("EventFlag", 1)) {
+      return
+    }
+    sync_DoInfo(p, this, 52)
+    this.initPattern = Do_s32(p, this.initPattern)
+    this.currentPattern = Do_s32(p, this.currentPattern)
+    this.numWaitThreads = Do_s32(p, this.numWaitThreads)
+    DoVector(p, this.waitingThreads, DoEventFlagTh)
+    DoMap(p, this.pausedWaits, Do_s32, DoEventFlagTh)
+    p.EndSection()
+  }
+
   function EventFlagTh(threadID, bits, wait, outAddr) {
     this.threadID = threadID
     this.bits = bits
     this.wait = wait
     this.outAddr = outAddr
     this.pausedTimeout = 0
+  }
+
+  function DoEventFlagTh(p, th) {
+    th = th || new EventFlagTh(0, 0, 0, 0)
+    th.threadID = Do_s32(p, th.threadID)
+    th.bits = Do_u32(p, th.bits)
+    th.wait = Do_u32(p, th.wait)
+    th.outAddr = Do_u32(p, th.outAddr)
+    th.pausedTimeout = Do_u64(p, th.pausedTimeout)
+    return th
   }
 
   function __KernelEventFlagInit() {
@@ -22492,6 +25945,21 @@
       __KernelEventFlagEndCallback,
       __KernelEventFlagTimeout
     )
+  }
+
+  function __KernelEventFlagDoState(p) {
+    var s = p.Section("sceKernelEventFlag", 2, 1)
+    if (s === 1) {
+      __KernelRestoreOldWaitTimeoutEvent(p, "EventFlagTimeout")
+    }
+    if (s) {
+      p.EndSection()
+    }
+  }
+
+  function __KernelEventFlagObject() {
+    // Default object to load from state.
+    return new EventFlag("", 0, 0)
   }
 
   function __KernelCheckEventFlagMatches(pattern, bits, wait) {
@@ -22922,6 +26390,19 @@
     this.pausedWaits = {}
   }
 
+  PSPMutex.prototype.DoState = function (p) {
+    if (!p.Section("Mutex", 1)) {
+      return
+    }
+    sync_DoInfo(p, this, 56)
+    this.initialCount = Do_s32(p, this.initialCount)
+    this.lockLevel = Do_s32(p, this.lockLevel)
+    this.lockThread = Do_s32(p, this.lockThread)
+    this.numWaitThreads = Do_s32(p, this.numWaitThreads)
+    sync_DoWaits(p, this)
+    p.EndSection()
+  }
+
   // NativeLwMutexWorkarea, in the memory of the game. It changes the fields
   // too (the library of the PSP locks without a system call).
   var LWMUTEX_WORKAREA_SIZE = 32
@@ -22946,6 +26427,21 @@
     this.pausedWaits = {}
   }
 
+  LwMutex.prototype.DoState = function (p) {
+    if (!p.Section("LwMutex", 1)) {
+      return
+    }
+    sync_DoInfo(p, this, 64)
+    this.uid = Do_s32(p, this.uid)
+    this.workarea = Do_u32(p, this.workarea)
+    this.initialCount = Do_s32(p, this.initialCount)
+    this.currentCount = Do_s32(p, this.currentCount)
+    this.lockThread = Do_s32(p, this.lockThread)
+    this.numWaitThreads = Do_s32(p, this.numWaitThreads)
+    sync_DoWaits(p, this)
+    p.EndSection()
+  }
+
   // Thread -> Mutex locks for thread end: a list of mutex ids for each thread.
   var mutexHeldLocks = {}
 
@@ -22964,6 +26460,32 @@
       __KernelLwMutexEndCallback,
       __KernelLwMutexTimeout
     )
+  }
+
+  // JS: the C++ writes the threads of mutexHeldLocks in the order of its hash
+  // table, and here they are in the order of their ids. Reading gives the same.
+  function __KernelMutexDoState(p) {
+    var s
+    s = p.Section("sceKernelMutex", 2, 1)
+    if (!s) {
+      return
+    }
+    if (s < 2) {
+      __KernelRestoreOldWaitTimeoutEvent(p, "MutexTimeout")
+      __KernelRestoreOldWaitTimeoutEvent(p, "LwMutexTimeout")
+    }
+    DoMultimap(p, mutexHeldLocks, Do_s32, Do_s32)
+    p.EndSection()
+  }
+
+  function __KernelMutexObject() {
+    // Default object to load from state.
+    return new PSPMutex("", 0, 0)
+  }
+
+  function __KernelLwMutexObject() {
+    // Default object to load from state.
+    return new LwMutex("", 0, 0, 0)
   }
 
   function __KernelMutexShutdown() {
@@ -23767,7 +27289,8 @@
 
   // Core/Util/BlockAllocator.cpp, Core/HLE/sceKernelMemory.cpp,
   // Core/HLE/sceKernelHeap.cpp, Core/HLE/sceHeap.cpp: the memory of the kernel
-  // and of the game, by partitions, pools and heaps.
+  // and of the game, by partitions, pools and heaps. And the state of
+  // Core/Debugger/MemBlockInfo.cpp.
 
   // --- Core/Util/BlockAllocator.cpp ---
 
@@ -23793,7 +27316,7 @@
   }
 
   BlockAllocator_Block.prototype.SetAllocated = function (tag) {
-    this.tag = tag ? tag.slice(0, 31) : "---"
+    this.tag = typeof tag === "string" ? tag.slice(0, 31) : "---"
   }
 
   BlockAllocator.prototype.Init = function (rangeStart, rangeSize, suballoc) {
@@ -23815,6 +27338,57 @@
   BlockAllocator.prototype.Shutdown = function () {
     this.bottom_ = null
     this.top_ = null
+  }
+
+  BlockAllocator_Block.prototype.DoState = function (p, compact) {
+    if (!compact && !p.Section("Block", 1)) {
+      return
+    }
+    this.start = Do_u32(p, this.start)
+    this.size = Do_u32(p, this.size)
+    this.taken = Do_bool(p, this.taken)
+    this.tag = Do_cstring(p, this.tag, 32)
+    if (!compact) {
+      p.EndSection()
+    }
+  }
+
+  // An allocator without Init has no blocks, and that is a good state too.
+  BlockAllocator.prototype.DoState = function (p) {
+    var s
+    var count = 0
+    var b
+    s = p.Section("BlockAllocator", 2, 1)
+    if (!s) {
+      return
+    }
+    for (b = this.bottom_; b !== null; b = b.next) {
+      count = count + 1
+    }
+    count = Do_s32(p, count)
+    if (p.mode === MODE_READ) {
+      this.Shutdown()
+      if (count < 0 || !p.CheckRead(count * 41)) {
+        p.SetError()
+        return
+      }
+      for (; count > 0; count = count - 1) {
+        b = new BlockAllocator_Block(0, 0, false, this.top_, null)
+        if (this.top_ !== null) {
+          this.top_.next = b
+        } else {
+          this.bottom_ = b
+        }
+        this.top_ = b
+      }
+    }
+    for (b = this.bottom_; b !== null; b = b.next) {
+      b.DoState(p, s >= 2)
+    }
+    this.rangeStart_ = Do_u32(p, this.rangeStart_)
+    this.rangeSize_ = Do_u32(p, this.rangeSize_)
+    this.grain_ = Do_u32(p, this.grain_)
+    p.EndSection()
   }
 
   // The first multiple of the grain (a power of two, or not) from size on, as
@@ -24153,6 +27727,50 @@
   var kernelMemory = new BlockAllocator(256)
   var volatileMemory = new BlockAllocator(256)
 
+  // --- Core/Debugger/MemBlockInfo.cpp ---
+
+  // JS: who allocated and wrote each part of the memory is only for the debugger,
+  // and is not kept here. What is written is what PPSSPP has before anything: maps
+  // of a single slab, that says nothing. What is read is not used.
+  function MemSlabMap_DoState(p) {
+    var s
+    var count
+    var i
+    if (!p.Section("MemSlabMap", 1)) {
+      return
+    }
+    count = Do_s32(p, 1)
+    if (count < 1 || !p.CheckRead(count)) {
+      p.SetError()
+    }
+    for (i = 0; i < count && p.mode !== MODE_NOOP; i++) {
+      s = p.Section("MemSlabMapSlab", 3, 1)
+      Do_u32(p, 0) // start
+      Do_u32(p, 0x40000000) // end
+      Do_u64(p, 0) // ticks
+      Do_u32(p, 0) // pc
+      Do_bool(p, false) // allocated
+      if (s >= 2) {
+        DoPadding(p, s >= 3 ? 128 : 32) // tag
+      } else {
+        Do_string(p, "")
+      }
+      p.EndSection()
+    }
+    p.EndSection()
+  }
+
+  function MemBlockInfoDoState(p) {
+    if (!p.Section("MemBlockInfo", 1, 0)) {
+      return
+    }
+    MemSlabMap_DoState(p) // allocMap
+    MemSlabMap_DoState(p) // suballocMap
+    MemSlabMap_DoState(p) // writeMap
+    MemSlabMap_DoState(p) // textureMap
+    p.EndSection()
+  }
+
   // --- Core/HLE/sceKernelMemory.cpp ---
 
   var PSP_SMEM_Low = 0
@@ -24181,7 +27799,6 @@
 
   var kernelmemory_flags = 0
   var kernelmemory_sdkVersion = 0
-  // eslint-disable-next-line no-unused-vars
   var kernelmemory_compilerVersion = 0
   // The error output of __KernelAllocateVpl.
   var kernelmemory_error = 0
@@ -24202,6 +27819,43 @@
     this.waitingThreads = [] // { threadID, addrPtr, pausedTimeout }
     // Key is the callback id it was for, or if no callback, the thread id.
     this.pausedWaits = {}
+  }
+
+  FPL.prototype.DoState = function (p) {
+    if (!p.Section("FPL", 1)) {
+      return
+    }
+    sync_DoInfo(p, this, 56)
+    this.blocksize = Do_s32(p, this.blocksize)
+    this.numBlocks = Do_s32(p, this.numBlocks)
+    this.numFreeBlocks = Do_s32(p, this.numFreeBlocks)
+    this.numWaitThreads = Do_s32(p, this.numWaitThreads)
+    if (p.mode === MODE_READ) {
+      if (this.numBlocks < 0 || !p.CheckRead(this.numBlocks)) {
+        p.SetError()
+        return
+      }
+      this.blocks = new Uint8Array(this.numBlocks)
+    }
+    DoArray(p, this.blocks, this.numBlocks)
+    this.address = Do_u32(p, this.address)
+    this.alignedSize = Do_s32(p, this.alignedSize)
+    this.nextBlock = Do_s32(p, this.nextBlock)
+    DoVector(p, this.waitingThreads, kernelmemory_DoWaitingThread)
+    DoMap(p, this.pausedWaits, Do_s32, kernelmemory_DoWaitingThread)
+    if (p.mode === MODE_READ && this.nextBlock < 0) {
+      this.nextBlock = 0
+    }
+    p.EndSection()
+  }
+
+  // FplWaitingThread and VplWaitingThread.
+  function kernelmemory_DoWaitingThread(p, th) {
+    th = th || { threadID: 0, addrPtr: 0, pausedTimeout: 0 }
+    th.threadID = Do_s32(p, th.threadID)
+    th.addrPtr = Do_u32(p, th.addrPtr)
+    th.pausedTimeout = Do_u64(p, th.pausedTimeout)
+    return th
   }
 
   FPL.prototype.FindFreeBlock = function () {
@@ -24408,7 +28062,8 @@
     )
   }
 
-  // JS: the C++ one also has a BlockAllocator, for old savestates only.
+  // JS: the C++ one also has a BlockAllocator, for old savestates only. DoState
+  // makes it each time.
   function VPL(name, attr, poolSize) {
     this.type = SCE_KERNEL_TMID_Vpl
     this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
@@ -24421,6 +28076,24 @@
     this.waitingThreads = [] // { threadID, addrPtr, pausedTimeout }
     // Key is the callback id it was for, or if no callback, the thread id.
     this.pausedWaits = {}
+  }
+
+  VPL.prototype.DoState = function (p) {
+    var alloc = new BlockAllocator(8)
+    if (!p.Section("VPL", 2)) {
+      return
+    }
+    sync_DoInfo(p, this, 52)
+    this.poolSize = Do_s32(p, this.poolSize)
+    this.freeSize = Do_s32(p, this.freeSize)
+    this.numWaitThreads = Do_s32(p, this.numWaitThreads)
+    this.address = Do_u32(p, this.address)
+    DoVector(p, this.waitingThreads, kernelmemory_DoWaitingThread)
+    alloc.Init(this.address, this.poolSize, true)
+    alloc.DoState(p)
+    DoMap(p, this.pausedWaits, Do_s32, kernelmemory_DoWaitingThread)
+    this.header = Do_u32(p, this.header)
+    p.EndSection()
   }
 
   function kernelmemory_zero(start, end) {
@@ -24482,6 +28155,35 @@
     userMemory.AllocAt(PSP_GetUserMemoryBase(), 0x4000, "usersystemlib")
   }
 
+  function __KernelMemoryDoState(p) {
+    var s
+    s = p.Section("sceKernelMemory", 5, 1)
+    if (!s) {
+      return
+    }
+    kernelMemory.DoState(p)
+    userMemory.DoState(p)
+    if (s >= 3) {
+      volatileMemory.DoState(p)
+    }
+    if (s < 5) {
+      __KernelRestoreOldWaitTimeoutEvent(p, "VplTimeout")
+      __KernelRestoreOldWaitTimeoutEvent(p, "FplTimeout")
+    }
+    kernelmemory_flags = Do_s32(p, kernelmemory_flags)
+    kernelmemory_sdkVersion = Do_s32(p, kernelmemory_sdkVersion)
+    kernelmemory_compilerVersion = Do_s32(p, kernelmemory_compilerVersion)
+    DoArray(p, tlsplUsedIndexes, TLSPL_NUM_INDEXES)
+    if (s >= 2) {
+      DoMultimap(p, tlsplThreadEndChecks, Do_s32, Do_s32)
+    }
+    if (s === 4) {
+      __KernelRestoreOldWaitTimeoutEvent(p, "TlsplTimeout")
+    }
+    MemBlockInfoDoState(p)
+    p.EndSection()
+  }
+
   function __KernelMemoryShutdown() {
     volatileMemory.Shutdown()
     userMemory.Shutdown()
@@ -24513,7 +28215,6 @@
     }
   }
 
-  // eslint-disable-next-line no-unused-vars
   function BlockAllocatorToID(alloc) {
     if (alloc === kernelMemory) {
       return KERNEL_PARTITION_ID
@@ -24855,6 +28556,10 @@
     this.type = PPSSPP_KERNEL_TMID_PMB
     this.name = name.slice(0, 31)
     this.alloc = alloc
+    this.address = -1
+    if (size === 0) {
+      return // the one that a state fills
+    }
     if (type === PSP_SMEM_Addr) {
       this.address = alloc.AllocAt(alignment & ~0xff, size, this.name)
     } else if (type === PSP_SMEM_LowAligned || type === PSP_SMEM_HighAligned) {
@@ -24868,6 +28573,41 @@
     } else {
       this.address = alloc.Alloc(size, type === PSP_SMEM_High, this.name)
     }
+  }
+
+  PartitionMemoryBlock.prototype.DoState = function (p) {
+    var s
+    var allocType = BlockAllocatorToID(this.alloc)
+    s = p.Section("PMB", 2, 1)
+    if (!s) {
+      return
+    }
+    this.address = Do_u32(p, this.address)
+    this.name = Do_cstring(p, this.name, 32)
+    if (s >= 2) {
+      allocType = Do_s32(p, allocType)
+      this.alloc = null
+    }
+    if (allocType === KERNEL_PARTITION_ID) {
+      this.alloc = kernelMemory
+    } else if (allocType === USER_PARTITION_ID) {
+      this.alloc = userMemory
+    } else if (allocType === VSHELL_PARTITION_ID) {
+      this.alloc = volatileMemory
+    }
+    p.EndSection()
+  }
+
+  function __KernelMemoryFPLObject() {
+    return new FPL("", 0, 0, 0)
+  }
+
+  function __KernelMemoryVPLObject() {
+    return new VPL("", 0, 0)
+  }
+
+  function __KernelMemoryPMBObject() {
+    return new PartitionMemoryBlock(userMemory, "", 0, PSP_SMEM_Low, 0)
   }
 
   function kernelmemory_destroyBlock(uid) {
@@ -25534,10 +29274,48 @@
     this.usage = new Int32Array(count)
   }
 
+  TLSPL.prototype.DoState = function (p) {
+    var s
+    var count
+    s = p.Section("TLS", 2, 1)
+    if (!s) {
+      return
+    }
+    sync_DoInfo(p, this, 60)
+    this.index = Do_s32(p, this.index)
+    this.blockSize = Do_u32(p, this.blockSize)
+    this.totalBlocks = Do_u32(p, this.totalBlocks)
+    this.freeBlocks = Do_u32(p, this.freeBlocks)
+    this.numWaitThreads = Do_u32(p, this.numWaitThreads)
+    this.address = Do_u32(p, this.address)
+    this.alignment = s >= 2 ? Do_u32(p, this.alignment) : 4
+    DoVector(p, this.waitingThreads, Do_s32)
+    this.next = Do_s32(p, this.next)
+    count = Do_u32(p, this.usage.length)
+    if (p.mode === MODE_READ) {
+      if (
+        this.index < 0 ||
+        this.index >= TLSPL_NUM_INDEXES ||
+        count !== this.totalBlocks ||
+        !p.CheckRead(count * 4)
+      ) {
+        p.SetError()
+        return
+      }
+      this.usage = new Int32Array(count)
+    }
+    DoArray(p, this.usage, count)
+    p.EndSection()
+  }
+
   TLSPL.prototype.blockAddress = function (block) {
     var alignedSize =
       ((this.blockSize + this.alignment - 1) & ~(this.alignment - 1)) >>> 0
     return this.address + block * alignedSize
+  }
+
+  function __KernelTlsplObject() {
+    return new TLSPL("", 0, 0, 0, 0)
   }
 
   function __KernelSortTlsplThreads(tls) {
@@ -26008,6 +29786,21 @@
     this.alloc.Init(address + 128, size - 128, true)
   }
 
+  // This one has no section.
+  KernelHeap.prototype.DoState = function (p) {
+    this.uid = Do_s32(p, this.uid)
+    this.partitionId = Do_s32(p, this.partitionId)
+    this.size = Do_u32(p, this.size)
+    this.flags = Do_s32(p, this.flags)
+    this.address = Do_u32(p, this.address)
+    this.name = Do_string(p, this.name)
+    this.alloc.DoState(p)
+  }
+
+  function __KernelHeapObject() {
+    return new KernelHeap("", 0, 0, 0, 0)
+  }
+
   function sceKernelCreateHeap(partitionId, size, flags, name) {
     var allocator
     var allocSize
@@ -26250,6 +30043,35 @@
     sceHeap_list = {}
   }
 
+  function __HeapDoState(p) {
+    var s
+    s = p.Section("sceHeap", 2, 1)
+    if (!s) {
+      return
+    }
+    if (s < 2) {
+      if (p.mode === MODE_READ) {
+        sceHeap_list = {}
+      }
+      p.EndSection()
+      return
+    }
+    DoMap(p, sceHeap_list, Do_u32, function (q, heap) {
+      heap = heap || {
+        size: 0,
+        address: 0,
+        fromtop: false,
+        alloc: new BlockAllocator(4),
+      }
+      heap.size = Do_u32(q, heap.size)
+      heap.address = Do_u32(q, heap.address)
+      heap.fromtop = Do_bool(q, heap.fromtop)
+      heap.alloc.DoState(q)
+      return heap
+    })
+    p.EndSection()
+  }
+
   function __HeapShutdown() {
     sceHeap_list = {}
   }
@@ -26419,6 +30241,14 @@
     this.pausedTimeout = 0
   }
 
+  function DoMbxWaitingThread(p, th) {
+    th = th || new MbxWaitingThread(0, 0)
+    th.threadID = Do_s32(p, th.threadID)
+    th.packetAddr = Do_u32(p, th.packetAddr)
+    th.pausedTimeout = Do_u64(p, th.pausedTimeout)
+    return th
+  }
+
   function Mbx(name, attr) {
     this.type = SCE_KERNEL_TMID_Mbox
     this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
@@ -26429,6 +30259,19 @@
     this.waitingThreads = [] // of MbxWaitingThread
     // Key is the callback id it was for, or if no callback, the thread id.
     this.pausedWaits = {}
+  }
+
+  Mbx.prototype.DoState = function (p) {
+    if (!p.Section("Mbx", 1)) {
+      return
+    }
+    sync_DoInfo(p, this, 52)
+    this.numWaitThreads = Do_s32(p, this.numWaitThreads)
+    this.numMessages = Do_s32(p, this.numMessages)
+    this.packetListHead = Do_s32(p, this.packetListHead)
+    DoVector(p, this.waitingThreads, DoMbxWaitingThread)
+    DoMap(p, this.pausedWaits, Do_s32, DoMbxWaitingThread)
+    p.EndSection()
   }
 
   Mbx.prototype.AddWaitingThread = function (id, addr) {
@@ -26525,6 +30368,21 @@
       __KernelMbxEndCallback,
       __KernelMbxTimeout
     )
+  }
+
+  function __KernelMbxDoState(p) {
+    var s = p.Section("sceKernelMbx", 2, 1)
+    if (s === 1) {
+      __KernelRestoreOldWaitTimeoutEvent(p, "MbxTimeout")
+    }
+    if (s) {
+      p.EndSection()
+    }
+  }
+
+  function __KernelMbxObject() {
+    // Default object to load from state.
+    return new Mbx("", 0)
   }
 
   function __KernelUnlockMbxForThread(m, th, result, woke) {
@@ -26919,6 +30777,18 @@
     this.addTransferred(len)
   }
 
+  function DoMsgPipeWaitingThread(p, th) {
+    th = th || new MsgPipeWaitingThread(0, 0, 0, 0, 0)
+    th.threadID = Do_s32(p, th.threadID)
+    th.bufAddr = Do_u32(p, th.bufAddr)
+    th.bufSize = Do_u32(p, th.bufSize)
+    th.freeSize = Do_u32(p, th.freeSize)
+    th.waitMode = Do_s32(p, th.waitMode)
+    th.transferredBytes = Do_u32(p, th.transferredBytes)
+    th.pausedTimeout = Do_u64(p, th.pausedTimeout)
+    return th
+  }
+
   function MsgPipe(name, attr, size, buffer) {
     this.type = SCE_KERNEL_TMID_Mpipe
     this.name = name.slice(0, KERNELOBJECT_MAX_NAME_LENGTH)
@@ -26933,6 +30803,23 @@
     this.pausedSendWaits = {}
     this.pausedReceiveWaits = {}
     this.buffer = buffer
+  }
+
+  MsgPipe.prototype.DoState = function (p) {
+    if (!p.Section("MsgPipe", 1)) {
+      return
+    }
+    sync_DoInfo(p, this, 56)
+    this.bufSize = Do_s32(p, this.bufSize)
+    this.freeSize = Do_s32(p, this.freeSize)
+    this.numSendWaitThreads = Do_s32(p, this.numSendWaitThreads)
+    this.numReceiveWaitThreads = Do_s32(p, this.numReceiveWaitThreads)
+    DoVector(p, this.sendWaitingThreads, DoMsgPipeWaitingThread)
+    DoVector(p, this.receiveWaitingThreads, DoMsgPipeWaitingThread)
+    DoMap(p, this.pausedSendWaits, Do_s32, DoMsgPipeWaitingThread)
+    DoMap(p, this.pausedReceiveWaits, Do_s32, DoMsgPipeWaitingThread)
+    this.buffer = Do_u32(p, this.buffer)
+    p.EndSection()
   }
 
   MsgPipe.prototype.GetUsedSize = function () {
@@ -27428,6 +31315,21 @@
     )
   }
 
+  function __KernelMsgPipeDoState(p) {
+    var s = p.Section("sceKernelMsgPipe", 2, 1)
+    if (s === 1) {
+      __KernelRestoreOldWaitTimeoutEvent(p, "MsgPipeTimeout")
+    }
+    if (s) {
+      p.EndSection()
+    }
+  }
+
+  function __KernelMsgPipeObject() {
+    // Default object to load from state.
+    return new MsgPipe("", 0, 0, 0)
+  }
+
   function sceKernelCreateMsgPipe(name, partition, attr, size, _optionsPtr) {
     var allocator
     var memBlockPtr = 0
@@ -27878,6 +31780,14 @@
     kerneltime_start = Math.floor(date.getTime() / 1000)
   }
 
+  function __KernelTimeDoState(p) {
+    if (!p.Section("sceKernelTime", 2, 1)) {
+      return
+    }
+    kerneltime_start = Do_u64(p, kerneltime_start)
+    p.EndSection()
+  }
+
   function sceKernelGetSystemTime(sysclockPtr) {
     var t = CoreTiming_GetGlobalTimeUs()
     if (Memory_IsValid4AlignedRange(sysclockPtr, 8)) {
@@ -28017,6 +31927,21 @@
     this.commonPtr = commonPtr
   }
 
+  // The struct has 4 bytes between size and schedule.
+  PSPAlarm.prototype.DoState = function (p) {
+    if (!p.Section("Alarm", 1)) {
+      return
+    }
+    this.size = Do_u32(p, this.size)
+    DoPadding(p, 4)
+    this.scheduleLo = Do_u32(p, this.scheduleLo)
+    this.scheduleHi = Do_u32(p, this.scheduleHi)
+    this.schedule = u64(this.scheduleLo, this.scheduleHi)
+    this.handlerPtr = Do_u32(p, this.handlerPtr)
+    this.commonPtr = Do_u32(p, this.commonPtr)
+    p.EndSection()
+  }
+
   // AlarmIntrHandler::run
   function __KernelAlarmIntrRun(_pend) {
     var alarm
@@ -28081,6 +32006,25 @@
     // threads/scheduling/alarmcosts).
     __SetIntrHandlerCosts(PSP_SYSTIMER0_INTR, usToCycles(17), usToCycles(40))
     alarmTimer = CoreTiming_RegisterEvent("Alarm", __KernelTriggerAlarm)
+  }
+
+  function __KernelAlarmDoState(p) {
+    if (!p.Section("sceKernelAlarm", 1)) {
+      return
+    }
+    alarmTimer = Do_s32(p, alarmTimer)
+    DoVector(p, triggeredAlarm, Do_s32)
+    alarmTimer = CoreTiming_RestoreRegisterEvent(
+      alarmTimer,
+      "Alarm",
+      __KernelTriggerAlarm
+    )
+    p.EndSection()
+  }
+
+  function __KernelAlarmObject() {
+    // Default object to load from state.
+    return new PSPAlarm(0, 0)
   }
 
   // Re-arms an alarm from its handler's return value. That counts from the
@@ -28202,6 +32146,31 @@
     this.schedule = 0
     this.handlerAddr = 0
     this.commonAddr = 0
+  }
+
+  VTimer.prototype.DoState = function (p) {
+    var s
+    s = p.Section("VTimer", 2, 1)
+    if (!s) {
+      return
+    }
+    Do_u32(p, NATIVEVTIMER_SIZE)
+    this.name = Do_cstring(p, this.name, KERNELOBJECT_MAX_NAME_LENGTH + 1)
+    this.active = Do_s32(p, this.active)
+    this.base = Do_s64(p, this.base)
+    this.current = Do_s64(p, this.current)
+    this.schedule = Do_s64(p, this.schedule)
+    this.handlerAddr = Do_u32(p, this.handlerAddr)
+    this.commonAddr = Do_u32(p, this.commonAddr)
+    if (s < 2) {
+      DoPadding(p, 4) // memoryPtr
+    }
+    p.EndSection()
+  }
+
+  function __KernelVTimerObject() {
+    // Default object to load from state.
+    return new VTimer("")
   }
 
   // JS: an argument of type X is a u64, not exact above 2^53. The two functions
@@ -28349,6 +32318,23 @@
     // Intentionally starts at 0.  This explains the behavior where 0 is treated
     // differently outside a timer.
     runningVTimer = 0
+  }
+
+  function __KernelVTimerDoState(p) {
+    var s
+    s = p.Section("sceKernelVTimer", 2, 1)
+    if (!s) {
+      return
+    }
+    vtimerTimer = Do_s32(p, vtimerTimer)
+    DoVector(p, vtimers, Do_s32)
+    vtimerTimer = CoreTiming_RestoreRegisterEvent(
+      vtimerTimer,
+      "VTimer",
+      __KernelTriggerVTimer
+    )
+    runningVTimer = s >= 2 ? Do_s32(p, runningVTimer) : 0
+    p.EndSection()
   }
 
   function sceKernelCreateVTimer(name, _optParamAddr) {
@@ -28627,78 +32613,74 @@
   var SCEKERNELSMOPTION_SIZE = 20
 
   // The modules that games load from the disc, by their name (not that of the
-  // library), and the library for which there is HLE in their place.
+  // library), the library for which there is HLE in their place, and their flag of
+  // DisableHLEFlags (ConfigValues.h).
   //
-  // The module of the game runs for those with "true": with no module loaded, their
-  // functions fail (see bForceEnableHLE).
+  // The module of the game runs for those with their flag in g_effectiveDisableHLE:
+  // with no module loaded, their functions fail (see bForceEnableHLE).
   // The sceFont of the game never runs, not even for the two games with the flag
   // DisableHLESceFont: it needs all the fonts of the firmware.
   var g_moduleMeta = [
-    ["sceATRAC3plus_Library", "sceAtrac3plus", false],
-    ["sceFont_Library", "sceLibFont", false],
-    ["SceFont_Library", "sceLibFttt", false],
-    ["SceHttp_Library", "sceHttp", false],
-    ["sceMpeg_library", "sceMpeg", true],
-    ["sceMp3_Library", "sceMp3", false],
-    ["sceAac_Library", "sceAac", false],
-    ["sceNetAdhocctl_Library", null, false],
-    ["sceNetAdhocDownload_Library", null, false],
-    ["sceNetAdhocDiscover_Library", "sceNetAdhocDiscover", false],
-    ["sceNetAdhocMatching_Library", null, false],
-    ["sceNetApDialogDummy_Library", null, false],
-    ["sceNetAdhoc_Library", null, false],
-    ["sceNetApctl_Library", null, false],
-    ["sceNetInet_Library", null, false],
-    ["sceNetResolver_Library", null, false],
-    ["sceNet_Library", null, false],
-    ["sceNetAdhocAuth_Service", null, false],
-    ["sceNetIfhandle_Service", null, false],
-    ["sceSsl_Module", null, false],
-    ["sceMemab", null, false], // the cryptography of the ad hoc network
-    ["sceAvcodec_driver", null, false],
-    ["sceAudiocodec_Driver", null, false],
-    ["sceAudiocodec", null, false],
-    ["sceVideocodec_Driver", null, false],
-    ["sceVideocodec", null, false],
-    ["sceMpegbase_Driver", null, false],
-    ["sceMpegbase", null, false],
-    ["scePsmf_library", "scePsmf", true],
-    ["scePsmfP_library", "scePsmfPlayer", true],
-    ["scePsmfPlayer", "scePsmfPlayer", true],
-    ["sceSAScore", "sceSasCore", false],
-    ["sceCcc_Library", "sceCcc", true],
-    ["sceMp4_library", "sceMp4", false],
-    ["mp4msv_module", "mp4msv", false],
-    ["SceParseHTTPheader_Library", "sceParseHttp", false],
-    ["SceParseURI_Library", "sceParseUri", false],
-    ["sceDEFLATE_Library", "sceDeflt", true],
-    ["sceADLER32_Library", "sceAdler", true],
-    ["sceMD5_Library", "sceMd5", true],
-    ["sceSHA256_Library", "sceSha256", true],
-    ["sceMT19937_Library", "sceMt19937", true],
-    ["sceSfmt19937_Library", "sceSfmt19937", true],
-    ["sceHeap_Library", "sceHeap", true],
-    ["sceJpeg", "sceJpeg", false],
-    ["sceJpeg_library", "sceJpeg", false],
+    ["sceATRAC3plus_Library", "sceAtrac3plus", 0x2],
+    ["sceFont_Library", "sceLibFont", 0x1],
+    ["SceFont_Library", "sceLibFttt", 0x1],
+    ["SceHttp_Library", "sceHttp", 0],
+    ["sceMpeg_library", "sceMpeg", 0x10],
+    ["sceMp3_Library", "sceMp3", 0x20],
+    ["sceAac_Library", "sceAac", 0x40000],
+    ["sceNetAdhocctl_Library", null, 0],
+    ["sceNetAdhocDownload_Library", null, 0],
+    ["sceNetAdhocDiscover_Library", "sceNetAdhocDiscover", 0x20000],
+    ["sceNetAdhocMatching_Library", null, 0],
+    ["sceNetApDialogDummy_Library", null, 0],
+    ["sceNetAdhoc_Library", null, 0],
+    ["sceNetApctl_Library", null, 0],
+    ["sceNetInet_Library", null, 0],
+    ["sceNetResolver_Library", null, 0],
+    ["sceNet_Library", null, 0],
+    ["sceNetAdhocAuth_Service", null, 0],
+    ["sceNetIfhandle_Service", null, 0],
+    ["sceSsl_Module", null, 0],
+    ["sceMemab", null, 0], // the cryptography of the ad hoc network
+    ["sceAvcodec_driver", null, 0],
+    ["sceAudiocodec_Driver", null, 0],
+    ["sceAudiocodec", null, 0],
+    ["sceVideocodec_Driver", null, 0],
+    ["sceVideocodec", null, 0],
+    ["sceMpegbase_Driver", null, 0],
+    ["sceMpegbase", null, 0],
+    ["scePsmf_library", "scePsmf", 0x4],
+    ["scePsmfP_library", "scePsmfPlayer", 0x8],
+    ["scePsmfPlayer", "scePsmfPlayer", 0x8],
+    ["sceSAScore", "sceSasCore", 0],
+    ["sceCcc_Library", "sceCcc", 0x80],
+    ["sceMp4_library", "sceMp4", 0x100],
+    ["mp4msv_module", "mp4msv", 0x100],
+    ["SceParseHTTPheader_Library", "sceParseHttp", 0x40],
+    ["SceParseURI_Library", "sceParseUri", 0x10000],
+    ["sceDEFLATE_Library", "sceDeflt", 0x200],
+    ["sceADLER32_Library", "sceAdler", 0x400],
+    ["sceMD5_Library", "sceMd5", 0x800],
+    ["sceSHA256_Library", "sceSha256", 0x1000],
+    ["sceMT19937_Library", "sceMt19937", 0x2000],
+    ["sceSfmt19937_Library", "sceSfmt19937", 0x4000],
+    ["sceHeap_Library", "sceHeap", 0x8000],
+    ["sceJpeg", "sceJpeg", 0],
+    ["sceJpeg_library", "sceJpeg", 0],
   ]
 
-  // Whether the disc has mpeg.prx: see HLECheckModuleAvailability.
-  var module_realMpeg = false
-  // ForceHLEPsmf: our PSMF plays with our sceMpeg, so the two have to be on the
-  // same side. Set at the boot, as the rest of ComputeDisableHLEFlags.
-  var module_hlePsmf = false
+  // AlwaysDisableHLEFlags, without sceMp4: it is only in the firmware.
+  var HLE_ALWAYS_DISABLED = 0xfe9c
+  // scePsmf, scePsmfPlayer and sceCcc: those of the states that do not say it.
+  var HLE_OLD_DISABLED = 0x8c
+  var HLE_FLAG_SCEMPEG = 0x10
+  var HLE_FLAGS_SCEPSMF = 0xc
+  // Which modules run is decided when each one is loaded, so it is in the states. Set
+  // at the boot.
+  var g_effectiveDisableHLE = 0
 
   function module_runsReal(row) {
-    if (g_Config.bForceEnableHLE) {
-      return false
-    }
-    if (row[1] === "sceMpeg") {
-      return module_realMpeg
-    }
-    if (module_hlePsmf && /^scePsmf/.test(row[1])) {
-      return false
-    }
-    return row[2]
+    return (row[2] & g_effectiveDisableHLE) !== 0
   }
 
   // Whether there is a file with that name anywhere on the disc. budget[0] bounds
@@ -28728,16 +32710,24 @@
     return false
   }
 
-  function HLECheckModuleAvailability() {
-    module_realMpeg = DiscHasModule("mpeg.prx", "disc0:/", 0, [10000])
-    module_hlePsmf = !!g_CompatFlags.ForceHLEPsmf && !module_realMpeg
+  // And ComputeDisableHLEFlags.
+  function HLECheckModuleAvailability(disabled) {
+    var flags = g_Config.bForceEnableHLE ? 0 : disabled
+    if (!DiscHasModule("mpeg.prx", "disc0:/", 0, [10000])) {
+      flags &= ~HLE_FLAG_SCEMPEG
+    }
+    // Our PSMF plays with our sceMpeg, so the two have to be on the same side.
+    if (g_CompatFlags.ForceHLEPsmf && !(flags & HLE_FLAG_SCEMPEG)) {
+      flags &= ~HLE_FLAGS_SCEPSMF
+    }
+    g_effectiveDisableHLE = flags
   }
 
   // The game asked sceUtility for the sceMpeg of the firmware, which is not there,
   // and has not loaded its own: ours from here on, and its own is not run later.
   function HLEFallBackToHLE() {
-    if (module_realMpeg) {
-      module_realMpeg = false
+    if (g_effectiveDisableHLE & HLE_FLAG_SCEMPEG) {
+      g_effectiveDisableHLE &= ~HLE_FLAG_SCEMPEG
       KernelReimportLibrary("sceMpeg")
     }
   }
@@ -28823,6 +32813,13 @@
   // sceKernelLoadModule is only put in memory when its wait ends.
   var g_pendingModuleLoads = {}
   var eventModuleLoadDone = -1
+  var actionAfterModule = -1
+  // JS: the shell of the PSP (VSH) and plugins are not here. These only keep what a
+  // state has.
+  var g_runningVSH = false
+  var g_vshModulesToStart = []
+  var g_vshModuleStarting = 0
+  var plugins_anyEnabled = false
   // The wait ID of a thread in sceKernelLoadModule, so that the event of
   // hleDelayResult can not end that wait.
   var LOAD_MODULE_WAIT_ID = 0x4c4d
@@ -28868,58 +32865,83 @@
     this.module_reboot_before_thread_attr = 0
   }
 
+  // What the struct has after the name: a word each, or four in an array.
+  var nativemodule_words = [
+    "status",
+    "unk1",
+    "modid",
+    "usermod_thid",
+    "memid",
+    "mpidtext",
+    "mpiddata",
+    "ent_top",
+    "ent_size",
+    "stub_top",
+    "stub_size",
+    "module_start_func",
+    "module_stop_func",
+    "module_bootstart_func",
+    "module_reboot_before_func",
+    "module_reboot_phase_func",
+    "entry_addr",
+    "gp_value",
+    "text_addr",
+    "text_size",
+    "data_size",
+    "bss_size",
+    "nsegment",
+    "segmentaddr",
+    "segmentsize",
+    "module_start_thread_priority",
+    "module_start_thread_stacksize",
+    "module_start_thread_attr",
+    "module_stop_thread_priority",
+    "module_stop_thread_stacksize",
+    "module_stop_thread_attr",
+    "module_reboot_before_thread_priority",
+    "module_reboot_before_thread_stacksize",
+    "module_reboot_before_thread_attr",
+  ]
+
   NativeModule.prototype.Write = function (a) {
-    var words
+    var words = []
     var i
     Memory_Write_U32(this.next, a)
     Memory_Write_U16(this.attribute, a + 4)
     Memory_Write_U8(this.version[0], a + 6)
     Memory_Write_U8(this.version[1], a + 7)
     Memory_WriteString(a + 8, this.name, 28)
-    words = [
-      this.status,
-      this.unk1,
-      this.modid,
-      this.usermod_thid,
-      this.memid,
-      this.mpidtext,
-      this.mpiddata,
-      this.ent_top,
-      this.ent_size,
-      this.stub_top,
-      this.stub_size,
-      this.module_start_func,
-      this.module_stop_func,
-      this.module_bootstart_func,
-      this.module_reboot_before_func,
-      this.module_reboot_phase_func,
-      this.entry_addr,
-      this.gp_value,
-      this.text_addr,
-      this.text_size,
-      this.data_size,
-      this.bss_size,
-      this.nsegment,
-      this.segmentaddr[0],
-      this.segmentaddr[1],
-      this.segmentaddr[2],
-      this.segmentaddr[3],
-      this.segmentsize[0],
-      this.segmentsize[1],
-      this.segmentsize[2],
-      this.segmentsize[3],
-      this.module_start_thread_priority,
-      this.module_start_thread_stacksize,
-      this.module_start_thread_attr,
-      this.module_stop_thread_priority,
-      this.module_stop_thread_stacksize,
-      this.module_stop_thread_attr,
-      this.module_reboot_before_thread_priority,
-      this.module_reboot_before_thread_stacksize,
-      this.module_reboot_before_thread_attr,
-    ]
+    for (i = 0; i < nativemodule_words.length; i++) {
+      words = words.concat(this[nativemodule_words[i]])
+    }
     for (i = 0; i < words.length; i++) {
       Memory_Write_U32(words[i], a + 0x24 + i * 4)
+    }
+  }
+
+  // noId: that of the old states has not its modid.
+  NativeModule.prototype.DoState = function (p, noId, uid) {
+    var i
+    var j
+    var name
+    this.next = Do_u32(p, this.next)
+    this.attribute = Do_u16(p, this.attribute)
+    this.version[0] = Do_u8(p, this.version[0])
+    this.version[1] = Do_u8(p, this.version[1])
+    this.name = Do_cstring(p, this.name, 28)
+    for (i = 0; i < nativemodule_words.length; i++) {
+      name = nativemodule_words[i]
+      if (noId && name === "modid") {
+        this.modid = uid
+      } else if (name === "segmentaddr" || name === "segmentsize") {
+        for (j = 0; j < 4; j++) {
+          this[name][j] = Do_u32(p, this[name][j])
+        }
+      } else if (/priority$/.test(name)) {
+        this[name] = Do_s32(p, this[name])
+      } else {
+        this[name] = Do_u32(p, this[name])
+      }
     }
   }
 
@@ -28942,6 +32964,166 @@
     this.memoryBlockSize = 0
     this.modulePtr = 0
     this.isFake = false
+    this.crc = 0 // of the file
+    // Only for the states: where the code is (textEnd is its last instruction), and
+    // who waits for the plugins to start.
+    this.textStart = 0
+    this.textEnd = 0
+    this.pluginWaitingThread = 0
+    this.startingPlugins = []
+  }
+
+  // FuncSymbolImport and VarSymbolImport { library, nid, stubAddr, type }, and
+  // FuncSymbolExport and VarSymbolExport { library, nid, symAddr }.
+  function DoFuncSymbolImport(p, f) {
+    f = f || { library: "", nid: 0, stubAddr: 0 }
+    f.library = Do_cstring(p, f.library, KERNELOBJECT_MAX_NAME_LENGTH + 1)
+    f.stubAddr = Do_u32(p, f.stubAddr)
+    f.nid = Do_u32(p, f.nid)
+    return f
+  }
+
+  function DoFuncSymbolExport(p, f) {
+    f = f || { library: "", nid: 0, symAddr: 0 }
+    f.library = Do_cstring(p, f.library, KERNELOBJECT_MAX_NAME_LENGTH + 1)
+    f.symAddr = Do_u32(p, f.symAddr)
+    f.nid = Do_u32(p, f.nid)
+    return f
+  }
+
+  function DoVarSymbolImport(p, v) {
+    v = v || { library: "", nid: 0, stubAddr: 0, type: 0 }
+    v.library = Do_cstring(p, v.library, KERNELOBJECT_MAX_NAME_LENGTH + 1)
+    v.nid = Do_u32(p, v.nid)
+    v.stubAddr = Do_u32(p, v.stubAddr)
+    v.type = Do_u8(p, v.type)
+    DoPadding(p, 3)
+    return v
+  }
+
+  function DoVarSymbolExport(p, v) {
+    v = v || { library: "", nid: 0, symAddr: 0 }
+    v.library = Do_cstring(p, v.library, KERNELOBJECT_MAX_NAME_LENGTH + 1)
+    v.nid = Do_u32(p, v.nid)
+    v.symAddr = Do_u32(p, v.symAddr)
+    return v
+  }
+
+  function DoModuleWaitingThread(p, th) {
+    th = th || { threadID: 0, statusPtr: 0 }
+    th.threadID = Do_s32(p, th.threadID)
+    th.statusPtr = Do_u32(p, th.statusPtr)
+    return th
+  }
+
+  PSPModule.prototype.DoState = function (p) {
+    var s
+    var imports
+    var i
+    s = p.Section("Module", 7, 1)
+    if (!s) {
+      return
+    }
+    this.nm.DoState(p, s < 5, this.uid)
+    this.name = this.nm.name
+    if (s >= 6) {
+      this.crc = Do_u32(p, this.crc)
+    }
+    this.memoryBlockAddr = Do_u32(p, this.memoryBlockAddr)
+    this.memoryBlockSize = Do_u32(p, this.memoryBlockSize)
+    this.isFake = Do_bool(p, this.isFake)
+    if (s < 2) {
+      this.nm.status = Do_bool(p, false)
+        ? MODULE_STATUS_STARTED
+        : MODULE_STATUS_STOPPED
+    }
+    if (s >= 3) {
+      this.textStart = Do_u32(p, this.textStart)
+      this.textEnd = Do_u32(p, this.textEnd)
+    }
+    if (s >= 4) {
+      this.libstub = Do_u32(p, this.libstub)
+      this.libstubend = Do_u32(p, this.libstubend)
+    }
+    if (s >= 5) {
+      this.modulePtr = Do_u32(p, this.modulePtr)
+    }
+    if (s >= 7) {
+      this.pluginWaitingThread = Do_s32(p, this.pluginWaitingThread)
+      DoVector(p, this.startingPlugins, Do_s32)
+    } else if (p.mode === MODE_READ) {
+      this.pluginWaitingThread = 0
+      this.startingPlugins.length = 0
+    }
+    DoVector(p, this.waitingThreads, DoModuleWaitingThread)
+    DoVector(p, this.exportedFuncs, DoFuncSymbolExport)
+    DoVector(p, this.importedFuncs, DoFuncSymbolImport)
+    DoVector(p, this.exportedVars, DoVarSymbolExport)
+    DoVector(p, this.importedVars, DoVarSymbolImport)
+
+    if (p.mode === MODE_READ) {
+      // On load state, we re-examine in case our syscall ids changed. With libstub
+      // it is done in __KernelModuleDoState.
+      imports = this.importedFuncs
+      this.importedFuncs = []
+      if (this.libstub === 0) {
+        for (i = 0; i < imports.length; i++) {
+          this.ImportFunc(imports[i], true)
+        }
+      }
+      this.RebuildImpExpModuleNames()
+    }
+
+    // HLEPlugins::DoState
+    if (p.Section("Plugins", 1, 0)) {
+      plugins_anyEnabled = Do_bool(p, plugins_anyEnabled)
+      p.EndSection()
+    }
+    p.EndSection()
+  }
+
+  PSPModule.prototype.RebuildImpExpModuleNames = function () {
+    var lists = [
+      this.exportedFuncs,
+      this.importedFuncs,
+      this.exportedVars,
+      this.importedVars,
+    ]
+    var i
+    var j
+    this.libraries = {}
+    for (i = 0; i < lists.length; i++) {
+      for (j = 0; j < lists[i].length; j++) {
+        this.libraries["$" + lists[i][j].library] = true
+      }
+    }
+  }
+
+  function __KernelModuleObject() {
+    return new PSPModule()
+  }
+
+  // Writes the result of the function. No module makes one, as in PPSSPP.
+  function AfterModuleEntryCall() {
+    this.moduleID_ = 0
+    this.retValAddr = 0
+  }
+
+  AfterModuleEntryCall.prototype.run = function (_call) {
+    Memory_Write_U32(R[MIPS_REG_V0], this.retValAddr)
+  }
+
+  AfterModuleEntryCall.prototype.DoState = function (p) {
+    if (!p.Section("AfterModuleEntryCall", 1)) {
+      return
+    }
+    this.moduleID_ = Do_s32(p, this.moduleID_)
+    this.retValAddr = Do_u32(p, this.retValAddr)
+    p.EndSection()
+  }
+
+  function AfterModuleEntryCall_Create() {
+    return new AfterModuleEntryCall()
   }
 
   // Creates it, gives it a uid and adds it to the loaded ones.
@@ -29103,15 +33285,128 @@
   }
 
   function __KernelModuleInit() {
+    actionAfterModule = __KernelRegisterActionType(AfterModuleEntryCall_Create)
     eventModuleLoadDone = CoreTiming_RegisterEvent(
       "LoadModuleDone",
       __KernelLoadModuleDone
     )
   }
 
+  function DoPendingModuleLoad(p, load) {
+    var option
+    load = load || { name: "", flags: 0, option: null }
+    if (!p.Section("PendingModuleLoad", 1)) {
+      return load
+    }
+    load.name = Do_string(p, load.name)
+    load.flags = Do_u32(p, load.flags)
+    option = load.option || {
+      size: 0,
+      mpidtext: 0,
+      mpiddata: 0,
+      flags: 0,
+      position: 0,
+      access: 0,
+      creserved: 0,
+    }
+    load.option = Do_bool(p, load.option !== null) ? option : null
+    option.size = Do_u32(p, option.size)
+    option.mpidtext = Do_s32(p, option.mpidtext)
+    option.mpiddata = Do_s32(p, option.mpiddata)
+    option.flags = Do_u32(p, option.flags)
+    option.position = Do_s8(p, option.position)
+    option.access = Do_u8(p, option.access)
+    option.creserved = Do_u16(p, option.creserved)
+    p.EndSection()
+    return load
+  }
+
+  function __KernelModuleDoState(p) {
+    var s
+    var list
+    var i
+    s = p.Section("sceKernelModule", 8, 1)
+    if (!s) {
+      return
+    }
+    actionAfterModule = Do_s32(p, actionAfterModule)
+    __KernelRestoreActionType(actionAfterModule, AfterModuleEntryCall_Create)
+
+    if (s >= 2) {
+      DoSet(p, loadedModules, Do_s32)
+    }
+    if (s >= 3) {
+      g_runningVSH = Do_bool(p, g_runningVSH)
+    } else if (p.mode === MODE_READ) {
+      g_runningVSH = false // JS: there is no VSH
+    }
+    if (s >= 4) {
+      g_startModuleHandler = Do_u32(p, g_startModuleHandler)
+    } else if (p.mode === MODE_READ) {
+      g_startModuleHandler = 0
+    }
+    if (s >= 5) {
+      DoMap(p, g_pendingModuleLoads, Do_s32, DoPendingModuleLoad)
+      eventModuleLoadDone = Do_s32(p, eventModuleLoadDone)
+    } else if (p.mode === MODE_READ) {
+      g_pendingModuleLoads = {}
+      eventModuleLoadDone = -1
+    }
+    eventModuleLoadDone = CoreTiming_RestoreRegisterEvent(
+      eventModuleLoadDone,
+      "LoadModuleDone",
+      __KernelLoadModuleDone
+    )
+    if (s >= 6) {
+      DoVector(p, g_vshModulesToStart, Do_s32)
+      g_vshModuleStarting = Do_s32(p, g_vshModuleStarting)
+    } else if (p.mode === MODE_READ) {
+      g_vshModulesToStart.length = 0
+      g_vshModuleStarting = 0
+    }
+    if (s >= 7) {
+      g_loadCoreCB = Do_u32(p, g_loadCoreCB)
+    } else if (p.mode === MODE_READ) {
+      g_loadCoreCB = 0
+    }
+
+    // Before the imports get relinked below, which needs to know about these.
+    if (s >= 8) {
+      DoMap(p, g_hookedImportStubs, Do_u32, Do_s32)
+      DoVector(p, g_syscallRedirects, DoFuncSymbolImport)
+      DoVector(p, g_hleFunctionStubs, DoFuncSymbolImport)
+      g_mainModuleThread = Do_s32(p, g_mainModuleThread)
+      g_mainModuleThreadModule = Do_s32(p, g_mainModuleThreadModule)
+      DoVector(p, g_hijackRedirects, DoFuncSymbolImport)
+      g_mainModuleEntry = Do_u32(p, g_mainModuleEntry)
+    } else if (p.mode === MODE_READ) {
+      g_hijackRedirects.length = 0
+      g_hookedImportStubs = {}
+      g_syscallRedirects.length = 0
+      g_hleFunctionStubs.length = 0
+      g_mainModuleThread = 0
+      g_mainModuleThreadModule = 0
+      g_mainModuleEntry = 0
+    }
+
+    if (p.mode === MODE_READ) {
+      // We process these late, since they depend on loadedModules for interlinking.
+      // JS: there are no functions to find again, for the debugger and to replace.
+      list = module_list()
+      for (i = 0; i < list.length; i++) {
+        if (list[i].libstub !== 0 && KernelImportModuleFuncs(list[i], true) < 0) {
+          ERROR_LOG("Loader", "Something went wrong loading imports on load state")
+        }
+      }
+    }
+    p.EndSection()
+  }
+
   function __KernelModuleShutdown() {
     loadedModules = []
     g_pendingModuleLoads = {}
+    g_vshModulesToStart = []
+    g_vshModuleStarting = 0
     g_loadCoreCB = 0
     g_startModuleHandler = 0
     g_hookedImportStubs = {}
@@ -29560,11 +33855,9 @@
 
   // Tells the HLE of a library that the game loaded its module: some behave
   // according to the version.
-  function module_notifyHLE(module, name, version, devkitVersion, fileData) {
-    var crc
+  function module_notifyHLE(module, name, version, devkitVersion) {
     if (name === "sceMpeg_library") {
-      crc = crc32(0, fileData, fileData.length)
-      __MpegLoadModule(version, crc)
+      __MpegLoadModule(version, module.crc)
     } else if (
       name === "scePsmfP_library" ||
       name === "scePsmfPlayer" ||
@@ -29572,11 +33865,14 @@
       name === "psmf_jk" ||
       name === "jkPsmfP_library"
     ) {
-      crc = crc32(0, fileData, fileData.length)
-      __PsmfPlayerLoadModule(devkitVersion, crc)
+      __PsmfPlayerLoadModule(devkitVersion, module.crc)
     } else if (name === "sceATRAC3plus_Library") {
-      crc = crc32(0, fileData, fileData.length)
-      __AtracNotifyLoadModule(version, crc, module.GetBSSAddr(), module.nm.bss_size)
+      __AtracNotifyLoadModule(
+        version,
+        module.crc,
+        module.GetBSSAddr(),
+        module.nm.bss_size
+      )
     }
   }
 
@@ -29592,7 +33888,7 @@
 
   // A module that is not run, from the header of its ~PSP file: its memory is
   // allocated, since the HLE may use it (sceAtrac puts its contexts there).
-  function module_loadFake(module, data, fromTop, result, fileData) {
+  function module_loadFake(module, data, fromTop, result) {
     var view = new DataView(data.buffer, data.byteOffset, data.length)
     var nm = module.nm
     var name = module_name(data, 0x0a)
@@ -29639,8 +33935,7 @@
       module,
       name,
       (data[9] << 8) | data[8],
-      view.getUint32(0x78, true),
-      fileData
+      view.getUint32(0x78, true)
     )
     return module
   }
@@ -29655,7 +33950,6 @@
     filename,
     prxSeed
   ) {
-    var fileData = ptr
     var module
     var nm
     var reader
@@ -29684,6 +33978,7 @@
     module = module_create()
     nm = module.nm
     nm.modid = module.uid
+    module.crc = crc32(0, ptr, ptr.length)
 
     if (module_read32(ptr, 0) === SCE_MAGIC) {
       headerSize = module_read32(ptr, 4)
@@ -29702,7 +33997,7 @@
       // Of a module that is replaced nothing else is read, but it has to be good.
       if (ptr && ShouldHLEModule(module_name(header, 0x0a))) {
         INFO_LOG("sceModule", "HLE of module %s", module_name(header, 0x0a))
-        return module_loadFake(module, header, fromTop, result, fileData)
+        return module_loadFake(module, header, fromTop, result)
       }
       if (!ptr) {
         return module_loadFailed(
@@ -29792,6 +34087,7 @@
       }
       nm.text_size = reader.GetTotalTextSizeFromSeg()
     }
+    module_findText(module, reader, section, firstImportStubAddr)
 
     libent = Memory_Read_U32(modinfo + 36) >>> 0
     libentend = Memory_Read_U32(modinfo + 40) >>> 0
@@ -29817,8 +34113,7 @@
         module,
         modInfoName,
         Memory_Read_U16(modinfo + 2),
-        devkitVersion,
-        fileData
+        devkitVersion
       )
     }
     INFO_LOG(
@@ -29832,6 +34127,29 @@
 
     module_allocNative(module)
     return module
+  }
+
+  // textStart and textEnd. section is .text, or -1.
+  function module_findText(module, reader, section, firstImportStubAddr) {
+    var ids = module.isFake ? [] : reader.GetCodeSections()
+    var start
+    var len
+    var i
+    module.textStart = module.nm.text_addr
+    if (section !== -1) {
+      module.textEnd = (module.textStart + reader.GetSectionSize(section) - 4) >>> 0
+    } else {
+      module.textEnd =
+        firstImportStubAddr > 0 ? firstImportStubAddr - 4 : reader.GetVaddr()
+    }
+    for (i = 0; i < ids.length; i++) {
+      start = reader.GetSectionAddr(ids[i])
+      len = (reader.GetSectionSize(ids[i]) & ~3) >>> 0
+      if (len !== 0 && Memory_IsValid4AlignedRange(start, len)) {
+        module.textStart = Math.min(module.textStart, start)
+        module.textEnd = Math.max(module.textEnd, start + len - 4)
+      }
+    }
   }
 
   // The exports of a module that is in memory. Returns the version of its SDK,
@@ -29973,7 +34291,6 @@
   }
 
   // Takes a module out again, and its memory with it.
-  // eslint-disable-next-line no-unused-vars
   function KernelUnloadModuleByID(moduleId) {
     var module = module_get(moduleId)
     if (!module) {
@@ -30106,7 +34423,7 @@
       __KernelShutdown()
       HLEInit()
     }
-    HLECheckModuleAvailability()
+    HLECheckModuleAvailability(HLE_ALWAYS_DISABLED)
     __KernelModuleInit()
     __KernelInit()
   }
@@ -30243,6 +34560,7 @@
       flags: Memory_Read_U32(addr + 12) >>> 0,
       position: (Memory_Read_U8(addr + 16) << 24) >> 24,
       access: Memory_Read_U8(addr + 17),
+      creserved: Memory_Read_U16(addr + 18),
     }
   }
 
@@ -31765,6 +36083,7 @@
         noWait,
       ],
       [0x387e3ca9, sceKernelUnloadModule, "sceKernelUnloadModule", "x", "x", kernel],
+      [0xe5d6087b, sceKernelStopModule, "sceKernelStopModule", "x", "xxxxx", noWait],
     ])
   }
 
@@ -36535,6 +40854,33 @@
     this.file_offset = 0
   }
 
+  // JS: the struct of the C++, that FileNode writes whole. block_buf is not in it, so
+  // the next read has to fill it: null if block_size is not right.
+  PGD_DESC.prototype.DoState = function (p) {
+    DoArray(p, this.vkey, 16)
+    DoArray(p, this.dkey, 16)
+    this.open_flag = Do_u32(p, this.open_flag)
+    this.key_index = Do_u32(p, this.key_index)
+    this.drm_type = Do_u32(p, this.drm_type)
+    this.mac_type = Do_u32(p, this.mac_type)
+    this.cipher_type = Do_u32(p, this.cipher_type)
+    this.data_size = Do_u32(p, this.data_size)
+    this.align_size = Do_u32(p, this.align_size)
+    this.block_size = Do_u32(p, this.block_size)
+    this.block_nr = Do_u32(p, this.block_nr)
+    this.data_offset = Do_u32(p, this.data_offset)
+    this.table_offset = Do_u32(p, this.table_offset)
+    DoPadding(p, 4 + 8) // and the pointer to block_buf
+    this.current_block = Do_u32(p, this.current_block)
+    this.file_offset = Do_u32(p, this.file_offset)
+    if (p.mode === MODE_READ) {
+      this.block_buf = pgd_valid_block_size(this.block_size)
+        ? new Uint8Array(this.block_size * 2)
+        : null
+      this.current_block = -1
+    }
+  }
+
   // block_size comes from the file. Reads mask with block_size - 1, so it must be
   // a power of two.
   function pgd_valid_block_size(block_size) {
@@ -38717,6 +43063,60 @@
     this.sectorSize = 0
   }
 
+  // JS: the fields of a tm that nothing here uses, but a saved state has: those that
+  // localtime gives in the C++.
+  function fs_completeTm(t) {
+    var year = t.tm_year + 1900
+    var date
+    if (t.tm_isdst !== undefined) {
+      return
+    }
+    t.tm_wday = 0
+    t.tm_yday = 0
+    t.tm_isdst = 0
+    if (t.tm_mday === 0) {
+      return // no date
+    }
+    date = new Date(year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+    t.tm_wday = date.getDay()
+    t.tm_yday = Math.round(
+      (Date.UTC(year, t.tm_mon, t.tm_mday) - Date.UTC(year, 0, 1)) / 86400000
+    )
+    if (
+      date.getTimezoneOffset() <
+      Math.max(
+        new Date(year, 0, 1).getTimezoneOffset(),
+        new Date(year, 6, 1).getTimezoneOffset()
+      )
+    ) {
+      t.tm_isdst = 1
+    }
+  }
+
+  PSPFileInfo.prototype.DoState = function (p) {
+    if (!p.Section("PSPFileInfo", 1)) {
+      return
+    }
+    if (p.mode === MODE_WRITE) {
+      fs_completeTm(this.atime)
+      fs_completeTm(this.ctime)
+      fs_completeTm(this.mtime)
+    }
+    this.name = Do_string(p, this.name)
+    this.size = Do_s64(p, this.size)
+    this.access = Do_u32(p, this.access)
+    this.exists = Do_bool(p, this.exists)
+    this.type = Do_s32(p, this.type)
+    Do_tm(p, this.atime)
+    Do_tm(p, this.ctime)
+    Do_tm(p, this.mtime)
+    this.isOnSectorSystem = Do_bool(p, this.isOnSectorSystem)
+    this.startSector = Do_u32(p, this.startSector)
+    this.numSectors = Do_u32(p, this.numSectors)
+    this.sectorSize = Do_u32(p, this.sectorSize)
+    p.EndSection()
+  }
+
   // FAT 8.3 short names. The memory stick is FAT, so every file there has both
   // its long name and a generated short one. sceIoDread returns the short name
   // in the first bytes of d_private, ahead of the long name, and some games
@@ -38926,6 +43326,7 @@
     GetBlockDevice: function () {
       return null
     },
+    DoState: function () {},
   }
 
   function fs_noListing() {
@@ -39212,21 +43613,12 @@
       return resolved
     },
 
-    OpenFile: function (filename, access) {
-      var parts
-      var name
-      var dir
-      var node
-      var handle
-      var quiet = access & FILEACCESS_PPSSPP_QUIET
-      access = access & FILEACCESS_PSP_FLAGS
-      if (access === FILEACCESS_NONE) {
-        return SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT
-      }
-      parts = this.split(this.ResolveShortNames(filename))
-      name = parts.pop()
-      dir = this.findParts(parts, parts.length)
-      node = null
+    // The file to open, made if it has to, or null.
+    openNode: function (filename, access) {
+      var parts = this.split(filename)
+      var name = parts.pop()
+      var dir = this.findParts(parts, parts.length)
+      var node = null
       if (dir && dir.isDirectory && name !== undefined) {
         node = this.child(dir, name)
         if (!node && access & FILEACCESS_CREATE) {
@@ -39241,6 +43633,25 @@
         node.isDirectory ||
         (access & FILEACCESS_WRITE && !node.writable)
       ) {
+        return null
+      }
+      return node
+    },
+
+    OpenFile: function (filename, access) {
+      var node
+      var handle
+      var quiet = access & FILEACCESS_PPSSPP_QUIET
+      access = access & FILEACCESS_PSP_FLAGS
+      if (access === FILEACCESS_NONE) {
+        return SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT
+      }
+      filename = this.ResolveShortNames(filename)
+      node = this.openNode(filename, access)
+      if (access & (FILEACCESS_APPEND | FILEACCESS_CREATE | FILEACCESS_WRITE)) {
+        this.notifyWrite()
+      }
+      if (!node) {
         if (!quiet) {
           ERROR_LOG(
             "FileSystem",
@@ -39251,12 +43662,10 @@
         }
         return SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND
       }
-      if (access & (FILEACCESS_APPEND | FILEACCESS_CREATE | FILEACCESS_WRITE)) {
-        this.notifyWrite()
-      }
       handle = pspFileSystem_GetNewHandle()
       this.entries[handle] = {
         node: node,
+        guestFilename: filename, // for the saved states
         pos: 0,
         access: access,
         // On the PSP, truncating doesn't lose data: if you seek later, you'll
@@ -39604,6 +44013,75 @@
     ComputeRecursiveDirSizeIfFast: function (path) {
       var node = this.find(path)
       return node ? this.nodeSize(node) : 0
+    },
+
+    // Only the open files: what they have inside is not in a state.
+    DoState: function (p) {
+      var s
+      var keys
+      var num
+      var key
+      var entry
+      var i
+      s = p.Section("DirectoryFileSystem", 2, 0)
+      if (!s) {
+        return
+      }
+      keys = Object.keys(this.entries).map(Number)
+      keys.sort(ser_order)
+      num = Do_u32(p, keys.length)
+      if (p.mode === MODE_READ) {
+        this.CloseAll()
+      }
+      for (i = 0; i < num && p.mode !== MODE_NOOP; i++) {
+        key = Do_u32(p, keys[i])
+        entry = p.mode === MODE_WRITE ? this.entries[key] : { node: null }
+        entry.guestFilename = Do_string(p, entry.guestFilename)
+        entry.access = Do_s32(p, entry.access)
+        if (p.mode === MODE_READ) {
+          // Guest paths never contain "..", the file system resolves them before
+          // they get here.
+          if (/(^|[\/\\])\.\.([\/\\]|$)/.test(entry.guestFilename)) {
+            ERROR_LOG(
+              "FileSystem",
+              "Savestate has a file name with a parent directory reference"
+            )
+            p.SetError()
+            return
+          }
+          if (entry.access !== FILEACCESS_NONE) {
+            // The original open created the file, so an exclusive create would
+            // fail now.
+            entry.node = this.openNode(
+              entry.guestFilename,
+              entry.access & ~FILEACCESS_EXCL
+            )
+            if (
+              entry.access &
+              (FILEACCESS_APPEND | FILEACCESS_CREATE | FILEACCESS_WRITE)
+            ) {
+              this.notifyWrite()
+            }
+          }
+        }
+        entry.pos = Do_u32(p, entry.pos)
+        // Open() set it up for a file opened with TRUNCATE, which was truncated long before
+        // the save.
+        entry.needsTrunc = s >= 2 ? Do_s64(p, entry.needsTrunc) : -1
+        if (p.mode === MODE_READ) {
+          // Better a file that closed than not loading the state at all.
+          if (entry.node) {
+            this.entries[key] = entry
+          } else {
+            ERROR_LOG(
+              "FileSystem",
+              "Failed to reopen file while loading state: %s",
+              entry.guestFilename
+            )
+          }
+        }
+      }
+      p.EndSection()
     },
   })
 
@@ -40137,6 +44615,117 @@
   function pspFileSystem_FreeDiskSpace(path) {
     var map = pspFileSystem_MapFilePath(path)
     return map.error === 0 ? map.system.FreeDiskSpace(map.path) : 0
+  }
+
+  function pspFileSystem_getMount(prefix) {
+    var i
+    for (i = 0; i < pspFileSystem_fileSystems.length; i++) {
+      if (pspFileSystem_fileSystems[i].prefix === prefix) {
+        return pspFileSystem_fileSystems[i]
+      }
+    }
+    return null
+  }
+
+  // Each mount is stored as its prefix, the size of the state of its system, and that
+  // state. A load pairs them with our mounts by prefix, skips any we don't have, and
+  // leaves a mount the state doesn't have as it is.
+  // Version 1 of the state: the mounts with no prefixes or sizes, one after another. A
+  // state missing k mounts is missing the k most recently added ones, newest first here.
+  var pspFileSystem_addedOverTime = ["msoem0:", "flash1:", "pfat0:"]
+
+  function pspFileSystem_DoStatePositionalMounts(p) {
+    var mounts = pspFileSystem_fileSystems
+    var n = Do_u32(p, mounts.length)
+    var missing = Math.max(mounts.length - n, 0)
+    var i
+    var added
+    if (n > mounts.length || missing > pspFileSystem_addedOverTime.length) {
+      ERROR_LOG(
+        "FileSystem",
+        "Savestate failure: number of filesystems doesn't match (%d in state, %d mounted).",
+        n,
+        mounts.length
+      )
+      p.SetError()
+      return
+    }
+    for (i = 0; i < mounts.length; i++) {
+      added = pspFileSystem_addedOverTime.indexOf(mounts[i].prefix)
+      if (added < 0 || added >= missing) {
+        mounts[i].system.DoState(p)
+      }
+    }
+  }
+
+  function pspFileSystem_DoState(p) {
+    var s
+    var n
+    var prefix
+    var mount
+    var size
+    var start
+    var end
+    var sub
+    var i
+    s = p.Section("MetaFileSystem", 2, 1)
+    if (!s) {
+      return
+    }
+    pspFileSystem_current = Do_s32(p, pspFileSystem_current)
+    // The current directory of each thread.
+    DoMap(p, pspFileSystem_currentDir, Do_s32, Do_string)
+    if (s < 2) {
+      pspFileSystem_DoStatePositionalMounts(p)
+      p.EndSection()
+      return
+    }
+    n = Do_u32(p, pspFileSystem_fileSystems.length)
+    for (i = 0; i < n && p.mode !== MODE_NOOP; i++) {
+      if (p.mode === MODE_WRITE) {
+        mount = pspFileSystem_fileSystems[i]
+        Do_string(p, mount.prefix)
+        // The size is filled in once the state is written.
+        Do_u32(p, 0)
+        start = p.pos
+        mount.system.DoState(p)
+        end = p.pos
+        p.pos = start - 4
+        Do_u32(p, end - start)
+        p.pos = end
+        continue
+      }
+      prefix = Do_string(p, "")
+      size = Do_u32(p, 0)
+      start = p.Take(size)
+      if (start < 0) {
+        ERROR_LOG("FileSystem", "Savestate failure: bad mount entry %d", i)
+        return
+      }
+      mount = pspFileSystem_getMount(prefix)
+      if (!mount) {
+        WARN_LOG(
+          "FileSystem",
+          "Savestate has a mount we don't have, skipping it: %s",
+          prefix
+        )
+        continue
+      }
+      // Read through a PointerWrap of its own, so it can't read past its own data.
+      sub = new PointerWrap(p.bytes.subarray(start, start + size))
+      mount.system.DoState(sub)
+      if (sub.failed) {
+        p.SetError()
+        ERROR_LOG(
+          "FileSystem",
+          "Savestate failure: couldn't load mount %s (at section %s)",
+          prefix,
+          sub.badTitle
+        )
+        return
+      }
+    }
+    p.EndSection()
   }
 
   function fs_recursiveSize(dirPath) {
@@ -41233,6 +45822,9 @@
       if (e.isRawSector) {
         position = e.sectorStart * ISO_SECTOR + e.seekPos
         fileSize = e.openSize
+      } else if (!e.file) {
+        // Only from a broken saved state.
+        return 0
       } else {
         position = e.file.startingPosition + e.seekPos
         fileSize = e.file.size
@@ -41344,6 +45936,63 @@
     GetBlockDevice: function () {
       return this.blockDevice
     },
+
+    EntryFullPath: function (e) {
+      var path = ""
+      while (e && e !== this.entireISO && e !== this.treeroot) {
+        path = "/" + e.name + path
+        e = e.parent
+      }
+      return path
+    },
+
+    DoState: function (p) {
+      var s
+      var keys
+      var n
+      var fd
+      var of
+      var hasFile
+      var path
+      var i
+      s = p.Section("ISOFileSystem", 2, 1)
+      if (!s) {
+        return
+      }
+      keys = Object.keys(this.entries).map(Number)
+      keys.sort(ser_order)
+      n = Do_s32(p, keys.length)
+      if (p.mode === MODE_READ) {
+        this.entries = {}
+      }
+      for (i = 0; i < n && p.mode !== MODE_NOOP; i++) {
+        fd = Do_u32(p, keys[i])
+        of = p.mode === MODE_WRITE ? this.entries[fd] : { file: null }
+        of.seekPos = Do_u32(p, of.seekPos)
+        of.isRawSector = Do_bool(p, of.isRawSector)
+        of.isBlockSectorMode = Do_bool(p, of.isBlockSectorMode)
+        of.sectorStart = Do_u32(p, of.sectorStart)
+        of.openSize = Do_u32(p, of.openSize)
+        hasFile = Do_bool(p, of.file !== null)
+        path = hasFile ? Do_string(p, this.EntryFullPath(of.file)) : ""
+        if (p.mode === MODE_READ) {
+          of.file = hasFile ? this.GetFromPath(path) : null
+          if (hasFile && !of.file) {
+            // Loaded against a different image. The handle is dropped.
+            ERROR_LOG(
+              "FileSystem",
+              "Failed to reopen file while loading state: %s",
+              path
+            )
+          } else {
+            this.entries[fd] = of
+          }
+        }
+      }
+      // After GetFromPath, that may read folders.
+      this.lastReadBlock = s >= 2 ? Do_u32(p, this.lastReadBlock) : 0
+      p.EndSection()
+    },
   })
 
   // On the "umd0:" device, any file you open is the entire ISO.
@@ -41393,13 +46042,15 @@
     GetBlockDevice: function () {
       return this.iso.GetBlockDevice()
     },
+    DoState: function (p) {
+      this.iso.DoState(p)
+    },
   })
 
   //### memstick.js #########################################################
 
   // Core/HW/MemoryStick.cpp: the state of the memory stick. And, in place of the
-  // folders of the host that PPSSPP mounts, the contents of ms0: and flash0:,
-  // and the ZIP file that takes the saves in and out of the page.
+  // folders of the host that PPSSPP mounts, the contents of ms0: and flash0:.
 
   // mscmhc0 states (status of the card.)
   var PSP_MEMORYSTICK_STATE_INSERTED = 1
@@ -41420,6 +46071,29 @@
   var memStickFatState = PSP_FAT_MEMORYSTICK_STATE_ASSIGNED
   var memStickNeedsAssign = false
   var memStickInsertedAt = 0
+  // JS: not used, see MemoryStick_FreeSpace.
+  var memstickInitialFree = 0
+
+  function MemoryStick_DoState(p) {
+    var s
+    s = p.Section("MemoryStick", 5, 1)
+    if (!s) {
+      return
+    }
+    memStickState = Do_s32(p, memStickState)
+    memStickFatState = Do_s32(p, memStickFatState)
+    if (s === 2 || s === 3) {
+      DoPadding(p, 8) // the size of the memory stick
+    }
+    if (s >= 5) {
+      memstickInitialFree = Do_u64(p, memstickInitialFree)
+    }
+    if (s >= 3) {
+      memStickNeedsAssign = Do_bool(p, memStickNeedsAssign)
+      memStickInsertedAt = Do_u64(p, memStickInsertedAt)
+    }
+    p.EndSection()
+  }
   // Goes up with every write to the memory stick.
   var memstickWriteGeneration = 1
   var memstickCurrentUse = 0
@@ -41525,9 +46199,6 @@
   // The files of the memory stick, while the page is open: they stay when the
   // game starts again, and nothing is stored.
   var memstick_root = null
-  // The names of a listing are too short to need it, but a corrupt ZIP is not.
-  var MEMSTICK_MAX_IMPORT = 256 * 1024 * 1024
-  var memstick_folder = "PSP/SAVEDATA"
 
   // What MountFileSystems (core.js) mounts in ms0: and its other names.
   function Memstick_CreateFileSystem() {
@@ -41538,7 +46209,7 @@
     if (!memstick_root) {
       memstick_root = fs.root
       fs.createFullPath("PSP/GAME")
-      fs.createFullPath(memstick_folder)
+      fs.createFullPath("PSP/SAVEDATA")
     }
     return fs
   }
@@ -41574,310 +46245,6 @@
       return MemoryFileSystem.prototype.childNodes.call(fs, dir)
     }
     return fs
-  }
-
-  // --- The saves in a ZIP file ---
-
-  // Calls f(path, node) with every file in a folder.
-  function memstick_eachFile(fs, folder, path, f) {
-    var nodes = fs.childNodes(folder)
-    var i
-    nodes.sort(fs_compareNames)
-    for (i = 0; i < nodes.length; i++) {
-      if (nodes[i].isDirectory) {
-        memstick_eachFile(fs, nodes[i], path + "/" + nodes[i].name, f)
-      } else {
-        f(path + "/" + nodes[i].name, nodes[i])
-      }
-    }
-  }
-
-  function memstick_files() {
-    var fs = Memstick_CreateFileSystem()
-    var folder = fs.find(memstick_folder)
-    var files = []
-    if (folder && folder.isDirectory) {
-      memstick_eachFile(fs, folder, memstick_folder, function (path, node) {
-        files.push({ path: path, node: node })
-      })
-    }
-    return files
-  }
-
-  function Memstick_HasSaves() {
-    return memstick_files().length > 0
-  }
-
-  // The date and time of MS-DOS, as one number.
-  function zip_dosTime(ms) {
-    var d = new Date(ms)
-    var year = Math.min(Math.max(d.getFullYear() - 1980, 0), 127)
-    return (
-      ((year << 25) |
-        ((d.getMonth() + 1) << 21) |
-        (d.getDate() << 16) |
-        (d.getHours() << 11) |
-        (d.getMinutes() << 5) |
-        (d.getSeconds() >> 1)) >>>
-      0
-    )
-  }
-
-  function zip_fromDosTime(t) {
-    return new Date(
-      1980 + (t >>> 25),
-      ((t >>> 21) & 15) - 1,
-      (t >>> 16) & 31,
-      (t >>> 11) & 31,
-      (t >>> 5) & 63,
-      (t & 31) * 2
-    ).getTime()
-  }
-
-  function zip_put(out, o, size, value) {
-    while (size > 0) {
-      size = size - 1
-      out[o] = value & 255
-      o = o + 1
-      value = value >>> 8
-    }
-    return o
-  }
-
-  // A Uint8Array with a ZIP file: all the files of ms0:/PSP/SAVEDATA, stored.
-  function Memstick_Export() {
-    var files = memstick_files()
-    var size = 22
-    var out
-    var o = 0
-    var start
-    var i
-    var f
-
-    // What the header of a file and its entry in the directory share.
-    function putCommon() {
-      o = zip_put(out, o, 2, 20) // version needed
-      // Names in UTF-8. Not the ones with bytes that are not.
-      o = zip_put(out, o, 2, zip_isUtf8(f.path) ? 0x0800 : 0)
-      o = zip_put(out, o, 2, 0) // stored
-      o = zip_put(out, o, 4, f.time)
-      o = zip_put(out, o, 4, f.crc)
-      o = zip_put(out, o, 4, f.data.length)
-      o = zip_put(out, o, 4, f.data.length)
-      o = zip_put(out, o, 2, f.name.length)
-      o = zip_put(out, o, 2, 0) // extra field
-    }
-
-    for (i = 0; i < files.length; i++) {
-      f = files[i]
-      f.name = utf8Encode(f.path)
-      f.data = f.node.size ? f.node.data.subarray(0, f.node.size) : new Uint8Array(0)
-      f.time = zip_dosTime(f.node.mtime)
-      f.crc = crc32(0, f.data, f.data.length)
-      size = size + (30 + 46 + f.name.length * 2 + f.data.length)
-    }
-    out = new Uint8Array(size)
-    for (i = 0; i < files.length; i++) {
-      f = files[i]
-      f.offset = o
-      o = zip_put(out, o, 4, 0x04034b50)
-      putCommon()
-      out.set(f.name, o)
-      o = o + f.name.length
-      out.set(f.data, o)
-      o = o + f.data.length
-    }
-    start = o
-    for (i = 0; i < files.length; i++) {
-      f = files[i]
-      o = zip_put(out, o, 4, 0x02014b50)
-      o = zip_put(out, o, 2, 0x0314) // made by: UNIX
-      putCommon()
-      o = zip_put(out, o, 2, 0) // comment
-      o = zip_put(out, o, 2, 0) // disk
-      o = zip_put(out, o, 2, 0) // internal attributes
-      o = zip_put(out, o, 4, 0x81a40000) // external attributes: a 0644 file
-      o = zip_put(out, o, 4, f.offset)
-      out.set(f.name, o)
-      o = o + f.name.length
-    }
-    size = o - start
-    o = zip_put(out, o, 4, 0x06054b50)
-    o = zip_put(out, o, 4, 0) // disks
-    o = zip_put(out, o, 2, files.length)
-    o = zip_put(out, o, 2, files.length)
-    o = zip_put(out, o, 4, size)
-    o = zip_put(out, o, 4, start)
-    zip_put(out, o, 2, 0) // comment
-    return out
-  }
-
-  // The files of a ZIP: [{ path, data, time }]. Throws an Error if it is not one
-  // or if it is damaged.
-  function zip_read(bytes) {
-    var files = []
-    var total = 0
-    var damaged = "The file with the saves is damaged."
-    var end
-    var count
-    var o
-    var i
-    var flags
-    var method
-    var packed
-    var size
-    var nameLength
-    var header
-    var data
-    var path
-
-    // The end of the directory, before a comment of up to 64 KB.
-    end = bytes.length - 22
-    while (end >= 0 && iso_u32(bytes, end) !== 0x06054b50) {
-      end = bytes.length - end > 0x10000 + 22 ? -1 : end - 1
-    }
-    if (end < 0) {
-      throw new Error("The file with the saves must be a ZIP file.")
-    }
-    count = iso_u16(bytes, end + 10)
-    o = iso_u32(bytes, end + 16)
-    for (i = 0; i < count; i++) {
-      if (o + 46 > end || iso_u32(bytes, o) !== 0x02014b50) {
-        throw new Error(damaged)
-      }
-      flags = iso_u16(bytes, o + 8)
-      method = iso_u16(bytes, o + 10)
-      packed = iso_u32(bytes, o + 20)
-      size = iso_u32(bytes, o + 24)
-      nameLength = iso_u16(bytes, o + 28)
-      header = iso_u32(bytes, o + 42)
-      if (o + 46 + nameLength > end) {
-        throw new Error(damaged)
-      }
-      path = utf8Decode(bytes, o + 46, o + 46 + nameLength)
-      // Some tools of Windows write "\\". It is also the second byte of some
-      // letters in Shift-JIS.
-      if (path.indexOf("/") < 0) {
-        path = path.replace(/\\/g, "/")
-      }
-      path = path.replace(/^(\.\/)+/, "")
-      if (!/\/$/.test(path)) {
-        if (flags & 1) {
-          throw new Error("The ZIP file with the saves has a password.")
-        }
-        total = total + size
-        if (total > MEMSTICK_MAX_IMPORT) {
-          throw new Error("The ZIP file with the saves is too large.")
-        }
-        if (header + 30 > end || iso_u32(bytes, header) !== 0x04034b50) {
-          throw new Error(damaged)
-        }
-        header =
-          header + (30 + iso_u16(bytes, header + 26) + iso_u16(bytes, header + 28))
-        if (header + packed > end) {
-          throw new Error(damaged)
-        }
-        data = bytes.subarray(header, header + packed)
-        if (method === 0) {
-          // A copy: the file of the user goes away.
-          data = new Uint8Array(data)
-        } else if (method === 8) {
-          data = size ? inflateRaw(data, size) : new Uint8Array(0)
-        } else {
-          throw new Error("The ZIP file with the saves uses an unknown compression.")
-        }
-        if (
-          !data ||
-          data.length !== size ||
-          crc32(0, data, size) >>> 0 !== iso_u32(bytes, o + 16)
-        ) {
-          throw new Error(damaged)
-        }
-        files.push({
-          path: path,
-          data: data,
-          time: zip_fromDosTime(iso_u32(bytes, o + 12)),
-        })
-      }
-      o = o + (46 + nameLength + iso_u16(bytes, o + 30) + iso_u16(bytes, o + 32))
-    }
-    return files
-  }
-
-  // false if utf8Decode kept some byte of it as it was.
-  function zip_isUtf8(name) {
-    return !/(^|[^\ud800-\udbff])[\udc80-\udcff]/.test(name)
-  }
-
-  // Where the files of a ZIP go in ms0:/PSP/SAVEDATA. Besides ours, it takes a
-  // copy of a memory stick, and the folders of some saves: those with a
-  // PARAM.SFO.
-  function memstick_savePath(path, saveFolders) {
-    var parts = path.split("/")
-    var i
-    if (/(^|\/)(__MACOSX\/|\._|\.DS_Store$)/.test(path)) {
-      return null // What macOS adds
-    }
-    for (i = 0; i < parts.length - 1; i++) {
-      if (parts[i].toUpperCase() === "SAVEDATA") {
-        parts = parts.slice(i + 1)
-        break
-      }
-      if (
-        saveFolders[
-          "$" +
-            parts
-              .slice(0, i + 1)
-              .join("/")
-              .toUpperCase()
-        ]
-      ) {
-        parts = parts.slice(i)
-        break
-      }
-    }
-    if (i >= path.split("/").length - 1 || parts.length < 2) {
-      return null
-    }
-    for (i = 0; i < parts.length; i++) {
-      if (/^\.{0,2}$/.test(parts[i]) || /[:\0]/.test(parts[i])) {
-        return null
-      }
-    }
-    return memstick_folder + "/" + parts.join("/")
-  }
-
-  // Puts the files of a ZIP file (that of Memstick_Export, or another with
-  // saves) in ms0:/PSP/SAVEDATA. Returns how many. Throws an Error, and changes
-  // nothing, if it can't.
-  function Memstick_Import(bytes) {
-    var files = zip_read(bytes)
-    var fs = Memstick_CreateFileSystem()
-    var saveFolders = {}
-    var puts = []
-    var i
-    var m
-    var path
-    for (i = 0; i < files.length; i++) {
-      m = /^(.*)\/PARAM\.SFO$/i.exec(files[i].path)
-      if (m) {
-        saveFolders["$" + m[1].toUpperCase()] = true
-      }
-    }
-    for (i = 0; i < files.length; i++) {
-      path = memstick_savePath(files[i].path, saveFolders)
-      if (path !== null) {
-        puts.push({ path: path, data: files[i].data, time: files[i].time })
-      }
-    }
-    if (!puts.length) {
-      throw new Error("There are no saves of the PSP in the ZIP file.")
-    }
-    for (i = 0; i < puts.length; i++) {
-      fs.putFile(puts[i].path, puts[i].data, puts[i].time)
-    }
-    MemoryStick_NotifyWrite()
-    return puts.length
   }
 
   //### io.js ###############################################################
@@ -41948,8 +46315,7 @@
   var memStickFatCallbacks = []
   var lastMemStickState = 0
   var lastMemStickFatState = 0
-  // { op, priority, and the parameters of the call }
-  var io_asyncParams = []
+  var io_asyncParams = [] // IoAsyncParams
   var io_asyncThreads = [] // HLEHelperThread or null
   var asyncDefaultPriority = -1
   // See sceIoDevctl("fatmsOem0:").
@@ -42006,6 +46372,36 @@
     Shutdown: function () {
       this.results = {}
     },
+
+    DoState: function (p) {
+      var s
+      s = p.Section("AsyncIoManager", 2, 1)
+      if (!s) {
+        return
+      }
+      // The handles with an operation: here, those with a result.
+      DoSet(p, Object.keys(this.results).map(Number), Do_u32)
+      DoMap(p, this.results, Do_u32, function (q, x) {
+        var version
+        x = x || {}
+        if (s < 2) {
+          // Only a size_t: AsyncIOResult(it->second)
+          x.result = Do_s64(q, x.result)
+          x.finishTicks = 0
+          x.invalidateAddr = 0
+          return x
+        }
+        version = q.Section("AsyncIOResult", 2, 1)
+        if (version) {
+          x.result = Do_s64(q, x.result)
+          x.finishTicks = Do_u64(q, x.finishTicks)
+          x.invalidateAddr = version >= 2 ? Do_u32(q, x.invalidateAddr) : 0
+          q.EndSection()
+        }
+        return x
+      })
+      p.EndSection()
+    },
   }
 
   // --- Objects ---
@@ -42020,12 +46416,14 @@
     this.asyncResult = 0
     this.hasAsyncResult = false
     this.pendingAsyncResult = false
+    this.sectorBlockMode = false // not used
     this.closePending = false
     // A thread blocked in sceIoClose until the running async op finishes (old
     // SDKs only).
     this.closingThread = 0
     // Whether a thread was already waiting for the result when that close began.
     this.closingHadWaiter = false
+    this.infoReady = false
     this.info = null
     this.openMode = 0
     this.npdrm = false
@@ -42047,13 +46445,67 @@
   }
 
   FileNode.prototype.FileInfo = function () {
-    if (!this.info) {
+    if (!this.infoReady) {
       this.info = pspFileSystem_GetFileInfo(this.fullpath)
       if (!this.info.exists) {
         ERROR_LOG("IO", "File %s no longer exists when reading info", this.fullpath)
       }
+      this.infoReady = true
     }
     return this.info
+  }
+
+  FileNode.prototype.DoState = function (p) {
+    var s
+    var hasPGD
+    s = p.Section("FileNode", 4, 1)
+    if (!s) {
+      return
+    }
+    this.fullpath = Do_string(p, this.fullpath)
+    this.handle = Do_s32(p, this.handle)
+    this.callbackID = Do_u32(p, this.callbackID)
+    this.callbackArg = Do_u32(p, this.callbackArg)
+    this.asyncResult = Do_s64(p, this.asyncResult)
+    this.hasAsyncResult = Do_bool(p, this.hasAsyncResult)
+    this.pendingAsyncResult = Do_bool(p, this.pendingAsyncResult)
+    this.sectorBlockMode = Do_bool(p, this.sectorBlockMode)
+    this.closePending = Do_bool(p, this.closePending)
+    this.info = this.info || new PSPFileInfo()
+    this.info.DoState(p)
+    this.openMode = Do_u32(p, this.openMode)
+    if (p.mode === MODE_READ) {
+      this.infoReady = this.info.exists
+    }
+    this.npdrm = Do_u32(p, this.npdrm ? 1 : 0) !== 0
+    this.pgd_offset = Do_u32(p, this.pgd_offset)
+    hasPGD = Do_bool(p, this.pgdInfo !== null)
+    if (hasPGD) {
+      this.pgdInfo = this.pgdInfo || new PGD_DESC()
+      this.pgdInfo.DoState(p)
+      if (p.mode === MODE_READ && !this.pgdInfo.block_buf) {
+        ERROR_LOG("sceIo", "Savestate has an invalid PGD block size")
+        p.SetError()
+        this.pgdInfo = null
+        return
+      }
+    }
+    DoVector(p, this.waitingThreads, Do_s32)
+    if (s >= 2) {
+      DoVector(p, this.waitingSyncThreads, Do_s32)
+    }
+    if (s >= 3) {
+      this.isTTY = Do_bool(p, this.isTTY)
+    }
+    DoMap(p, this.pausedWaits, Do_s32, Do_u64)
+    if (s >= 4) {
+      this.closingThread = Do_s32(p, this.closingThread)
+      this.closingHadWaiter = Do_bool(p, this.closingHadWaiter)
+    } else if (p.mode === MODE_READ) {
+      this.closingThread = 0
+      this.closingHadWaiter = false
+    }
+    p.EndSection()
   }
 
   // kernelObjects.Destroy<FileNode> with its destructor. Returns 0 or an error.
@@ -42084,6 +46536,30 @@
 
   DirListing.prototype.GetName = function () {
     return this.name
+  }
+
+  DirListing.prototype.DoState = function (p) {
+    var count
+    var i
+    if (!p.Section("DirListing", 1)) {
+      return
+    }
+    this.name = Do_string(p, this.name)
+    this.index = Do_s32(p, this.index)
+    count = Do_s32(p, this.listing.length)
+    if (count < 0 || this.index < 0 || this.index > count || !p.CheckRead(count)) {
+      ERROR_LOG("sceIo", "Savestate failure: bad directory listing")
+      p.SetError()
+      this.index = 0
+      return
+    }
+    for (i = 0; i < count && p.mode !== MODE_NOOP; i++) {
+      if (p.mode === MODE_READ) {
+        this.listing[i] = new PSPFileInfo()
+      }
+      this.listing[i].DoState(p)
+    }
+    p.EndSection()
   }
 
   // The FAT short name for an entry, which games read out of d_private.
@@ -42469,18 +46945,30 @@
     lastMemStickFatState = newFatState
   }
 
-  function io_newAsyncParams() {
-    return {
-      op: IOASYNC_NONE,
-      priority: -1,
-      addr: 0,
-      size: 0,
-      pos: 0,
-      whence: 0,
-      delayUs: 0,
-      cmd: 0,
-      outAddr: 0,
-      outSize: 0,
+  // JS: the union of the C++ is words, since a saved state has it whole:
+  //   open   filenameAddr, flags, mode, delayUs
+  //   std    addr, size
+  //   seek   pos (two), whence
+  //   ioctl  cmd, inAddr, inSize, outAddr, outSize
+  function IoAsyncParams() {
+    this.op = IOASYNC_NONE
+    this.priority = -1
+    this.words = new Int32Array(6)
+  }
+
+  IoAsyncParams.prototype.set = function (op, a, b, c, d, e) {
+    var w = this.words
+    this.op = op
+    w[0] = a
+    w[1] = b
+    if (op !== IOASYNC_READ && op !== IOASYNC_WRITE) {
+      w[2] = c
+    }
+    if (op === IOASYNC_OPEN || op === IOASYNC_IOCTL) {
+      w[3] = d
+    }
+    if (op === IOASYNC_IOCTL) {
+      w[4] = e
     }
   }
 
@@ -42493,7 +46981,7 @@
 
     for (i = 0; i < PSP_COUNT_FDS; ++i) {
       io_fds[i] = 0
-      io_asyncParams[i] = io_newAsyncParams()
+      io_asyncParams[i] = new IoAsyncParams()
       io_asyncThreads[i] = null
     }
     asyncDefaultPriority = -1
@@ -42518,7 +47006,7 @@
     var i
     ioManager.Shutdown()
     for (i = 0; i < PSP_COUNT_FDS; ++i) {
-      io_asyncParams[i] = io_newAsyncParams()
+      io_asyncParams[i] = new IoAsyncParams()
       if (io_asyncThreads[i]) {
         io_asyncThreads[i].Forget()
       }
@@ -42528,6 +47016,64 @@
     MemoryStick_Shutdown()
     memStickCallbacks = []
     memStickFatCallbacks = []
+  }
+
+  function __IoDoState(p) {
+    var s
+    var i
+    s = p.Section("sceIo", 6, 1)
+    if (!s) {
+      return
+    }
+    ioManager.DoState(p)
+    for (i = 0; i < PSP_COUNT_FDS; ++i) {
+      io_fds[i] = Do_s32(p, io_fds[i])
+    }
+    asyncNotifyEvent = CoreTiming_RestoreRegisterEvent(
+      Do_s32(p, asyncNotifyEvent),
+      "IoAsyncNotify",
+      __IoAsyncNotify
+    )
+    syncNotifyEvent = CoreTiming_RestoreRegisterEvent(
+      Do_s32(p, syncNotifyEvent),
+      "IoSyncNotify",
+      __IoSyncNotify
+    )
+    DoVector(p, memStickCallbacks, Do_s32)
+    DoVector(p, memStickFatCallbacks, Do_s32)
+    if (s >= 3) {
+      lastMemStickState = Do_s32(p, lastMemStickState)
+      lastMemStickFatState = Do_s32(p, lastMemStickFatState)
+    } else if (p.mode === MODE_READ) {
+      lastMemStickState = MemoryStick_State()
+      lastMemStickFatState = MemoryStick_FatState()
+    }
+
+    for (i = 0; i < PSP_COUNT_FDS; ++i) {
+      if (s < 4) {
+        io_asyncParams[i].op = IOASYNC_NONE
+        io_asyncParams[i].priority = -1
+        io_asyncThreads[i] = null
+        continue
+      }
+      io_asyncParams[i].op = Do_s32(p, io_asyncParams[i].op)
+      io_asyncParams[i].priority = Do_s32(p, io_asyncParams[i].priority)
+      DoArray(p, io_asyncParams[i].words, 6)
+      if (s < 6 && io_asyncParams[i].op === IOASYNC_OPEN) {
+        io_asyncParams[i].words[3] = -1
+      }
+      if (Do_bool(p, io_asyncThreads[i] !== null)) {
+        if (p.mode === MODE_READ) {
+          io_asyncThreads[i] = Object.create(HLEHelperThread.prototype)
+          io_asyncThreads[i].Forget()
+        }
+        io_asyncThreads[i].DoState(p)
+      } else {
+        io_asyncThreads[i] = null
+      }
+    }
+    asyncDefaultPriority = s >= 5 ? Do_s32(p, asyncDefaultPriority) : -1
+    p.EndSection()
   }
 
   // The handle of pspFileSystem of a file of the game, or null.
@@ -42974,7 +47520,6 @@
 
   function sceIoReadAsync(id, dataAddr, size) {
     var f = io_beginAsync(id)
-    var params
     if (!f) {
       return io_result
     }
@@ -42982,10 +47527,7 @@
     if (!(f.openMode & FILEACCESS_READ)) {
       return SCE_KERNEL_ERROR_BADF
     }
-    params = io_asyncParams[id]
-    params.op = IOASYNC_READ
-    params.addr = dataAddr
-    params.size = size
+    io_asyncParams[id].set(IOASYNC_READ, dataAddr, size)
     IoStartAsyncThread(id, f)
     return 0
   }
@@ -43087,7 +47629,6 @@
 
   function sceIoWriteAsync(id, dataAddr, size) {
     var f = io_beginAsync(id)
-    var params
     if (!f) {
       return io_result
     }
@@ -43095,10 +47636,7 @@
     if (!(f.openMode & FILEACCESS_WRITE)) {
       return SCE_KERNEL_ERROR_BADF
     }
-    params = io_asyncParams[id]
-    params.op = IOASYNC_WRITE
-    params.addr = dataAddr
-    params.size = size
+    io_asyncParams[id].set(IOASYNC_WRITE, dataAddr, size)
     IoStartAsyncThread(id, f)
     return 0
   }
@@ -43210,7 +47748,6 @@
 
   function sceIoLseekAsync(id, offset, whence) {
     var f = __IoGetFd(id)
-    var params
     if (!f) {
       return SCE_KERNEL_ERROR_BADF
     }
@@ -43220,10 +47757,7 @@
     if (f.asyncBusy()) {
       return SCE_KERNEL_ERROR_ASYNC_BUSY
     }
-    params = io_asyncParams[id]
-    params.op = IOASYNC_SEEK
-    params.pos = offset
-    params.whence = whence
+    io_asyncParams[id].set(IOASYNC_SEEK, lo32(offset), hi32(offset), whence)
     IoStartAsyncThread(id, f)
     return 0
   }
@@ -43302,6 +47836,7 @@
     f.fullpath = filename
     f.asyncResult = h
     f.info = info
+    f.infoReady = isTTY
     f.openMode = access
     f.isTTY = isTTY
     f.npdrm = (flags & PSP_O_NPDRM) !== 0
@@ -44171,11 +48706,10 @@
     return sys.Flags() & FileSystemFlags_UMD ? 4000 : 10000
   }
 
-  function sceIoOpenAsync(filename, flags) {
+  function sceIoOpenAsync(filename, flags, mode) {
     var f
     var error
     var fd
-    var params
     hleEatCycles(18000)
     if (filename === null) {
       // Not tested on the PSP.
@@ -44208,10 +48742,14 @@
       return hleDelayResult(fd, "file opened", 1000)
     }
 
-    params = io_asyncParams[fd]
-    params.op = IOASYNC_OPEN
-    params.priority = asyncDefaultPriority
-    params.delayUs = IoAsyncOpenDelayUs(f, filename, error)
+    io_asyncParams[fd].priority = asyncDefaultPriority
+    io_asyncParams[fd].set(
+      IOASYNC_OPEN,
+      R[MIPS_REG_A0],
+      flags,
+      mode,
+      IoAsyncOpenDelayUs(f, filename, error)
+    )
     IoStartAsyncThread(fd, f)
 
     // A lot of games check for the presence of files and are fine with no.
@@ -44992,17 +49530,10 @@
 
   function sceIoIoctlAsync(id, cmd, indataPtr, inlen, outdataPtr, outlen) {
     var f = io_beginAsync(id)
-    var params
     if (!f) {
       return io_result
     }
-    params = io_asyncParams[id]
-    params.op = IOASYNC_IOCTL
-    params.cmd = cmd
-    params.addr = indataPtr
-    params.size = inlen
-    params.outAddr = outdataPtr
-    params.outSize = outlen
+    io_asyncParams[id].set(IOASYNC_IOCTL, cmd, indataPtr, inlen, outdataPtr, outlen)
     IoStartAsyncThread(id, f)
     return 0
   }
@@ -45040,7 +49571,9 @@
   function IoAsyncFinish(id) {
     var f = __IoGetFd(id)
     var params
+    var w
     var usec
+    var name
     var us = 0
     if (!f) {
       return SCE_KERNEL_ERROR_BADF
@@ -45051,26 +49584,32 @@
     R[REG_PC] = io_asyncThreads[id].Entry()
 
     params = io_asyncParams[id]
+    w = params.words
     switch (params.op) {
       case IOASYNC_READ:
-        if (__IoRead(id, params.addr, params.size)) {
+        if (__IoRead(id, w[0], w[1])) {
           f.asyncResult = io_result
         }
         us = io_us
         break
       case IOASYNC_WRITE:
-        if (__IoWrite(id, params.addr, params.size)) {
+        if (__IoWrite(id, w[0], w[1])) {
           f.asyncResult = io_result
         }
         us = io_us
         break
       case IOASYNC_SEEK:
-        f.asyncResult = __IoLseek(id, params.pos, params.whence)
+        f.asyncResult = __IoLseek(id, s64(w[0], w[1]), w[2])
         // Educated guess at timing.
         us = 100
         break
       case IOASYNC_OPEN:
-        us = params.delayUs
+        us = w[3]
+        if (us < 0) {
+          // From an old savestate.
+          name = Memory_GetString(w[0])
+          us = name === null ? 80 : IoAsyncOpenDelayUs(f, name, f.asyncResult)
+        }
         break
       case IOASYNC_CLOSE:
         // CLOSE shouldn't have a delay. See #12549.
@@ -45078,15 +49617,7 @@
         break
       case IOASYNC_IOCTL:
         usec = { value: 0 } // __IoIoctl will add 100.
-        f.asyncResult = __IoIoctl(
-          id,
-          params.cmd,
-          params.addr,
-          params.size,
-          params.outAddr,
-          params.outSize,
-          usec
-        )
+        f.asyncResult = __IoIoctl(id, w[0], w[1], w[2], w[3], w[4], usec)
         us = usec.value
         break
       default:
@@ -45231,13 +49762,13 @@
 
   // Core/HLE/sceUmd.cpp and DetectUmdDiscType of Core/Loaders.cpp: the UMD drive.
   // JS: the disc is the one that the emulator started with. Replacing, inserting
-  // and ejecting discs are left out, since they belong to the UI.
+  // and ejecting discs are left out, since they belong to the UI: the drive is only
+  // empty when a saved state of PPSSPP was made while a disc was being changed.
 
   // eslint-disable-next-line no-unused-vars
   var PSP_UMD_INIT = 0x00
   var PSP_UMD_NOT_PRESENT = 0x01
   var PSP_UMD_PRESENT = 0x02
-  // eslint-disable-next-line no-unused-vars
   var PSP_UMD_CHANGED = 0x04
   var PSP_UMD_NOT_READY = 0x08
   var PSP_UMD_READY = 0x10
@@ -45257,26 +49788,74 @@
     PSP_UMD_READABLE
 
   var umdActivated = true
+  var umdStatus = 0 // not used, but the saved states have it
   var umdErrorStat = 0
   var driveCBId = 0
   var umdStatTimeoutEvent = -1
   var umdStatChangeEvent = -1
+  var umdInsertChangeEvent = -1
   var umdWaitingThreads = []
   // The deadlines in ticks of the waits that a callback interrupted, or 0.
   var umdPausedWaits = {}
+  // JS: whether the game lets the user change the disc. Only for the saved states.
+  var g_UMDReplacePermit = false
+  var UMDInserted = true
 
   function __UmdInit() {
     umdStatTimeoutEvent = CoreTiming_RegisterEvent("UmdTimeout", __UmdStatTimeout)
     umdStatChangeEvent = CoreTiming_RegisterEvent("UmdChange", __UmdStatChange)
+    umdInsertChangeEvent = CoreTiming_RegisterEvent(
+      "UmdInsertChange",
+      __UmdInsertChange
+    )
     umdActivated = true
+    umdStatus = 0
     umdErrorStat = 0
     driveCBId = 0
     umdWaitingThreads = []
     umdPausedWaits = {}
+    g_UMDReplacePermit = false
+    UMDInserted = true
     __KernelRegisterWaitTypeFuncs(WAITTYPE_UMD, __UmdBeginCallback, __UmdEndCallback)
   }
 
+  function __UmdDoState(p) {
+    var s
+    s = p.Section("sceUmd", 3, 1)
+    if (!s) {
+      return
+    }
+    umdActivated = Do_bool(p, umdActivated)
+    umdStatus = Do_u32(p, umdStatus)
+    umdErrorStat = Do_u32(p, umdErrorStat)
+    driveCBId = Do_s32(p, driveCBId)
+    umdStatTimeoutEvent = CoreTiming_RestoreRegisterEvent(
+      Do_s32(p, umdStatTimeoutEvent),
+      "UmdTimeout",
+      __UmdStatTimeout
+    )
+    umdStatChangeEvent = CoreTiming_RestoreRegisterEvent(
+      Do_s32(p, umdStatChangeEvent),
+      "UmdChange",
+      __UmdStatChange
+    )
+    DoVector(p, umdWaitingThreads, Do_s32)
+    DoMap(p, umdPausedWaits, Do_s32, Do_u64)
+    g_UMDReplacePermit = s > 1 && Do_bool(p, g_UMDReplacePermit)
+    umdInsertChangeEvent = s > 2 ? Do_s32(p, umdInsertChangeEvent) : -1
+    UMDInserted = s > 2 ? Do_bool(p, UMDInserted) : true
+    umdInsertChangeEvent = CoreTiming_RestoreRegisterEvent(
+      umdInsertChangeEvent,
+      "UmdInsertChange",
+      __UmdInsertChange
+    )
+    p.EndSection()
+  }
+
   function __KernelUmdGetState() {
+    if (!UMDInserted) {
+      return PSP_UMD_NOT_PRESENT
+    }
     // Most games seem to expect the disc to be ready early on, active or not.
     // It seems like the PSP sets this state when the disc is "ready".
     return PSP_UMD_PRESENT | PSP_UMD_READY | (umdActivated ? PSP_UMD_READABLE : 0)
@@ -45306,11 +49885,41 @@
     UmdWakeThreads()
   }
 
+  // Callback notifications don't queue: a second one before the callback runs
+  // replaces the first's argument.
+  function DriveCallbackPending() {
+    var cb =
+      driveCBId !== 0 ? kernelObjects.Get(driveCBId, SCE_KERNEL_TMID_Callback) : null
+    return cb !== null && cb.nc.notifyCount !== 0
+  }
+
+  // userdata 1: an insert waiting for the drive callback to see the drive empty,
+  // which then gets the callback itself. 0: the second half of a disc swap.
+  // JS: only for a saved state of PPSSPP that has it waiting.
+  function __UmdInsertChange(userdata) {
+    if (userdata === 1 && DriveCallbackPending()) {
+      CoreTiming_ScheduleEvent(usToCycles(100 * 1000), umdInsertChangeEvent, 1)
+      return
+    }
+    UMDInserted = true
+    UmdWakeThreads()
+    if (userdata === 1 && driveCBId !== 0) {
+      __KernelNotifyCallback(
+        driveCBId,
+        PSP_UMD_PRESENT | PSP_UMD_READABLE | PSP_UMD_CHANGED
+      )
+    }
+  }
+
   function __KernelUmdActivate() {
     var notifyArg = PSP_UMD_PRESENT | PSP_UMD_READABLE
     // PSP_UMD_READY will be returned when sceKernelGetCompiledSdkVersion() != 0
     if (sceKernelGetCompiledSdkVersion() !== 0) {
       notifyArg |= PSP_UMD_READY
+    }
+    // An empty drive says so.
+    if (!UMDInserted) {
+      notifyArg = PSP_UMD_NOT_PRESENT
     }
     if (driveCBId !== 0) {
       __KernelNotifyCallback(driveCBId, notifyArg)
@@ -45322,7 +49931,10 @@
 
   function __KernelUmdDeactivate() {
     if (driveCBId !== 0) {
-      __KernelNotifyCallback(driveCBId, PSP_UMD_PRESENT | PSP_UMD_READY)
+      __KernelNotifyCallback(
+        driveCBId,
+        UMDInserted ? PSP_UMD_PRESENT | PSP_UMD_READY : PSP_UMD_NOT_PRESENT
+      )
     }
     CoreTiming_RemoveEvent(umdStatChangeEvent)
     __UmdStatChange(0)
@@ -45381,7 +49993,7 @@
   }
 
   function sceUmdCheckMedium() {
-    return 1 // non-zero: disc in drive
+    return UMDInserted ? 1 : 0 // non-zero: disc in drive
   }
 
   function sceUmdGetDiscInfo(infoAddr) {
@@ -45594,6 +50206,9 @@
   }
 
   function __UmdDiscType() {
+    if (!UMDInserted) {
+      return 0
+    }
     // A loose game directory or an ISO without the usual layout still boots as a
     // game.
     return DetectUmdDiscType("disc0:") || PSP_UMD_TYPE_GAME
@@ -45601,10 +50216,12 @@
 
   // Changing discs is up to the UI in the C++: these are only accepted.
   function sceUmdReplaceProhibit() {
+    g_UMDReplacePermit = false
     return 0
   }
 
   function sceUmdReplacePermit() {
+    g_UMDReplacePermit = true
     return 0
   }
 
@@ -46099,6 +50716,54 @@
     fillArray(ctrl_bufFrame, 0)
   }
 
+  function __CtrlDoState(p) {
+    var s
+    var i
+    s = p.Section("sceCtrl", 3, 1)
+    if (!s) {
+      return
+    }
+    // Host input from before the load shouldn't show up in the loaded state.
+    ctrl_unsampledPresses = 0
+
+    ctrl_analogEnabled = Do_bool(p, ctrl_analogEnabled)
+    ctrl_latchBufs = Do_s32(p, ctrl_latchBufs)
+    ctrl_oldButtons = Do_s32(p, ctrl_oldButtons)
+    for (i = 0; i < NUM_CTRL_BUFFERS; i++) {
+      DoArray(p, ctrl_bufFrame, 1, i)
+      DoArray(p, ctrl_bufButtons, 1, i)
+      DoArray(p, ctrl_bufAnalog, 4, i * 4)
+      DoPadding(p, 4) // not used
+    }
+    if (s <= 2) {
+      DoPadding(p, 16) // one more buffer
+    }
+    ctrl_buf = Do_u32(p, ctrl_buf)
+    ctrl_bufRead = Do_u32(p, ctrl_bufRead)
+    if (ctrl_buf >= NUM_CTRL_BUFFERS || ctrl_bufRead >= NUM_CTRL_BUFFERS) {
+      ERROR_LOG("sceCtrl", "Savestate failure: invalid ctrl buffer index")
+      p.SetError()
+      ctrl_buf = 0
+      ctrl_bufRead = 0
+      return
+    }
+    ctrl_latchMake = Do_s32(p, ctrl_latchMake)
+    ctrl_latchBreak = Do_s32(p, ctrl_latchBreak)
+    ctrl_latchPress = Do_s32(p, ctrl_latchPress)
+    ctrl_latchRelease = Do_s32(p, ctrl_latchRelease)
+    ctrl_dialogBtnMake = s >= 2 ? Do_s32(p, ctrl_dialogBtnMake) : 0
+    ctrl_idleReset = Do_s32(p, ctrl_idleReset)
+    ctrl_idleBack = Do_s32(p, ctrl_idleBack)
+    ctrl_cycle = Do_s32(p, ctrl_cycle)
+    DoVector(p, ctrl_waitingThreads, Do_s32)
+    ctrl_timer = CoreTiming_RestoreRegisterEvent(
+      Do_s32(p, ctrl_timer),
+      "CtrlSampleTimer",
+      __CtrlTimerUpdate
+    )
+    p.EndSection()
+  }
+
   function __CtrlShutdown() {
     ctrl_waitingThreads = []
   }
@@ -46361,6 +51026,8 @@
 
   // Everything is relative to this: the seconds of 1970 at the start.
   var rtc_baseTime = 0
+  // And its microseconds: 0, unless a saved state brings others.
+  var rtc_baseTimeUs = 0
 
   // ----------------------------------------------------- u64 as { lo, hi }
 
@@ -46464,7 +51131,7 @@
   }
 
   function rtc_currentTick() {
-    var us = CoreTiming_GetGlobalTimeUs()
+    var us = CoreTiming_GetGlobalTimeUs() + rtc_baseTimeUs
     var micro = us % 1000000
     return rtc_fromSeconds(
       RTC_MAGIC_SECONDS + rtc_baseTime + (us - micro) / 1000000,
@@ -46483,11 +51150,21 @@
     // The only time that the clock of the computer is read: the rest is
     // relative to it, in emulated time.
     rtc_baseTime = Math.floor(new Date().getTime() / 1000)
+    rtc_baseTimeUs = 0
+  }
+
+  function __RtcDoState(p) {
+    if (!p.Section("sceRtc", 1)) {
+      return
+    }
+    rtc_baseTime = Do_s32(p, rtc_baseTime)
+    rtc_baseTimeUs = Do_s32(p, rtc_baseTimeUs)
+    p.EndSection()
   }
 
   // Fills (or makes) { tv_sec, tv_usec }.
   function __RtcTimeOfDay(tv) {
-    var us = CoreTiming_GetGlobalTimeUs()
+    var us = CoreTiming_GetGlobalTimeUs() + rtc_baseTimeUs
     tv = tv || {}
     tv.tv_usec = us % 1000000
     tv.tv_sec = rtc_baseTime + (us - tv.tv_usec) / 1000000
@@ -46500,8 +51177,9 @@
   }
 
   // eslint-disable-next-line no-unused-vars
-  function RtcSetBaseTime(seconds) {
+  function RtcSetBaseTime(seconds, micro) {
     rtc_baseTime = seconds
+    rtc_baseTimeUs = micro || 0
   }
 
   // Based on http://howardhinnant.github.io/date_algorithms.html. m and d are
@@ -47425,6 +52103,43 @@
     }
   }
 
+  function __PowerDoState(p) {
+    var s
+    var i
+    s = p.Section("scePower", 3, 1)
+    if (!s) {
+      return
+    }
+    power_realPllFreq = s >= 2 ? Do_s32(p, power_realPllFreq) : 222
+    power_realBusFreq = s >= 2 ? Do_s32(p, power_realBusFreq) : 111
+    // Old states have them in MHz.
+    if (power_realPllFreq < 1000000) {
+      power_realPllFreq = PowerPllMhzToHz(power_realPllFreq)
+    }
+    if (power_realBusFreq < 1000000) {
+      power_realBusFreq = PowerBusMhzToHz(power_realBusFreq)
+    }
+    // Older states only have the effective clock, that CoreTiming has already, and it was the
+    // locked one if the user had a lock on. One above the PLL must have been.
+    power_realCpuFreq =
+      s >= 3 ? Do_s32(p, power_realCpuFreq) : Math.min(CPU_HZ, power_realPllFreq)
+    if (p.mode === MODE_READ) {
+      PowerApplyClocks()
+    }
+    for (i = 0; i < POWER_CB_SLOTS; i++) {
+      power_cbSlots[i] = Do_s32(p, power_cbSlots[i])
+    }
+    power_volatileMemLocked = Do_bool(p, power_volatileMemLocked)
+    DoVector(p, power_volatileWaitingThreads, function (q, x) {
+      x = x || {}
+      x.threadID = Do_s32(q, x.threadID)
+      x.addrPtr = Do_u32(q, x.addrPtr)
+      x.sizePtr = Do_u32(q, x.sizePtr)
+      return x
+    })
+    p.EndSection()
+  }
+
   // What is always so, or needs nothing done: no request, no suspend, the
   // charger plugged in and the battery full. A changing value would make the
   // games behave differently between runs, and some refuse to save when it is low.
@@ -48001,6 +52716,33 @@
     impose_80000007 = 0
   }
 
+  function __ImposeDoState(p) {
+    var s
+    s = p.Section("sceImpose", 3, 1)
+    if (!s) {
+      return
+    }
+    impose_language = Do_u32(p, impose_language)
+    impose_buttonValue = Do_u32(p, impose_buttonValue)
+    impose_umdPopup = Do_u32(p, impose_umdPopup)
+    impose_backlightOffTime = Do_u32(p, impose_backlightOffTime)
+    if (s >= 2) {
+      impose_changes = Do_u32(p, impose_changes)
+      impose_avls = Do_u32(p, impose_avls)
+    } else if (p.mode === MODE_READ) {
+      impose_changes = 0
+      impose_avls = 0
+    }
+    if (s >= 3) {
+      impose_80000006 = Do_u32(p, impose_80000006)
+      impose_80000007 = Do_u32(p, impose_80000007)
+    } else if (p.mode === MODE_READ) {
+      impose_80000006 = 0
+      impose_80000007 = 0
+    }
+    p.EndSection()
+  }
+
   function sceImposeGetBatteryIconStatus(chargingPtr, iconStatusPtr) {
     // Whether it is charging, and the level in four steps.
     if (Memory_IsValidAddress(chargingPtr)) {
@@ -48307,6 +53049,17 @@
     dmac_memcpyDeadline = 0
   }
 
+  function __DmacDoState(p) {
+    if (!p.Section("sceDmac", 1, 0)) {
+      if (p.mode === MODE_READ) {
+        dmac_memcpyDeadline = 0
+      }
+      return
+    }
+    dmac_memcpyDeadline = Do_u64(p, dmac_memcpyDeadline)
+    p.EndSection()
+  }
+
   // Returns how long it takes, in microseconds.
   function __DmacMemcpy(dst, src, size) {
     var skip = false
@@ -48479,6 +53232,28 @@
     usb_waitTimer = CoreTiming_RegisterEvent("UsbWaitTimeout", UsbWaitExecTimeout)
   }
 
+  function __UsbDoState(p) {
+    var s
+    s = p.Section("sceUsb", 3, 1)
+    if (!s) {
+      return
+    }
+    usb_started = s >= 2 && Do_bool(p, usb_started)
+    usb_connected = s >= 2 ? Do_bool(p, usb_connected) : true
+    usb_activated = Do_bool(p, usb_activated)
+    if (s >= 3) {
+      DoVector(p, usb_waitingThreads, Do_s32)
+    } else {
+      usb_waitingThreads.length = 0
+    }
+    usb_waitTimer = CoreTiming_RestoreRegisterEvent(
+      s >= 3 ? Do_s32(p, usb_waitTimer) : -1,
+      "UsbWaitTimeout",
+      UsbWaitExecTimeout
+    )
+    p.EndSection()
+  }
+
   function sceUsbStart() {
     usb_started = true
     UsbUpdateState()
@@ -48588,6 +53363,20 @@
   // Closing it does not take the data away.
   var usbgps_opened = false
 
+  function __UsbGpsDoState(p) {
+    if (!p.Section("sceUsbGps", 1, 0)) {
+      if (p.mode === MODE_READ) {
+        usbgps_status = GPS_STATE_OFF
+      }
+      return
+    }
+    usbgps_status = Do_s32(p, usbgps_status)
+    if (p.mode === MODE_READ && usbgps_status === GPS_STATE_ON) {
+      usbgps_opened = true
+    }
+    p.EndSection()
+  }
+
   function __UsbGpsShutdown() {
     usbgps_status = GPS_STATE_OFF
     usbgps_opened = false
@@ -48676,10 +53465,17 @@
   var CAMERAMIC = 2
 
   var usbmic_blockingResumeEvent = -1
-  var usbmic_waitingThreads = [] // { threadID, addr, needSize }
+  var usbmic_waitingThreads = [] // { threadID, addr, needSize, sampleRate }
   var usbmic_readDataLength = 0
+  // Only for the saved states: the last read, and whether the microphone is on.
+  var usbmic_numNeedSamples = 0
+  var usbmic_curSampleRate = 44100
+  var usbmic_curTargetAddr = 0
+  var usbmic_micState = 0
 
-  function __MicBlockingResume(threadID) {
+  function __MicBlockingResume(userdata) {
+    // With a microphone, PPSSPP counts the attempts in the high word.
+    var threadID = userdata | 0
     var i
     var j
     var info
@@ -48705,10 +53501,58 @@
   function __UsbMicInit() {
     usbmic_waitingThreads = []
     usbmic_readDataLength = 0
+    usbmic_numNeedSamples = 0
+    usbmic_curSampleRate = 44100
+    usbmic_curTargetAddr = 0
+    usbmic_micState = 0
     usbmic_blockingResumeEvent = CoreTiming_RegisterEvent(
       "MicBlockingResume",
       __MicBlockingResume
     )
+  }
+
+  function usbmic_doWaitInfo(p, x) {
+    var info = x || { threadID: 0, addr: 0, needSize: 0, sampleRate: 0 }
+    info.threadID = Do_s32(p, info.threadID)
+    info.addr = Do_u32(p, info.addr)
+    info.needSize = Do_s32(p, info.needSize)
+    info.sampleRate = Do_u32(p, info.sampleRate)
+    return info
+  }
+
+  function __UsbMicDoState(p) {
+    var s
+    s = p.Section("sceUsbMic", 3, 0)
+    if (!s) {
+      if (p.mode === MODE_READ) {
+        usbmic_blockingResumeEvent = CoreTiming_RestoreRegisterEvent(
+          -1,
+          "MicBlockingResume",
+          __MicBlockingResume
+        )
+        usbmic_waitingThreads.length = 0
+        usbmic_numNeedSamples = 0
+        usbmic_curTargetAddr = 0
+        usbmic_readDataLength = 0
+        usbmic_micState = 0
+      }
+      return
+    }
+    usbmic_numNeedSamples = Do_u32(p, usbmic_numNeedSamples)
+    DoVector(p, usbmic_waitingThreads, usbmic_doWaitInfo)
+    // isNeedInput and curChannels are always the same.
+    Do_bool(p, true)
+    usbmic_curSampleRate = Do_u32(p, usbmic_curSampleRate) || 44100
+    Do_u32(p, 1)
+    usbmic_micState = Do_s32(p, usbmic_micState)
+    usbmic_blockingResumeEvent = CoreTiming_RestoreRegisterEvent(
+      s > 1 ? Do_s32(p, usbmic_blockingResumeEvent) : -1,
+      "MicBlockingResume",
+      __MicBlockingResume
+    )
+    usbmic_curTargetAddr = s > 2 ? Do_u32(p, usbmic_curTargetAddr) : 0
+    usbmic_readDataLength = s > 2 ? Do_u32(p, usbmic_readDataLength) : 0
+    p.EndSection()
   }
 
   // In bytes. sceAudioGetInputLength asks for it too.
@@ -48730,7 +53574,11 @@
     if (maxSamples === 0 || maxSamples > 0x100000) {
       return SCE_ERROR_USBMIC_INVALID_MAX_SAMPLES
     }
+    usbmic_curSampleRate = sampleRate
+    usbmic_curTargetAddr = bufAddr
+    usbmic_numNeedSamples = maxSamples
     usbmic_readDataLength = 0
+    usbmic_micState = 1
     if (block === false) {
       return result
     }
@@ -48743,6 +53591,7 @@
       threadID: __KernelGetCurThread(),
       addr: bufAddr,
       needSize: size,
+      sampleRate: sampleRate,
     })
     // The wait value is what the thread gets back when it is woken.
     __KernelWaitCurThread(
@@ -48858,7 +53707,7 @@
 
   var usbcam_isVideo = false
   var usbcam_type = USBCAM_NONE
-  var usbcam_micFrequency = 0
+  var usbcam_micParam = new Int32Array(5) // the last one is the frequency
   // The parameters of the last setup: the four kinds share their place.
   var usbcam_param = new Int32Array(25)
   var usbcam_controls = {}
@@ -48876,8 +53725,15 @@
   function __UsbCamInit() {
     usbcam_isVideo = false
     usbcam_type = USBCAM_NONE
-    usbcam_micFrequency = 0
+    fillArray(usbcam_micParam, 0)
     fillArray(usbcam_param, 0)
+    usbcam_frame = new Uint8Array(0)
+    usbcam_nextFrame = 0
+    usbcam_reset()
+  }
+
+  // Also what a state without it starts with.
+  function usbcam_reset() {
     // What the driver sets when the camera is plugged in.
     usbcam_controls = {}
     usbcam_controls[USBCAM_CONTROL_BRIGHTNESS] = 128
@@ -48890,14 +53746,64 @@
     usbcam_controls[USBCAM_CONTROL_ANTIFLICKER] = 0
     usbcam_controls[USBCAM_CONTROL_EVLEVEL] = 0
     usbcam_lensCallback = -1
-    usbcam_frame = new Uint8Array(0)
-    usbcam_nextFrame = 0
     usbcam_readPending = false
     usbcam_lastMicReadSize = 0
     usbcam_micReadStartUs = 0
     usbcam_stillPending = false
     usbcam_stillSize = 0
     usbcam_stillLength = 0
+  }
+
+  // In the order that the state has.
+  var USBCAM_STATE_CONTROLS = [
+    USBCAM_CONTROL_BRIGHTNESS,
+    USBCAM_CONTROL_CONTRAST,
+    USBCAM_CONTROL_SATURATION,
+    USBCAM_CONTROL_SHARPNESS,
+    USBCAM_CONTROL_ZOOM,
+    USBCAM_CONTROL_EFFECT,
+    USBCAM_CONTROL_ANTIFLICKER,
+    USBCAM_CONTROL_EVLEVEL,
+    USBCAM_CONTROL_REVERSE,
+  ]
+
+  // The last frame is not saved, as in PPSSPP.
+  function __UsbCamDoState(p) {
+    var s
+    var i
+    var id
+    s = p.Section("sceUsbCam", 2, 0)
+    if (!s) {
+      if (p.mode === MODE_READ) {
+        usbcam_isVideo = false
+        usbcam_type = 0
+      }
+      return
+    }
+    // Camera::Config, with the mode first: Unused or Video.
+    usbcam_isVideo = Do_s32(p, usbcam_isVideo ? 2 : 0) === 2
+    usbcam_type = Do_s32(p, usbcam_type)
+    DoArray(p, usbcam_micParam, 5)
+    DoArray(p, usbcam_param, 25)
+    if (s < 2) {
+      if (p.mode === MODE_READ) {
+        usbcam_reset()
+      }
+      p.EndSection()
+      return
+    }
+    for (i = 0; i < USBCAM_STATE_CONTROLS.length; i++) {
+      id = USBCAM_STATE_CONTROLS[i]
+      usbcam_controls[id] = Do_u32(p, usbcam_controls[id])
+    }
+    usbcam_lensCallback = Do_s32(p, usbcam_lensCallback)
+    usbcam_readPending = Do_bool(p, usbcam_readPending)
+    usbcam_lastMicReadSize = Do_u32(p, usbcam_lastMicReadSize)
+    usbcam_micReadStartUs = Do_u64(p, usbcam_micReadStartUs)
+    usbcam_stillPending = Do_bool(p, usbcam_stillPending)
+    usbcam_stillSize = Do_u32(p, usbcam_stillSize)
+    usbcam_stillLength = Do_u32(p, usbcam_stillLength)
+    p.EndSection()
   }
 
   function __UsbCamShutdown() {
@@ -49018,8 +53924,11 @@
   }
 
   function sceUsbCamSetupMic(paramAddr) {
+    var i
     if (Memory_IsValidRange(paramAddr, 20)) {
-      usbcam_micFrequency = Memory_Read_U32(paramAddr + 16)
+      for (i = 0; i < 5; i++) {
+        usbcam_micParam[i] = Memory_Read_U32(paramAddr + i * 4)
+      }
     }
     return 0
   }
@@ -49045,7 +53954,7 @@
     ) {
       return SCE_ERROR_USBCAM_INVALID_FREQUENCY
     }
-    usbcam_micFrequency = frequency
+    usbcam_micParam[4] = frequency
     return 0
   }
 
@@ -49053,7 +53962,7 @@
     if (!Memory_IsValidAddress(bufAddr)) {
       return -1
     }
-    return __MicInput(size >>> 1, usbcam_micFrequency, bufAddr, CAMERAMIC, true)
+    return __MicInput(size >>> 1, usbcam_micParam[4], bufAddr, CAMERAMIC, true)
   }
 
   function sceUsbCamReadMic(bufAddr, size) {
@@ -49062,14 +53971,14 @@
     }
     usbcam_lastMicReadSize = size
     usbcam_micReadStartUs = CoreTiming_GetGlobalTimeUs()
-    return __MicInput(size >>> 1, usbcam_micFrequency, bufAddr, CAMERAMIC, false)
+    return __MicInput(size >>> 1, usbcam_micParam[4], bufAddr, CAMERAMIC, false)
   }
 
   // The bytes of the last read, also when there is none pending.
   function sceUsbCamWaitReadMicEnd() {
     // Waits until the samples would have come, so that the thread that reads
     // does not spin.
-    var frequency = usbcam_micFrequency || 44100
+    var frequency = usbcam_micParam[4] || 44100
     var dueUs =
       usbcam_micReadStartUs +
       Math.floor((usbcam_lastMicReadSize * 1000000) / 2 / frequency)
@@ -49114,9 +54023,12 @@
       USBCAM_INTERVALS[
         usbcam_type === USBCAM_VIDEO_EX ? usbcam_param[3] : usbcam_param[2]
       ] || USBCAM_INTERVALS[6]
-    return (
-      interval - ((CoreTiming_GetGlobalTimeUs() - usbcam_videoStartUs) % interval)
-    )
+    var passed = CoreTiming_GetGlobalTimeUs() - usbcam_videoStartUs
+    if (passed < 0) {
+      // After a load of an older moment: a u64 in the C++.
+      passed = (18446744073709551616 % interval) + (passed % interval) + interval
+    }
+    return interval - (passed % interval)
   }
 
   function sceUsbCamReadVideoFrameBlocking(bufAddr, size) {
@@ -49777,6 +54689,10 @@
 
   // A lot of state seems to be shared between the various dialog types.
   var currentlyLoadedModules = {} // module: address, 0 if it has no memory
+  // The modules of the firmware that PPSSPP put in the place of a library, for each
+  // module that brought them: [UID]. JS: only from a saved state.
+  var swappedFirmwareModules = {}
+  var volatileUnlockEvent = -1
   var accessThread = null
   var accessThreadFinished = true
   var accessThreadInitializing = false
@@ -49916,6 +54832,14 @@
     return status
   }
 
+  // In old states a dialog gave the volatile memory back with this event.
+  function UtilityVolatileUnlock() {
+    var dialog = CurrentDialog(currentDialogType)
+    if (dialog) {
+      dialog.FinishVolatile()
+    }
+  }
+
   function __UtilityInit() {
     saveDialog = new PSPSaveDialog(UtilityDialogType_SAVEDATA)
     msgDialog = new PSPMsgDialog(UtilityDialogType_MSG)
@@ -49933,6 +54857,87 @@
     DeactivateDialog()
     SavedataParam_Init()
     currentlyLoadedModules = {}
+    swappedFirmwareModules = {}
+    volatileUnlockEvent = CoreTiming_RegisterEvent(
+      "UtilityVolatileUnlock",
+      UtilityVolatileUnlock
+    )
+  }
+
+  function __UtilityDoState(p) {
+    var s
+    var oldModules = []
+    var hasAccessThread
+    s = p.Section("sceUtility", 9, 1)
+    if (!s) {
+      return
+    }
+    currentDialogType = Do_s32(p, currentDialogType)
+    currentDialogActive = Do_bool(p, currentDialogActive)
+    saveDialog.DoState(p)
+    msgDialog.DoState(p)
+    oskDialog.DoState(p)
+    netDialog.DoState(p)
+    screenshotDialog.DoState(p)
+    gamedataInstallDialog.DoState(p)
+    if (s >= 2) {
+      DoMap(p, currentlyLoadedModules, Do_s32, Do_u32)
+    } else {
+      DoVector(p, oldModules, Do_s32)
+      oldModules.forEach(function (id) {
+        currentlyLoadedModules[id] = 0
+      })
+    }
+    if (s >= 7) {
+      DoMap(p, swappedFirmwareModules, Do_s32, function (q, x) {
+        var ids = x || []
+        DoVector(q, ids, Do_s32)
+        return ids
+      })
+    } else {
+      swappedFirmwareModules = {}
+    }
+
+    volatileUnlockEvent = s >= 3 ? Do_s32(p, volatileUnlockEvent) : -1
+    volatileUnlockEvent = CoreTiming_RestoreRegisterEvent(
+      volatileUnlockEvent,
+      "UtilityVolatileUnlock",
+      UtilityVolatileUnlock
+    )
+
+    hasAccessThread = s >= 4 && Do_bool(p, accessThread !== null)
+    if (p.mode === MODE_READ) {
+      // The one of before is not deleted: its thread and its memory are not there,
+      // or are of others now.
+      accessThread = hasAccessThread ? new HLEHelperThread() : null
+      accessThreadInitializing = false
+    }
+    if (accessThread) {
+      accessThread.DoState(p)
+    }
+    if (s >= 5) {
+      accessThreadFinished = Do_bool(p, accessThreadFinished)
+    }
+
+    if (s >= 6) {
+      npSigninDialog.DoState(p)
+    } else if (p.mode === MODE_READ) {
+      npSigninDialog.ResetState()
+    }
+    if (s >= 8) {
+      gameSharingDialog.DoState(p)
+    } else if (p.mode === MODE_READ) {
+      gameSharingDialog.ResetState()
+    }
+    if (s >= 9) {
+      htmlViewerDialog.DoState(p)
+    } else if (p.mode === MODE_READ) {
+      htmlViewerDialog.ResetState()
+      htmlViewerDialog.workMemory_ = 0
+      htmlViewerDialog.started_ = false
+      htmlViewerDialog.params_ = 0
+    }
+    p.EndSection()
   }
 
   function __UtilityShutdown() {
@@ -50289,6 +55294,17 @@
     return 0
   }
 
+  // Gives the memory back when the game says it is done with the library. Reverse
+  // order, since a later module may import from an earlier one.
+  function UnloadFirmwareModules(module) {
+    var ids = swappedFirmwareModules[module] || []
+    var i
+    for (i = ids.length - 1; i >= 0; i--) {
+      KernelUnloadModuleByID(ids[i])
+    }
+    delete swappedFirmwareModules[module]
+  }
+
   function UnloadModuleInternal(module, av) {
     var info = __UtilityModuleInfo(module)
     if (!info) {
@@ -50302,6 +55318,7 @@
     }
     delete currentlyLoadedModules[module]
 
+    UnloadFirmwareModules(module)
     if (info[4]) {
       info[4](-1, 0)
     }
@@ -51184,6 +56201,7 @@
       [0xc0de0001, UtilityFinishDialog, "__UtilityFinishDialog", "i", "i"],
       [0xc0de0002, UtilityWorkUs, "__UtilityWorkUs", "i", "i"],
       [0xc0de0003, UtilityInitDialog, "__UtilityInitDialog", "i", "i"],
+      [0xc0de0004, null, "__VshHtmlViewerAcquireWorkspace", "x", "xx"],
     ])
   }
 
@@ -51496,6 +56514,50 @@
     this.modif_time = new PSPFileInfo().mtime
 
     this.texture = null
+  }
+
+  SaveFileInfo.prototype.DoState = function (p) {
+    var s
+    var texture
+    var width
+    var height
+    s = p.Section("SaveFileInfo", 3, 1)
+    if (!s) {
+      return
+    }
+    this.size = Do_s64(p, this.size)
+    this.saveName = Do_string(p, this.saveName)
+    this.idx = Do_s32(p, this.idx)
+    this.title = Do_cstring(p, this.title, 128)
+    this.saveTitle = Do_cstring(p, this.saveTitle, 128)
+    this.saveDetail = Do_cstring(p, this.saveDetail, 1024)
+    fs_completeTm(this.modif_time)
+    Do_tm(p, this.modif_time)
+    if (s >= 3) {
+      this.saveDir = Do_string(p, this.saveDir)
+      this.broken = Do_bool(p, this.broken)
+    }
+    if (s <= 1) {
+      texture = Do_u32(p, 0)
+      width = Do_s32(p, 0)
+      height = Do_s32(p, 0)
+      if (texture !== 0 && p.mode === MODE_READ) {
+        // CompatLoad
+        this.texture = new PPGeImage("")
+        this.texture.texture_ = texture
+        this.texture.width_ = width
+        this.texture.height_ = height
+        this.texture.loadFailed_ = false
+      }
+    } else if (Do_bool(p, this.texture !== null)) {
+      if (p.mode === MODE_READ) {
+        this.texture = new PPGeImage("")
+      }
+      if (this.texture) {
+        this.texture.DoState(p)
+      }
+    }
+    p.EndSection()
   }
 
   function SavedataParam() {
@@ -53101,7 +58163,7 @@
   SavedataParam.prototype.Clear = function () {
     var i
     if (this.saveDataList) {
-      for (i = 0; i < this.saveDataList.length; i++) {
+      for (i = 0; i < this.saveNameListDataCount; i++) {
         this.FreeTexture_(this.saveDataList[i])
       }
       this.saveDataList = null
@@ -53114,6 +58176,86 @@
       }
       this.noSaveIcon = null
     }
+  }
+
+  // Entries that had the icon of the new saves get one image again.
+  SavedataParam.prototype.ShareLoadedIcons = function () {
+    var list = this.saveDataList
+    var texture
+    var i
+    var j
+    for (i = 0; i < list.length; i++) {
+      texture = list[i].texture
+      for (j = 0; j < i && texture && texture.texture_ !== 0; j++) {
+        if (list[j].texture && list[j].texture.texture_ === texture.texture_) {
+          if (!this.noSaveIcon) {
+            this.noSaveIcon = new SaveFileInfo()
+            this.noSaveIcon.texture = list[j].texture
+          }
+          texture.Forget()
+          list[i].texture = list[j].texture
+          break
+        }
+      }
+    }
+  }
+
+  // The memory of the kernel is another one: what the icons had in it belongs to
+  // whatever the state has there. They go without freeing it.
+  SavedataParam.prototype.ForgetIcons_ = function () {
+    var i
+    for (i = 0; this.saveDataList && i < this.saveDataList.length; i++) {
+      if (this.saveDataList[i].texture) {
+        this.saveDataList[i].texture.Forget()
+      }
+    }
+    if (this.noSaveIcon && this.noSaveIcon.texture) {
+      this.noSaveIcon.texture.Forget()
+    }
+    this.noSaveIcon = null
+  }
+
+  SavedataParam.prototype.DoState = function (p) {
+    var s
+    var i
+    s = p.Section("SavedataParam", 2, 1)
+    if (!s) {
+      return
+    }
+    if (p.mode === MODE_READ) {
+      this.ForgetIcons_()
+    } else if (!this.saveDataList) {
+      this.saveDataListCount = 0
+    }
+    // pspParam is handled in PSPSaveDialog.
+    this.selectedSave = Do_s32(p, this.selectedSave)
+    this.saveDataListCount = Do_s32(p, this.saveDataListCount)
+    this.saveNameListDataCount = Do_s32(p, this.saveNameListDataCount)
+    if (p.mode === MODE_READ) {
+      this.saveDataList = null
+      if (this.saveDataListCount < 0 || !p.CheckRead(this.saveDataListCount)) {
+        this.saveDataListCount = 0
+        this.saveNameListDataCount = 0
+        p.SetError()
+        return
+      }
+      // Clear() leaves the name count behind, but it's only used to walk the list.
+      this.saveNameListDataCount = Math.max(
+        0,
+        Math.min(this.saveNameListDataCount, this.saveDataListCount)
+      )
+      if (this.saveDataListCount !== 0) {
+        this.NewList_(this.saveDataListCount)
+      }
+    }
+    for (i = 0; i < this.saveDataListCount && p.mode !== MODE_NOOP; i++) {
+      this.saveDataList[i].DoState(p)
+    }
+    if (p.mode === MODE_READ && this.saveDataList) {
+      this.ShareLoadedIcons()
+    }
+    this.ignoreTextures_ = s >= 2 && Do_bool(p, this.ignoreTextures_)
+    p.EndSection()
   }
 
   // new SaveFileInfo[count]
@@ -53721,9 +58863,9 @@
     // results back.
     this.ioAction_ = DS_NONE
     this.ioDisplay_ = DS_NONE
-    this.ioRequest_ = null
+    this.ioRequest_ = dialog_CopyRequest(0, 0, SAVEDATA_PARAM_SIZE)
     // The request when the IO started, to tell what the IO changed.
-    this.ioRequestStart_ = null
+    this.ioRequestStart_ = new Uint8Array(SAVEDATA_PARAM_SIZE)
     this.ioParam_ = new SavedataParam()
     this.ioSaveDirName_ = ""
     this.ioListSaveDirName_ = ""
@@ -53733,6 +58875,86 @@
 
   PSPSaveDialog.prototype.GetCommonParam = function () {
     return this.param.GetPspParam() ? this.request.S32 : null
+  }
+
+  // Version 4 of the dialog's state (never in a release) kept the IO's writes to PSP memory
+  // until the results were taken. Late is better than never.
+  function save_DoStateOldPendingWrites(p) {
+    var count
+    var addr
+    var size
+    var at
+    if (!p.Section("SavedataMemory", 1)) {
+      return
+    }
+    count = Do_u32(p, 0)
+    for (; count > 0 && p.mode !== MODE_NOOP; count = count - 1) {
+      addr = Do_u32(p, 0)
+      Do_string(p, "")
+      size = Do_u32(p, 0)
+      at = p.Take(size)
+      if (at >= 0 && p.mode === MODE_READ) {
+        Memory_MemcpyFrom(addr, p.bytes.subarray(at, at + size))
+      }
+    }
+    p.EndSection()
+  }
+
+  PSPSaveDialog.prototype.DoState = function (p) {
+    var s
+    var size
+    var param = this.param
+    var hasParam
+    var count
+    PSPDialog.prototype.DoState.call(this, p)
+    s = p.Section("PSPSaveDialog", 6, 1)
+    if (!s) {
+      return
+    }
+    this.display = Do_s32(p, this.display)
+    param.DoState(p)
+    DoVoid(p, this.request.U8, SAVEDATA_PARAM_SIZE)
+    // Just reset it.
+    hasParam = Do_bool(p, param.GetPspParam() !== null)
+    if (hasParam && p.mode === MODE_READ) {
+      param.SetPspParam(this.request)
+    }
+    this.requestAddr = Do_u32(p, this.requestAddr)
+    this.currentSelectedSave = Do_s32(p, this.currentSelectedSave)
+    if (p.mode === MODE_READ) {
+      // SetPspParam() above listed the saves again, from what's on this memory stick
+      // now. For the delete-all list, that's every save there, so fewer than when
+      // the state was saved if any were deleted since.
+      count = hasParam ? param.GetFilenameCount() : 0
+      this.currentSelectedSave = Math.max(
+        0,
+        Math.min(this.currentSelectedSave, count - 1)
+      )
+    }
+    this.yesnoChoice = Do_s32(p, this.yesnoChoice)
+    this.ioThreadStatus = s > 2 ? Do_s32(p, this.ioThreadStatus) : SAVEIO_NONE
+    if (s >= 4) {
+      this.ioAction_ = Do_s32(p, this.ioAction_)
+      this.ioDisplay_ = Do_s32(p, this.ioDisplay_)
+      DoVoid(p, this.ioRequest_.U8, SAVEDATA_PARAM_SIZE)
+      DoVoid(p, this.ioRequestStart_, SAVEDATA_PARAM_SIZE)
+    }
+    if (s === 4) {
+      save_DoStateOldPendingWrites(p)
+    }
+    if (s >= 6) {
+      DoVoid(p, this.originalRequest, SAVEDATA_PARAM_SIZE)
+    } else if (p.mode === MODE_READ) {
+      // Best guess: what the game's request holds now, the way Update reads it.
+      fillArray(this.originalRequest, 0)
+      if (Memory_IsValidRange(this.requestAddr, 4)) {
+        size = Math.min(SAVEDATA_PARAM_SIZE, Memory_Read_U32(this.requestAddr) >>> 0)
+        if (Memory_IsValidRange(this.requestAddr, size)) {
+          this.originalRequest.set(Memory_GetBytes(this.requestAddr, size))
+        }
+      }
+    }
+    p.EndSection()
   }
 
   // Takes the request from memory.
@@ -54826,6 +60048,25 @@
     this.ExecuteIOAction()
   }
 
+  // Whether the request, one that shows nothing, was to write.
+  PSPSaveDialog.prototype.HasSaved_ = function () {
+    var words = this.request.S32
+    switch (words[SAVEDATA_mode]) {
+      case SCE_UTILITY_SAVEDATA_TYPE_MAKEDATA:
+      case SCE_UTILITY_SAVEDATA_TYPE_MAKEDATASECURE:
+        return (
+          words[DIALOG_result] >>> 0 !==
+          SCE_UTILITY_SAVEDATA_ERROR_RW_MEMSTICK_FULL >>> 0
+        )
+      case SCE_UTILITY_SAVEDATA_TYPE_SAVE:
+      case SCE_UTILITY_SAVEDATA_TYPE_AUTOSAVE:
+      case SCE_UTILITY_SAVEDATA_TYPE_WRITEDATA:
+      case SCE_UTILITY_SAVEDATA_TYPE_WRITEDATASECURE:
+        return true
+    }
+    return false
+  }
+
   // Takes the results of the IO.
   PSPSaveDialog.prototype.FinishIO = function () {
     var before = this.ioRequestStart_
@@ -54843,6 +60084,13 @@
       if (after[i] !== before[i]) {
         live[i] = after[i]
       }
+    }
+
+    if (
+      this.ioAction_ === DS_SAVE_SAVING ||
+      (this.ioAction_ === DS_NONE && this.HasSaved_())
+    ) {
+      SaveState_NotifySaveData()
     }
 
     if (this.ioAction_ !== DS_NONE) {
@@ -55578,6 +60826,44 @@
     return PSPDialog_Shutdown(this, force)
   }
 
+  // Dialogs an older state doesn't have mustn't keep this session's state.
+  PSPDialog.prototype.ResetState = function () {
+    this.status = SCE_UTILITY_STATUS_NONE
+    this.pendingStatus = SCE_UTILITY_STATUS_NONE
+    this.pendingStatusTicks = 0
+    this.volatileLocked_ = false
+    this.isFading = false
+    this.fadeValue = 0
+  }
+
+  PSPDialog.prototype.DoState = function (p) {
+    var s
+    s = p.Section("PSPDialog", 3, 1)
+    if (!s) {
+      return
+    }
+    this.status = Do_s32(p, this.status)
+    this.lastButtons = Do_u32(p, this.lastButtons)
+    this.buttons = Do_u32(p, this.buttons)
+    this.fadeTimer = Do_float(p, this.fadeTimer)
+    this.isFading = Do_bool(p, this.isFading)
+    this.fadeIn = Do_bool(p, this.fadeIn)
+    this.fadeValue = Do_u32(p, this.fadeValue)
+    // The images of the buttons, that PPSSPP does not save either.
+    Do_s32(p, 0)
+    Do_s32(p, 0)
+    this.okButtonFlag = Do_s32(p, this.okButtonFlag)
+    this.cancelButtonFlag = Do_s32(p, this.cancelButtonFlag)
+    if (s >= 2) {
+      this.pendingStatus = Do_s32(p, this.pendingStatus)
+      this.pendingStatusTicks = Do_u64(p, this.pendingStatusTicks)
+    } else {
+      this.pendingStatusTicks = 0
+    }
+    this.volatileLocked_ = s >= 3 && Do_bool(p, this.volatileLocked_)
+    p.EndSection()
+  }
+
   PSPDialog.prototype.StartFade = function (fadeIn) {
     this.isFading = true
     this.fadeTimer = 0
@@ -55955,6 +61241,27 @@
     return !!g_CompatFlags.MsgDialogAutoStatus
   }
 
+  PSPMsgDialog.prototype.DoState = function (p) {
+    var s
+    PSPDialog.prototype.DoState.call(this, p)
+    s = p.Section("PSPMsgDialog", 2, 1)
+    if (!s) {
+      return
+    }
+    this.flag = Do_u32(p, this.flag)
+    this.framesRun_ = s >= 2 ? Do_s32(p, this.framesRun_) : 8
+    DoVoid(p, this.messageDialog.U8, SCE_UTILITY_MSGDIALOG_SIZE_V3)
+    this.messageDialogAddr = Do_s32(p, this.messageDialogAddr)
+    this.msgText = Do_cstring(p, this.msgText, 512)
+    this.yesnoChoice = Do_s32(p, this.yesnoChoice)
+    // We don't save state this, you'll just have to scroll down again.
+    if (p.mode === MODE_READ) {
+      this.scrollPos_ = 0
+      this.held_ = {}
+    }
+    p.EndSection()
+  }
+
   PSPMsgDialog.prototype.GetCommonParam = function () {
     return this.messageDialog.S32
   }
@@ -56247,7 +61554,6 @@
   var OSK_KEYBOARD_RUSSIAN_UPPERCASE = 6
   var OSK_KEYBOARD_LATIN_FW_LOWERCASE = 7
   var OSK_KEYBOARD_LATIN_FW_UPPERCASE = 8
-  // eslint-disable-next-line no-unused-vars
   var OSK_KEYBOARD_COUNT = 9
 
   // Japanese (Kana) diacritics
@@ -56440,6 +61746,9 @@
     PSPDialog.call(this, type)
     this.oskParams = 0
     this.oskDesc = ""
+    // Only for the saved states, as in PPSSPP.
+    this.oskIntext = ""
+    this.oskOuttext = ""
     this.selectedChar = 0
     this.inputChars = ""
     this.currentKeyboard = OSK_KEYBOARD_LATIN_LOWERCASE
@@ -56452,6 +61761,92 @@
 
   dialog_Extend(PSPOskDialog, PSPDialog)
 
+  PSPOskDialog.prototype.DoState = function (p) {
+    var s
+    var fields
+    var found
+    var value = this.i_value
+    PSPDialog.prototype.DoState.call(this, p)
+    s = p.Section("PSPOskDialog", 3, 1)
+    if (!s) {
+      return
+    }
+    this.oskParams = Do_u32(p, this.oskParams)
+    this.oskDesc = Do_string(p, this.oskDesc)
+    this.oskIntext = Do_string(p, this.oskIntext)
+    this.oskOuttext = Do_string(p, this.oskOuttext)
+    this.selectedChar = Do_s32(p, this.selectedChar)
+    if (s >= 2) {
+      this.inputChars = Do_u16string(p, this.inputChars)
+    } else {
+      Do_string(p, "") // a std::wstring, as wide as where it was saved
+    }
+    if (s >= 3) {
+      this.currentKeyboard = Do_s32(p, this.currentKeyboard)
+      this.currentKeyboardLanguage = Do_s32(p, this.currentKeyboardLanguage)
+      this.i_level = Do_s32(p, this.i_level)
+      value[0] = Do_s32(p, value[0])
+      value[1] = Do_s32(p, value[1])
+      value[2] = Do_s32(p, value[2])
+    } else if (p.mode === MODE_READ) {
+      // Pick a keyboard the field allows, as Init does.
+      this.currentKeyboardLanguage = OSK_LANGUAGE_ENGLISH
+      this.currentKeyboard = OSK_KEYBOARD_LATIN_LOWERCASE
+      this.i_level = 0
+      fields = Memory_IsValidRange(this.oskParams, 64)
+        ? Memory_Read_U32(this.oskParams + OSK_fields)
+        : 0
+      if (Memory_IsValidRange(fields, OSKDATA_SIZE)) {
+        found = osk_FindValidKeyboard(
+          Memory_Read_U32(fields + OSKDATA_inputtype),
+          0,
+          this.currentKeyboardLanguage,
+          this.currentKeyboard
+        )
+        this.currentKeyboardLanguage = found[0]
+        this.currentKeyboard = found[1]
+      }
+    }
+    if (p.mode === MODE_READ) {
+      // All index tables. A broken state gets the default keyboard and no
+      // composition.
+      if (
+        this.currentKeyboard < 0 ||
+        this.currentKeyboard >= OSK_KEYBOARD_COUNT ||
+        this.currentKeyboardLanguage < 0 ||
+        this.currentKeyboardLanguage >= OSK_LANGUAGE_COUNT
+      ) {
+        this.currentKeyboardLanguage = OSK_LANGUAGE_ENGLISH
+        this.currentKeyboard = OSK_KEYBOARD_LATIN_LOWERCASE
+      }
+      this.selectedChar = Math.max(
+        0,
+        Math.min(
+          this.selectedChar,
+          osk_numKeyCols[this.currentKeyboard] *
+            osk_numKeyRows[this.currentKeyboard] -
+            1
+        )
+      )
+      // Consonants, vowels and final consonants, -1 for none.
+      if (
+        this.i_level < 0 ||
+        this.i_level > 3 ||
+        value[0] < -1 ||
+        value[0] >= 19 ||
+        value[1] < -1 ||
+        value[1] >= 21 ||
+        value[2] < -1 ||
+        value[2] >= 27
+      ) {
+        this.i_level = 0
+        this.i_value = [0, 0, 0]
+      }
+      this.keyQueue = []
+    }
+    p.EndSection()
+  }
+
   PSPOskDialog.prototype.GetCommonParam = function () {
     var o = Memory_Offset(this.oskParams) >> 2
     return this.oskParams ? HEAP32.subarray(o, o + 12) : null
@@ -56460,6 +61855,33 @@
   // A 32-bit member of the field: oskParams->fields[0].
   PSPOskDialog.prototype.Field = function (offset) {
     return Memory_Read_U32(Memory_Read_U32(this.oskParams + OSK_fields) + offset)
+  }
+
+  // Up to 2047 bytes of UTF-8. Half of a pair is three bytes that are not UTF-8.
+  function osk_ConvertUCS2ToUTF8(addr) {
+    var s = ""
+    var size = 0
+    var c
+    while (addr && Memory_IsValidRange(addr, 2)) {
+      c = Memory_Read_U16(addr)
+      size = size + (c < 0x80 ? 1 : c < 0x800 ? 2 : 3)
+      if (c === 0 || size > 2047) {
+        break
+      }
+      if (c >= 0xd800 && c < 0xe000) {
+        s =
+          s +
+          String.fromCharCode(
+            0xdc00 | 0xe0 | (c >> 12),
+            0xdc00 | 0x80 | ((c >> 6) & 0x3f),
+            0xdc00 | 0x80 | (c & 0x3f)
+          )
+      } else {
+        s = s + String.fromCharCode(c)
+      }
+      addr = addr + 2
+    }
+    return s
   }
 
   function osk_GetWideString(addr) {
@@ -56565,7 +61987,9 @@
     this.currentKeyboardLanguage = keyboard[0]
     this.currentKeyboard = keyboard[1]
 
-    this.oskDesc = osk_GetWideString(this.Field(OSKDATA_desc))
+    this.oskDesc = osk_ConvertUCS2ToUTF8(this.Field(OSKDATA_desc))
+    this.oskIntext = osk_ConvertUCS2ToUTF8(this.Field(OSKDATA_intext))
+    this.oskOuttext = osk_ConvertUCS2ToUTF8(this.Field(OSKDATA_outtext))
     this.i_level = 0
     this.inputChars = osk_GetWideString(this.Field(OSKDATA_intext))
 
@@ -57154,12 +62578,48 @@
     PSPDialog.call(this, type)
     this.request = dialog_CopyRequest(0, 0, NETCONF_SIZE)
     this.requestAddr = 0
+    // Of the list of groups. JS: only from a saved state.
+    this.scanInfosAddr = 0
+    this.scanStep = 0
     this.connResult = -1
     this.startTime = 0
     this.showNoWlanNotice_ = false
   }
 
   dialog_Extend(PSPNetconfDialog, PSPDialog)
+
+  PSPNetconfDialog.prototype.DoState = function (p) {
+    var s
+    PSPDialog.prototype.DoState.call(this, p)
+    s = p.Section("PSPNetconfigDialog", 3, 0)
+    if (!s) {
+      return
+    }
+    DoVoid(p, this.request.U8, NETCONF_SIZE)
+    this.scanInfosAddr = s >= 2 ? Do_u32(p, this.scanInfosAddr) : 0
+    this.scanStep = s >= 2 ? Do_s32(p, this.scanStep) : 0
+    this.connResult = s >= 2 ? Do_s32(p, this.connResult) : -1
+    if (s >= 3) {
+      this.requestAddr = Do_u32(p, this.requestAddr)
+      this.showNoWlanNotice_ = Do_bool(p, this.showNoWlanNotice_)
+    } else if (p.mode === MODE_READ) {
+      // requestAddr is kept: most likely the same address in the same game.
+      this.showNoWlanNotice_ = !g_Config.bEnableWlan
+    }
+    if (p.mode === MODE_READ) {
+      // The connect timeout starts over.
+      this.startTime = dialog_Now()
+    }
+    p.EndSection()
+  }
+
+  PSPNetconfDialog.prototype.FreeScanInfos_ = function () {
+    // Let's not leaks any memory
+    if (Memory_IsValidAddress(this.scanInfosAddr)) {
+      userMemory.Free(this.scanInfosAddr)
+    }
+    this.scanInfosAddr = 0
+  }
 
   PSPNetconfDialog.prototype.GetCommonParam = function () {
     return this.request.S32
@@ -57194,6 +62654,8 @@
     this.UpdateButtons()
 
     this.connResult = -1
+    this.scanInfosAddr = 0
+    this.scanStep = 0
     this.startTime = dialog_Now()
     this.showNoWlanNotice_ = !g_Config.bEnableWlan
 
@@ -57379,6 +62841,7 @@
       if (this.pendingStatus !== SCE_UTILITY_STATUS_FINISHED) {
         this.Finish()
       }
+      this.FreeScanInfos_()
     }
 
     if (
@@ -57386,6 +62849,7 @@
       this.IsButtonPressed(this.cancelButtonFlag)
     ) {
       this.Finish(SCE_UTILITY_DIALOG_RESULT_ABORT)
+      this.FreeScanInfos_()
     }
   }
 
@@ -57494,6 +62958,52 @@
 
   dialog_Extend(PSPGamedataInstallDialog, PSPDialog)
 
+  PSPGamedataInstallDialog.prototype.DoState = function (p) {
+    var s
+    s = p.Section("PSPGamedataInstallDialog", 4, 0)
+    if (!s) {
+      return
+    }
+    PSPDialog.prototype.DoState.call(this, p)
+    DoVoid(p, this.request.U8, INSTALL_SIZE)
+    if (s >= 3) {
+      this.param = Do_u32(p, this.param)
+      DoVector(p, this.inFileNames, function (q, x) {
+        return Do_string(q, x || "")
+      })
+      this.numFiles = Do_s32(p, this.numFiles)
+      this.readFiles = Do_s32(p, this.readFiles)
+      this.allFilesSize = Do_u64(p, this.allFilesSize)
+      this.allReadSize = Do_u64(p, this.allReadSize)
+      this.progressValue = Do_s32(p, this.progressValue)
+      if (
+        p.mode === MODE_READ &&
+        (this.numFiles < 0 ||
+          this.numFiles > this.inFileNames.length ||
+          this.readFiles < 0 ||
+          this.readFiles > this.numFiles)
+      ) {
+        // Older versions left these uninitialized until the game first started an
+        // install. InitStart sets them all, so they only matter while the dialog is
+        // active.
+        if (this.ReadStatus() !== SCE_UTILITY_STATUS_NONE) {
+          ERROR_LOG("SaveState", "Gamedata install: bad file counts in savestate")
+          p.SetError()
+          return
+        }
+        this.inFileNames = []
+        this.numFiles = 0
+        this.readFiles = 0
+      }
+    } else {
+      this.param = 0
+    }
+    this.currentInputFile = s >= 4 ? Do_s32(p, this.currentInputFile) : 0
+    this.currentInputBytesLeft = s >= 4 ? Do_u32(p, this.currentInputBytesLeft) : 0
+    this.currentOutputFile = s >= 4 ? Do_s32(p, this.currentOutputFile) : 0
+    p.EndSection()
+  }
+
   // TODO: Manage status correctly.
   PSPGamedataInstallDialog.prototype.UseAutoStatus = function () {
     return true
@@ -57560,6 +63070,12 @@
     var mode
     if (this.GetStatus() !== SCE_UTILITY_STATUS_RUNNING) {
       return SCE_ERROR_UTILITY_INVALID_STATUS
+    }
+
+    // Only after loading a state from before it was saved.
+    if (!Memory_IsValidAddress(this.param)) {
+      this.ChangeStatus(SCE_UTILITY_STATUS_FINISHED, 0)
+      return 0
     }
 
     mode = Memory_Read_U32(this.param + INSTALL_mode)
@@ -57724,7 +63240,9 @@
     ) {
       return SCE_ERROR_UTILITY_INVALID_STATUS
     }
-    Memory_Write_U32(1, this.param + DIALOG_result * 4)
+    if (Memory_IsValidAddress(this.param)) {
+      Memory_Write_U32(1, this.param + DIALOG_result * 4)
+    }
 
     // TODO: Delete the files or anything?
     return PSPDialog_Shutdown(this, false)
@@ -57825,6 +63343,14 @@
 
   dialog_Extend(PSPPlaceholderDialog, PSPDialog)
 
+  PSPPlaceholderDialog.prototype.DoState = function (p) {
+    PSPDialog.prototype.DoState.call(this, p)
+    if (p.Section("PSPPlaceholderDialog", 1)) {
+      this.params_ = Do_u32(p, this.params_)
+      p.EndSection()
+    }
+  }
+
   PSPPlaceholderDialog.prototype.GetCommonParam = function () {
     return dialog_ParamsInMemory(this.params_)
   }
@@ -57901,6 +63427,19 @@
   }
 
   dialog_Extend(PSPScreenshotDialog, PSPDialog)
+
+  PSPScreenshotDialog.prototype.DoState = function (p) {
+    var s
+    PSPDialog.prototype.DoState.call(this, p)
+    s = p.Section("PSPScreenshotDialog", 2, 0)
+    if (s) {
+      this.mode = Do_s32(p, this.mode)
+      if (s >= 2) {
+        this.params_ = Do_u32(p, this.params_)
+      }
+      p.EndSection()
+    }
+  }
 
   PSPScreenshotDialog.prototype.GetCommonParam = function () {
     return dialog_ParamsInMemory(this.params_)
@@ -57997,6 +63536,24 @@
   }
 
   dialog_Extend(PSPNpSigninDialog, PSPDialog)
+
+  PSPNpSigninDialog.prototype.DoState = function (p) {
+    var s
+    PSPDialog.prototype.DoState.call(this, p)
+    s = p.Section("PSPNpSigninDialog", 2, 1)
+    if (!s) {
+      return
+    }
+    DoVoid(p, this.request.U8, NPSIGNIN_SIZE)
+    this.step = Do_s32(p, this.step)
+    if (s >= 2) {
+      this.requestAddr = Do_u32(p, this.requestAddr)
+    }
+    if (p.mode === MODE_READ) {
+      this.startTime = dialog_Now()
+    }
+    p.EndSection()
+  }
 
   PSPNpSigninDialog.prototype.GetCommonParam = function () {
     return this.request.S32
@@ -58159,6 +63716,18 @@
   }
 
   dialog_Extend(PSPHtmlViewerDialog, PSPDialog)
+
+  PSPHtmlViewerDialog.prototype.DoState = function (p) {
+    PSPDialog.prototype.DoState.call(this, p)
+    if (!p.Section("PSPHtmlViewerDialog", 1)) {
+      return
+    }
+    this.params_ = Do_u32(p, this.params_)
+    this.url_ = Do_string(p, this.url_)
+    this.workMemory_ = Do_u32(p, this.workMemory_)
+    this.started_ = Do_bool(p, this.started_)
+    p.EndSection()
+  }
 
   PSPHtmlViewerDialog.prototype.GetCommonParam = function () {
     return dialog_ParamsInMemory(this.params_)
@@ -58383,9 +63952,6 @@
     I_SQUARE: { u1: 0.5, v1: 0, u2: 0.75, v2: 1, w: 32, h: 32 },
     I_TRIANGLE: { u1: 0.75, v1: 0, u2: 1, v2: 1, w: 32, h: 32 },
   }
-
-  // JS: gpuStats.totals.numFlips, counted by PPGeNotifyFrame.
-  var ppge_numFlips = 0
 
   // --- The text drawer ---
 
@@ -59098,6 +64664,85 @@
     PPGeImage_loadedTextures = []
   }
 
+  // The texts that are in the memory of the PSP.
+  function ppge_doTextImages(p) {
+    var count = Do_u32(p, Object.keys(ppge_textDrawerImages).length)
+    var key
+    var i
+    if (p.mode === MODE_READ) {
+      // We only care about the pointers, so we can free them. They are too old, and
+      // go the next time.
+      ppge_textDrawerImages = {}
+      p.CheckRead(count * 4)
+      for (i = 0; i < count && p.mode === MODE_READ; i++) {
+        ppge_textDrawerImages["__savestate__" + i] = {
+          ptr: Do_u32(p, 0),
+          bmWidth: 0,
+          bmHeight: 0,
+          width: 0,
+          height: 0,
+          lastUsedFrame: 0,
+        }
+      }
+      return
+    }
+    // JS: in the order in which they were made. PPSSPP has them by text.
+    for (key in ppge_textDrawerImages) {
+      Do_u32(p, ppge_textDrawerImages[key].ptr)
+    }
+  }
+
+  // The atlas is not in the memory of the PSP that a state has: it stays.
+  function __PPGeDoState(p) {
+    var s
+    var atlasPtr
+    var count
+    var i
+    s = p.Section("PPGeDraw", 4, 1)
+    if (!s) {
+      return
+    }
+    // In old states the atlas was in the memory of the kernel.
+    atlasPtr = Do_u32(p, 0)
+    Do_s32(p, 0)
+    Do_s32(p, 0)
+    ppge_palette = Do_u32(p, ppge_palette)
+    if (p.mode === MODE_READ && atlasPtr) {
+      kernelMemory.Free(atlasPtr)
+    }
+    if (s >= 4) {
+      Do_u64(p, 0)
+    }
+    ppge_savedContextPtr = Do_u32(p, ppge_savedContextPtr)
+    Do_u32(p, ppge_savedContextSize)
+    ppge_listArgs = s >= 2 ? Do_u32(p, ppge_listArgs) : 0
+    if (s >= 3) {
+      ppge_doTextImages(p)
+    } else {
+      ppge_textDrawerImages = {}
+    }
+    ppge_dlPtr = Do_u32(p, ppge_dlPtr)
+    ppge_dlWritePtr = Do_u32(p, ppge_dlWritePtr)
+    Do_u32(p, ppge_dlSize)
+    ppge_dataPtr = Do_u32(p, ppge_dataPtr)
+    ppge_dataWritePtr = Do_u32(p, ppge_dataWritePtr)
+    Do_u32(p, ppge_dataSize)
+    ppge_vertexStart = Do_u32(p, ppge_vertexStart)
+    ppge_vertexCount = Do_s32(p, ppge_vertexCount)
+    // char_lines and its metrics: only in use while a text is drawn.
+    // JS: always empty here; its elements have pointers of the host.
+    count = Do_u32(p, 0)
+    for (i = 0; i < count && p.mode === MODE_READ; i++) {
+      p.Take(Do_u32(p, 0) * 16)
+    }
+    DoPadding(p, 24)
+    if (p.mode === MODE_READ && !ppge_atlasReady) {
+      // A display list of the state may draw with it before the next PPGeBegin.
+      ppge_MakeAtlas()
+    }
+    p.EndSection()
+  }
+
   function PPGeBegin() {
     if (!ppge_dlPtr) {
       return
@@ -59147,6 +64792,9 @@
 
     ppge_WriteCmd(GE_CMD_FINISH, 0)
     ppge_WriteCmd(GE_CMD_END, 0)
+
+    // Might've come from an old savestate.
+    __PPGeSetupListArgs()
 
     if (ppge_dataWritePtr > ppge_dataPtr) {
       // We actually drew something
@@ -59327,7 +64975,7 @@
       )
       ppge_textDrawerImages[key] = im
     }
-    im.lastUsedFrame = ppge_numFlips
+    im.lastUsedFrame = gpuStats.totals.numFlips
     return im
   }
 
@@ -59482,7 +65130,10 @@
   function ppge_DecimateTextImages(age) {
     var key
     for (key in ppge_textDrawerImages) {
-      if (ppge_numFlips - ppge_textDrawerImages[key].lastUsedFrame >= age) {
+      if (
+        gpuStats.totals.numFlips - ppge_textDrawerImages[key].lastUsedFrame >=
+        age
+      ) {
         if (ppge_textDrawerImages[key].ptr) {
           kernelMemory.Free(ppge_textDrawerImages[key].ptr)
         }
@@ -59674,6 +65325,33 @@
     this.height_ = 0
     this.lastFrame_ = 0
     this.loadFailed_ = false
+  }
+
+  // Without freeing its texture: the memory is not that of before.
+  PPGeImage.prototype.Forget = function () {
+    var i = PPGeImage_loadedTextures.indexOf(this)
+    this.texture_ = 0
+    this.loadFailed_ = false
+    if (i >= 0) {
+      PPGeImage_loadedTextures.splice(i, 1)
+    }
+  }
+
+  PPGeImage.prototype.DoState = function (p) {
+    var s
+    s = p.Section("PPGeImage", 2, 1)
+    if (!s) {
+      return
+    }
+    this.filename_ = Do_string(p, this.filename_)
+    this.png_ = Do_u32(p, this.png_)
+    this.size_ = Do_u64(p, this.size_)
+    this.texture_ = Do_u32(p, this.texture_)
+    this.width_ = Do_s32(p, this.width_)
+    this.height_ = Do_s32(p, this.height_)
+    this.lastFrame_ = Do_s32(p, this.lastFrame_)
+    this.loadFailed_ = s >= 2 && Do_bool(p, this.loadFailed_)
+    p.EndSection()
   }
 
   // Common/Data/Format/PNGLoad.cpp, and what it uses of libpng: any PNG to RGBA of
@@ -60092,7 +65770,7 @@
     Memory_MemcpyFrom(this.texture_, image.pixels)
     Memory_Memset(this.texture_ + dataSize, 0, texSize - dataSize)
 
-    this.lastFrame_ = ppge_numFlips
+    this.lastFrame_ = gpuStats.totals.numFlips
     PPGeImage_loadedTextures.push(this)
     return true
   }
@@ -60143,7 +65821,7 @@
     }
 
     if (this.texture_ !== 0) {
-      this.lastFrame_ = ppge_numFlips
+      this.lastFrame_ = gpuStats.totals.numFlips
       PPGeSetTexture(this.texture_, this.width_, this.height_)
     } else {
       PPGeDisableTexture()
@@ -60151,7 +65829,7 @@
   }
 
   function PPGeImage_Decimate(age) {
-    var tooOldFrame = ppge_numFlips - (age === undefined ? 30 : age)
+    var tooOldFrame = gpuStats.totals.numFlips - (age === undefined ? 30 : age)
     var i
     for (i = PPGeImage_loadedTextures.length - 1; i >= 0; i--) {
       if (PPGeImage_loadedTextures[i].lastFrame_ < tooOldFrame) {
@@ -60161,7 +65839,6 @@
   }
 
   function PPGeNotifyFrame() {
-    ppge_numFlips = ppge_numFlips + 1
     ppge_DecimateTextImages(97)
     PPGeImage_Decimate()
   }
@@ -60290,6 +65967,8 @@
 
   function PGF() {
     this.header = null
+    this.headerBytes = new Uint8Array(PGF_HEADER_SIZE)
+    this.rev3extra = new Int32Array(PGF_HEADER_REV3_SIZE >> 2)
     this.fontData = null
     this.fontDataSize = 0
     this.glyphs = []
@@ -60297,6 +65976,8 @@
     this.charmap = null
     this.charPointers = null
     this.firstGlyph = 0
+    // Set from old saved states, where shadowGlyphs is per glyph.
+    this.legacyShadows_ = false
     this.fixConverterMetrics_ = false
   }
 
@@ -60390,6 +66071,7 @@
     if (dataSize < PGF_HEADER_SIZE) {
       return false
     }
+    this.headerBytes.set(bytes.subarray(0, PGF_HEADER_SIZE))
     this.fixConverterMetrics_ = !!fixConverterMetrics && isJPCSPFont(h.fontName)
     if (h.revision === 3) {
       if (dataSize < PGF_HEADER_SIZE + PGF_HEADER_REV3_SIZE) {
@@ -60397,6 +66079,9 @@
       }
       len1 = words[word + 1] & 0xffff
       len2 = words[word + 3] & 0xffff
+      this.rev3extra.set(words.subarray(word, word + 5))
+      this.rev3extra[1] = len1
+      this.rev3extra[3] = len2
       word = word + (PGF_HEADER_REV3_SIZE >> 2)
     }
     if (
@@ -60450,7 +66135,9 @@
     // Pairs of shorts: start and count. The use of the second table is unknown.
     shorts = new Uint16Array(words.buffer)
     this.charmapCompressionTable1 = shorts.subarray(word * 2, (word + len1) * 2)
-    word = word + (len1 + len2)
+    word = word + len1
+    this.charmapCompressionTable2 = shorts.subarray(word * 2, (word + len2) * 2)
+    word = word + len2
 
     this.charmap = pgf_getTable(words, word, h.charMapBpe, h.charMapLength)
     word = word + (charMapSize >> 2)
@@ -60483,6 +66170,146 @@
       this.shadowGlyphs.push(shadowMap[i])
     }
     return true
+  }
+
+  var pgf_glyphFields = [
+    "w",
+    "h",
+    "left",
+    "top",
+    "flags",
+    "shadowFlags",
+    "shadowID",
+    "advanceH",
+    "advanceV",
+    "dimensionWidth",
+    "dimensionHeight",
+    "xAdjustH",
+    "xAdjustV",
+    "yAdjustH",
+    "yAdjustV",
+    "ptr",
+  ]
+
+  // A std::vector<int>. Returns the table.
+  function pgf_doInts(p, table) {
+    var length = Do_u32(p, table.length)
+    if (p.mode === MODE_READ && p.CheckRead(length * 4)) {
+      table = new Int32Array(length)
+    }
+    DoArray(p, table, length)
+    return table
+  }
+
+  // Two vectors, that are one table of pairs here.
+  function pgf_doPairs(p, pairs) {
+    var a = new Int32Array(pairs.length >> 1)
+    var b = new Int32Array(pairs.length >> 1)
+    var i
+    for (i = 0; i < a.length; i++) {
+      a[i] = pairs[i * 2]
+      b[i] = pairs[i * 2 + 1]
+    }
+    a = pgf_doInts(p, a)
+    b = pgf_doInts(p, b)
+    if (p.mode === MODE_READ) {
+      pairs = new Int32Array(a.length * 2)
+      for (i = 0; i < a.length; i++) {
+        pairs[i * 2] = a[i]
+        pairs[i * 2 + 1] = b[i]
+      }
+    }
+    return pairs
+  }
+
+  // JS: a state has all the glyphs, also those that nobody has asked for yet.
+  PGF.prototype.doGlyphs = function (p, shadows, version) {
+    var list = shadows ? this.shadowGlyphs : this.glyphs
+    var count = Do_u32(p, list.length)
+    var glyph
+    var i
+    var j
+    if (p.mode === MODE_READ) {
+      list = []
+      p.CheckRead(count * 64)
+    }
+    for (i = 0; i < count && p.mode !== MODE_NOOP; i++) {
+      if (p.mode === MODE_READ) {
+        glyph = pgf_newGlyph()
+      } else {
+        glyph = shadows ? this.shadowAt(i) : this.glyphAt(i)
+      }
+      if (version === 1) {
+        DoPadding(p, 8) // x and y
+      }
+      for (j = 0; j < pgf_glyphFields.length; j++) {
+        if (version === 1 && pgf_glyphFields[j] === "shadowFlags") {
+          glyph.shadowFlags = 0 // it was not read then
+          continue
+        }
+        glyph[pgf_glyphFields[j]] = Do_s32(p, glyph[pgf_glyphFields[j]])
+      }
+      list[i] = glyph
+    }
+    return list
+  }
+
+  PGF.prototype.DoState = function (p) {
+    var s
+    var bytes = new Uint8Array(PGF_HEADER_SIZE)
+    var size
+    var words
+    s = p.Section("PGF", 3, 1)
+    if (!s) {
+      return
+    }
+    DoVoid(p, this.headerBytes, PGF_HEADER_SIZE)
+    if (p.mode === MODE_READ) {
+      bytes.set(this.headerBytes)
+      this.header = pgf_readHeader(bytes, new Int32Array(bytes.buffer))
+    }
+    DoArray(p, this.rev3extra, 5)
+    size = Do_u32(p, this.fontDataSize)
+    if (p.mode === MODE_READ) {
+      if (!p.CheckRead(size)) {
+        return
+      }
+      words = ((size + 3) >> 2) + (PGF_FONT_DATA_PADDING >> 2)
+      this.fontData = new Int32Array(words)
+      this.fontDataSize = size
+      this.charPointers = new Int32Array(0)
+      this.fixConverterMetrics_ = false
+    }
+    if (size) {
+      DoVoid(
+        p,
+        new Uint8Array(this.fontData.buffer, this.fontData.byteOffset, size),
+        size
+      )
+    }
+    Do_string(p, utf8Decode(this.headerBytes, 53, 53 + this.header.fontName.length))
+    this.dimensionTable = pgf_doPairs(p, this.dimensionTable || [])
+    this.xAdjustTable = pgf_doPairs(p, this.xAdjustTable || [])
+    this.yAdjustTable = pgf_doPairs(p, this.yAdjustTable || [])
+    this.advanceTable = pgf_doPairs(p, this.advanceTable || [])
+    this.charmapCompressionTable1 = pgf_doPairs(
+      p,
+      this.charmapCompressionTable1 || []
+    )
+    this.charmapCompressionTable2 = pgf_doPairs(
+      p,
+      this.charmapCompressionTable2 || []
+    )
+    // charmap_compr: nothing uses it.
+    pgf_doInts(p, new Int32Array(this.header.revision === 3 ? 28 : 4))
+    this.charmap = pgf_doInts(p, this.charmap || new Int32Array(0))
+    this.glyphs = this.doGlyphs(p, false, s)
+    this.shadowGlyphs = this.doGlyphs(p, true, s)
+    this.firstGlyph = Do_s32(p, this.firstGlyph)
+    // shadowGlyphs is per glyph here, and the shadow map it would take to redo it isn't
+    // saved.
+    this.legacyShadows_ = s >= 3 ? Do_bool(p, this.legacyShadows_) : true
+    p.EndSection()
   }
 
   PGF.prototype.validPointer = function (index) {
@@ -60738,6 +66565,9 @@
     glyph = this.glyphAt(index)
     if (glyphType === FONT_PGF_CHARGLYPH) {
       return glyph
+    }
+    if (this.legacyShadows_) {
+      return index < this.shadowGlyphs.length ? this.shadowAt(index) : null
     }
     // The metrics of the character, with the bitmap of the shadow for its ID.
     // A shadow that is missing leaves a 0x0 bitmap.
@@ -61373,11 +67203,37 @@
     Memory_Write_U32(s.fontExpire, addr + 164)
   }
 
-  // data is a Uint8Array; entry, one of fontRegistry, for the internal fonts.
+  function font_doStyle(p, s) {
+    s.fontH = Do_float(p, s.fontH)
+    s.fontV = Do_float(p, s.fontV)
+    s.fontHRes = Do_float(p, s.fontHRes)
+    s.fontVRes = Do_float(p, s.fontVRes)
+    s.fontWeight = Do_float(p, s.fontWeight)
+    s.fontFamily = Do_u16(p, s.fontFamily)
+    s.fontStyle = Do_u16(p, s.fontStyle)
+    s.fontStyleSub = Do_u16(p, s.fontStyleSub)
+    s.fontLanguage = Do_u16(p, s.fontLanguage)
+    s.fontRegion = Do_u16(p, s.fontRegion)
+    s.fontCountry = Do_u16(p, s.fontCountry)
+    s.fontName = Do_cstring(p, s.fontName, 64)
+    s.fontFileName = Do_cstring(p, s.fontFileName, 64)
+    s.fontAttributes = Do_u32(p, s.fontAttributes)
+    s.fontExpire = Do_u32(p, s.fontExpire)
+  }
+
+  // data is a Uint8Array, null for one that comes from a saved state; entry, one of
+  // fontRegistry, for the internal fonts.
   function Font(data, entry) {
     var s = font_newStyle()
     var h
     this.pgf_ = new PGF()
+    this.style_ = s
+    this.dataSize_ = 0
+    this.stingySize_ = 0
+    if (!data) {
+      this.valid_ = false
+      return
+    }
     this.valid_ = this.pgf_.ReadPtr(data, !!entry)
     if (entry) {
       s.fontH = entry[0] / 64
@@ -61399,9 +67255,19 @@
       s.fontHRes = h.hResolution / 64
       s.fontVRes = h.vResolution / 64
       this.dataSize_ = data.length
-      this.stingySize_ = 0
     }
-    this.style_ = s
+  }
+
+  Font.prototype.DoState = function (p) {
+    var s
+    s = p.Section("Font", 2, 1)
+    if (!s) {
+      return
+    }
+    this.pgf_.DoState(p)
+    font_doStyle(p, this.style_)
+    this.valid_ = s >= 2 ? Do_bool(p, this.valid_) : true
+    p.EndSection()
   }
 
   function LoadedFont(font, mode, fontLibID, handle) {
@@ -61418,6 +67284,61 @@
 
   LoadedFont.prototype.GetFontLib = function () {
     return fontLibList[this.fontLibID_]
+  }
+
+  LoadedFont.prototype.DoState = function (p) {
+    var s
+    var count
+    var index
+    var userMode
+    s = p.Section("LoadedFont", 3, 1)
+    if (!s) {
+      return
+    }
+    count = Do_s32(p, internalFonts.length)
+    // It's okay if it was zero and we've now loaded them.
+    if (count !== internalFonts.length && count !== 0) {
+      ERROR_LOG(
+        "sceFont",
+        "The state has another number of internal fonts: %d, and not %d",
+        count,
+        internalFonts.length
+      )
+      p.SetError()
+      return
+    }
+    this.fontLibID_ = Do_s32(p, this.fontLibID_)
+    index = Do_s32(p, internalFonts.indexOf(this.font_))
+    if (index === -1) {
+      if (p.mode === MODE_READ) {
+        this.font_ = new Font(null, null)
+      }
+      if (this.font_) {
+        this.font_.DoState(p)
+      }
+    } else if (p.mode === MODE_READ) {
+      if (index < 0 || index >= internalFonts.length) {
+        ERROR_LOG("sceFont", "The state has a bad internal font index")
+        p.SetError()
+        return
+      }
+      this.font_ = internalFonts[index]
+    }
+    this.handle_ = Do_u32(p, this.handle_)
+    this.open_ = s >= 2 ? Do_bool(p, this.open_) : this.fontLibID_ !== -1
+    if (s >= 3) {
+      this.mode_ = Do_s32(p, this.mode_)
+    } else if (p.mode === MODE_READ) {
+      this.mode_ = index === -1 ? FONT_OPEN_USERBUFFER : FONT_OPEN_INTERNAL_FULL
+    }
+    userMode =
+      this.mode_ === FONT_OPEN_USERBUFFER ||
+      this.mode_ === FONT_OPEN_USERFILE_FULL ||
+      this.mode_ === FONT_OPEN_USERFILE_HANDLERS
+    if (p.mode === MODE_READ && userMode !== (index === -1)) {
+      this.mode_ = index === -1 ? FONT_OPEN_USERBUFFER : FONT_OPEN_INTERNAL_FULL
+    }
+    p.EndSection()
   }
 
   // Closed fonts are kept: some queries are allowed on them.
@@ -61455,10 +67376,31 @@
   }
 
   // What runs after the callbacks of the game (hleEnqueueCall): they leave
-  // their result in v0.
-  function PostAllocCallback(fontLibID, errorCodePtr) {
-    this.fontLibID_ = fontLibID
-    this.errorCodePtr_ = errorCodePtr
+  // their result in v0. The numbers of their types, for the saved states:
+  var actionPostAllocCallback = -1
+  var actionPostOpenCallback = -1
+  var actionPostOpenAllocCallback = -1
+  var actionPostCharInfoAllocCallback = -1
+  var actionPostCharInfoFreeCallback = -1
+
+  function PostAllocCallback() {
+    this.fontLibID_ = -1
+    this.errorCodePtr_ = 0
+  }
+
+  PostAllocCallback.Create = function () {
+    return new PostAllocCallback()
+  }
+
+  PostAllocCallback.prototype.DoState = function (p) {
+    var s
+    s = p.Section("PostAllocCallback", 2, 1)
+    if (!s) {
+      return
+    }
+    this.fontLibID_ = Do_s32(p, this.fontLibID_)
+    this.errorCodePtr_ = s >= 2 ? Do_u32(p, this.errorCodePtr_) : 0
+    p.EndSection()
   }
 
   PostAllocCallback.prototype.run = function (call) {
@@ -61477,9 +67419,45 @@
     }
   }
 
-  function PostOpenAllocCallback(fontLibID, fontIndex) {
-    this.fontLibID_ = fontLibID
-    this.fontIndex_ = fontIndex
+  // PPSSPP does not use this one either, but it has a type.
+  function PostOpenCallback() {
+    this.fontLibID_ = -1
+  }
+
+  PostOpenCallback.Create = function () {
+    return new PostOpenCallback()
+  }
+
+  PostOpenCallback.prototype.DoState = function (p) {
+    if (!p.Section("PostOpenCallback", 1)) {
+      return
+    }
+    this.fontLibID_ = Do_s32(p, this.fontLibID_)
+    p.EndSection()
+  }
+
+  PostOpenCallback.prototype.run = function () {
+    fontLibList[this.fontLibID_].fileFontHandle_ = R[MIPS_REG_V0]
+  }
+
+  function PostOpenAllocCallback() {
+    this.fontLibID_ = -1
+    this.fontHandle_ = 0
+    this.fontIndex_ = -1
+  }
+
+  PostOpenAllocCallback.Create = function () {
+    return new PostOpenAllocCallback()
+  }
+
+  PostOpenAllocCallback.prototype.DoState = function (p) {
+    if (!p.Section("PostOpenAllocCallback", 1)) {
+      return
+    }
+    this.fontLibID_ = Do_s32(p, this.fontLibID_)
+    this.fontHandle_ = Do_u32(p, this.fontHandle_)
+    this.fontIndex_ = Do_s32(p, this.fontIndex_)
+    p.EndSection()
   }
 
   PostOpenAllocCallback.prototype.run = function () {
@@ -61489,8 +67467,20 @@
     }
   }
 
-  function PostCharInfoAllocCallback(fontLibID) {
-    this.fontLibID_ = fontLibID
+  function PostCharInfoAllocCallback() {
+    this.fontLibID_ = -1
+  }
+
+  PostCharInfoAllocCallback.Create = function () {
+    return new PostCharInfoAllocCallback()
+  }
+
+  PostCharInfoAllocCallback.prototype.DoState = function (p) {
+    if (!p.Section("PostCharInfoAllocCallback", 1)) {
+      return
+    }
+    this.fontLibID_ = Do_s32(p, this.fontLibID_)
+    p.EndSection()
   }
 
   PostCharInfoAllocCallback.prototype.run = function (call) {
@@ -61502,18 +67492,28 @@
     }
   }
 
-  function PostCharInfoFreeCallback(fontLibID, charInfo) {
-    this.fontLibID_ = fontLibID
-    this.charInfo_ = charInfo
+  function PostCharInfoFreeCallback() {
+    this.fontLibID_ = -1
+    this.charInfo_ = 0
+  }
+
+  PostCharInfoFreeCallback.Create = function () {
+    return new PostCharInfoFreeCallback()
+  }
+
+  PostCharInfoFreeCallback.prototype.DoState = function (p) {
+    if (!p.Section("PostCharInfoFreeCallback", 1)) {
+      return
+    }
+    this.fontLibID_ = Do_s32(p, this.fontLibID_)
+    this.charInfo_ = Do_u32(p, this.charInfo_)
+    p.EndSection()
   }
 
   PostCharInfoFreeCallback.prototype.run = function () {
     var fontLib = fontLibList[this.fontLibID_]
     fontLib.charInfoBitmapAddress_ = 0
-    fontLib.callAlloc(
-      font_bitmapSize(this.charInfo_),
-      new PostCharInfoAllocCallback(this.fontLibID_)
-    )
+    fontLib.allocCharInfoBitmap(this.charInfo_)
   }
 
   function font_bitmapSize(charInfoPtr) {
@@ -61521,16 +67521,12 @@
   }
 
   // A "fontLib" is a container of loaded fonts, internal or of the game.
-  function FontLib(paramPtr, errorCodePtr) {
-    var numFonts
+  function FontLib(id) {
     var i
-    this.id_ = fontLibList.length
+    this.id_ = id
     this.params_ = []
     for (i = 0; i < SIZEOF_FontNewLibParams / 4; i++) {
-      this.params_.push(Memory_Read_U32(paramPtr + i * 4))
-    }
-    if (this.params_[1] >>> 0 > 9) {
-      this.params_[1] = 9
+      this.params_.push(0)
     }
     this.fonts_ = []
     this.fontRefCount_ = []
@@ -61540,13 +67536,74 @@
     this.handle_ = -1
     this.altCharCode_ = 0x5f
     this.charInfoBitmapAddress_ = 0
+    this.fileFontHandle_ = -1
     this.nfl_ = 0
-    // Technically, this should be four separate allocations.
+  }
+
+  FontLib.prototype.Init = function (paramPtr, errorCodePtr) {
+    var action = __KernelCreateAction(actionPostAllocCallback)
+    var numFonts
+    var i
+    for (i = 0; i < SIZEOF_FontNewLibParams / 4; i++) {
+      this.params_[i] = Memory_Read_U32(paramPtr + i * 4)
+    }
+    if (this.params_[1] >>> 0 > 9) {
+      this.params_[1] = 9
+    }
     numFonts = this.params_[1]
+    action.fontLibID_ = this.id_
+    action.errorCodePtr_ = errorCodePtr
+    // Technically, this should be four separate allocations.
     this.callAlloc(
       0x4c + numFonts * 0x4c + numFonts * 0x230 + internalFonts.length * 0xa8,
-      new PostAllocCallback(this.id_, errorCodePtr)
+      action
     )
+  }
+
+  FontLib.prototype.DoState = function (p) {
+    var s
+    var numFonts
+    var i
+    s = p.Section("FontLib", 3, 1)
+    if (!s) {
+      return
+    }
+    DoVector(p, this.fonts_, Do_u32)
+    DoVector(p, this.fontRefCount_, Do_u32)
+    for (i = 0; i < this.params_.length; i++) {
+      this.params_[i] = Do_u32(p, this.params_[i])
+    }
+    this.fontHRes_ = Do_float(p, this.fontHRes_)
+    this.fontVRes_ = Do_float(p, this.fontVRes_)
+    this.fileFontHandle_ = Do_s32(p, this.fileFontHandle_)
+    this.handle_ = Do_s32(p, this.handle_)
+    this.altCharCode_ = Do_s32(p, this.altCharCode_)
+    this.nfl_ = s >= 2 ? Do_u32(p, this.nfl_) : 0
+    if (s >= 3) {
+      DoVector(p, this.openAllocatedAddresses_, Do_u32)
+      this.charInfoBitmapAddress_ = Do_u32(p, this.charInfoBitmapAddress_)
+    } else if (p.mode === MODE_READ) {
+      this.openAllocatedAddresses_ = []
+      for (i = 0; i < this.fonts_.length; i++) {
+        this.openAllocatedAddresses_[i] = 0
+      }
+      this.charInfoBitmapAddress_ = 0
+    }
+    // The three lists are empty until AllocDone() and after Done().
+    numFonts = this.params_[1]
+    if (
+      p.mode === MODE_READ &&
+      (this.fonts_.length ||
+        this.fontRefCount_.length ||
+        this.openAllocatedAddresses_.length) &&
+      (this.fonts_.length !== numFonts ||
+        this.fontRefCount_.length !== numFonts ||
+        this.openAllocatedAddresses_.length !== numFonts)
+    ) {
+      ERROR_LOG("sceFont", "FontLib: font counts in the state don't match")
+      p.SetError()
+    }
+    p.EndSection()
   }
 
   FontLib.prototype.callAlloc = function (size, action) {
@@ -61555,6 +67612,12 @@
 
   FontLib.prototype.callFree = function (addr, action) {
     hleEnqueueCall(this.params_[4], [this.params_[0], addr], action)
+  }
+
+  FontLib.prototype.allocCharInfoBitmap = function (charInfoPtr) {
+    var action = __KernelCreateAction(actionPostCharInfoAllocCallback)
+    action.fontLibID_ = this.id_
+    this.callAlloc(font_bitmapSize(charInfoPtr), action)
   }
 
   FontLib.prototype.Done = function () {
@@ -61632,6 +67695,7 @@
     var index = this.FindExistingIndex(font)
     var loadedFont
     var allocSize
+    var action
     if (index < 0) {
       index = this.FindFreeIndex()
     }
@@ -61663,7 +67727,11 @@
     } else if (mode === FONT_OPEN_INTERNAL_FULL) {
       allocSize = allocSize + loadedFont.font_.dataSize_
     }
-    this.callAlloc(allocSize, new PostOpenAllocCallback(this.id_, index))
+    action = __KernelCreateAction(actionPostOpenAllocCallback)
+    action.fontLibID_ = this.id_
+    action.fontHandle_ = loadedFont.handle_
+    action.fontIndex_ = index
+    this.callAlloc(allocSize, action)
     return loadedFont
   }
 
@@ -61793,6 +67861,77 @@
 
   function __FontInit() {
     __FontShutdown()
+    actionPostAllocCallback = __KernelRegisterActionType(PostAllocCallback.Create)
+    actionPostOpenCallback = __KernelRegisterActionType(PostOpenCallback.Create)
+    actionPostOpenAllocCallback = __KernelRegisterActionType(
+      PostOpenAllocCallback.Create
+    )
+    actionPostCharInfoAllocCallback = __KernelRegisterActionType(
+      PostCharInfoAllocCallback.Create
+    )
+    actionPostCharInfoFreeCallback = __KernelRegisterActionType(
+      PostCharInfoFreeCallback.Create
+    )
+  }
+
+  function font_doAction(p, type, creator) {
+    type = Do_s32(p, type)
+    if (p.mode !== MODE_NOOP) {
+      __KernelRestoreActionType(type, creator)
+    }
+    return type
+  }
+
+  function __FontDoState(p) {
+    var s
+    s = p.Section("sceFont", 3, 2)
+    if (!s) {
+      return
+    }
+    // If we loaded internal fonts, we need to load them when loading the state.
+    if (
+      (s >= 3 ? Do_bool(p, internalFonts.length !== 0) : true) &&
+      p.mode === MODE_READ
+    ) {
+      __LoadInternalFonts()
+    }
+    DoVector(p, fontLibList, function (q, x) {
+      var fontLib = x || new FontLib(fontLibList.length)
+      fontLib.DoState(q)
+      return fontLib
+    })
+    DoMap(p, fontLibMap, Do_u32, Do_s32)
+    DoMap(p, fontMap, Do_u32, function (q, x) {
+      var font = x || new LoadedFont(null, FONT_OPEN_INTERNAL_STINGY, -1, 0)
+      font.DoState(q)
+      return font
+    })
+    actionPostAllocCallback = font_doAction(
+      p,
+      actionPostAllocCallback,
+      PostAllocCallback.Create
+    )
+    actionPostOpenCallback = font_doAction(
+      p,
+      actionPostOpenCallback,
+      PostOpenCallback.Create
+    )
+    actionPostOpenAllocCallback = font_doAction(
+      p,
+      actionPostOpenAllocCallback,
+      PostOpenAllocCallback.Create
+    )
+    actionPostCharInfoAllocCallback = font_doAction(
+      p,
+      actionPostCharInfoAllocCallback,
+      PostCharInfoAllocCallback.Create
+    )
+    actionPostCharInfoFreeCallback = font_doAction(
+      p,
+      actionPostCharInfoFreeCallback,
+      PostCharInfoFreeCallback.Create
+    )
+    p.EndSection()
   }
 
   function __FontShutdown() {
@@ -61821,7 +67960,8 @@
       return 0
     }
     Memory_Write_U32(0, errorCodePtr)
-    newLib = new FontLib(paramPtr, errorCodePtr)
+    newLib = new FontLib(fontLibList.length)
+    newLib.Init(paramPtr, errorCodePtr)
     fontLibList.push(newLib)
     // The game never sees this value: PostAllocCallback puts the handle.
     return hleDelayResult(newLib.handle_, "new fontlib", 30000)
@@ -62160,6 +68300,7 @@
   }
 
   function sceFontGetCharInfo(fontHandle, charCode, charInfoPtr) {
+    var action
     var font
     var fontLib
     var glyph
@@ -62177,15 +68318,12 @@
     if (glyph && (glyph.advanceH !== 0 || glyph.advanceV !== 0)) {
       fontLib = font.GetFontLib()
       if (fontLib.charInfoBitmapAddress_ !== 0) {
-        fontLib.callFree(
-          fontLib.charInfoBitmapAddress_,
-          new PostCharInfoFreeCallback(font.fontLibID_, charInfoPtr)
-        )
+        action = __KernelCreateAction(actionPostCharInfoFreeCallback)
+        action.fontLibID_ = font.fontLibID_
+        action.charInfo_ = charInfoPtr
+        fontLib.callFree(fontLib.charInfoBitmapAddress_, action)
       } else {
-        fontLib.callAlloc(
-          font_bitmapSize(charInfoPtr),
-          new PostCharInfoAllocCallback(font.fontLibID_)
-        )
+        fontLib.allocCharInfoBitmap(charInfoPtr)
       }
     }
     return 0
@@ -62686,7 +68824,13 @@
 
   var display_enterVblankEvent = -1
   var display_leaveVblankEvent = -1
+  // Threads whose vblank wait is over, released a little after the vblank. Only from
+  // a state saved with some pending: now the interrupt releases them.
+  var display_vblankWakeEvent = -1
+  var display_vblankWakePending = []
   var display_afterFlipEvent = -1
+  // JS: embed.js keeps the pace, so there is never lag sync.
+  var display_lagSyncEvent = -1
 
   var display_numSkippedFrames = 0
   var display_hasSetMode = false
@@ -62727,7 +68871,6 @@
   var display_isVblank = false
 
   // Frames per second, for the tools: vblanks, flips and pictures shown.
-  var display_numFlips = 0
   var display_actualFlips = 0
   var display_lastFpsTime = 0
   var display_lastFpsFrame = 0
@@ -62753,9 +68896,10 @@
       display_fps.actualFps = display_actualFlips - display_lastActualFlips
       display_fps.vps = frames / (now - display_lastFpsTime)
       display_fps.fps =
-        (DISPLAY_FRAMERATE * (display_numFlips - display_lastNumFlips)) / frames
+        (DISPLAY_FRAMERATE * (gpuStats.totals.numFlips - display_lastNumFlips)) /
+        frames
       display_lastFpsFrame = display_numVBlanks
-      display_lastNumFlips = display_numFlips
+      display_lastNumFlips = gpuStats.totals.numFlips
       display_lastActualFlips = display_actualFlips
       display_lastFpsTime = now
     }
@@ -62830,7 +68974,6 @@
     display_isVblank = false
     display_vCount = 0
     display_hCountBase = 0
-    display_numFlips = 0
     display_actualFlips = 0
     display_lastFpsTime = 0
     display_lastFpsFrame = 0
@@ -62891,7 +69034,10 @@
       "LeaveVBlank",
       hleLeaveVblank
     )
+    display_vblankWakeEvent = CoreTiming_RegisterEvent("VBlankWake", hleVblankWake)
+    display_vblankWakePending = []
     display_afterFlipEvent = CoreTiming_RegisterEvent("AfterFlip", hleAfterFlip)
+    display_lagSyncEvent = CoreTiming_RegisterEvent("LagSync", hleLagSync)
     CoreTiming_ScheduleEvent(
       msToCycles(DISPLAY_FRAME_MS - DISPLAY_VBLANK_MS),
       display_enterVblankEvent,
@@ -62904,9 +69050,154 @@
     )
   }
 
+  function DisplayHWDoState(p, hleCompatV2) {
+    display_frameStartTicks = Do_u64(p, display_frameStartTicks)
+    display_vCount = Do_s32(p, display_vCount)
+    display_hCountBase = hleCompatV2
+      ? Do_double(p, display_hCountBase) >>> 0
+      : Do_u32(p, display_hCountBase)
+    display_isVblank = Do_s32(p, display_isVblank ? 1 : 0) !== 0
+  }
+
+  // FrameBufferState, and SanitizeLoadedFramebuf: the stride can be anything.
+  function display_doFramebuf(p, fb) {
+    var topaddr = Do_u32(p, fb.topaddr)
+    var fmt = Do_s32(p, fb.fmt)
+    var stride = Do_s32(p, fb.stride)
+    if (
+      p.mode === MODE_READ &&
+      ((topaddr !== 0 &&
+        !Memory_IsRAMAddress(topaddr) &&
+        !Memory_IsVRAMAddress(topaddr)) ||
+        fmt < GE_FORMAT_565 ||
+        fmt > GE_FORMAT_8888)
+    ) {
+      ERROR_LOG("SaveState", "Bad framebuffer: %08x, format %d", topaddr, fmt)
+      topaddr = 0
+      fmt = GE_FORMAT_8888
+    }
+    return { topaddr: topaddr, fmt: fmt, stride: stride }
+  }
+
+  function display_doWait(p, x) {
+    var wait = x || { threadID: 0, vcountUnblock: 1 }
+    if (p.Section("WaitVBlankInfo", 1)) {
+      wait.threadID = Do_s32(p, wait.threadID)
+      wait.vcountUnblock = Do_s32(p, wait.vcountUnblock)
+      p.EndSection()
+    }
+    return wait
+  }
+
+  function __DisplayDoState(p) {
+    var s
+    var lagSyncScheduled
+    s = p.Section("sceDisplay", 8, 2)
+    if (!s) {
+      return
+    }
+    if (p.mode === MODE_READ) {
+      display_setVblankHandlerCosts(0)
+    }
+    display_framebuf = display_doFramebuf(p, display_framebuf)
+    display_latched = display_doFramebuf(p, display_latched)
+    display_isLatched = Do_bool(p, display_isLatched)
+    DisplayHWDoState(p, s <= 2)
+    display_hasSetMode = Do_bool(p, display_hasSetMode)
+    display_mode = Do_s32(p, display_mode)
+    display_resumeMode = Do_s32(p, display_resumeMode)
+    display_holdMode = Do_s32(p, display_holdMode)
+    if (s >= 4) {
+      display_brightnessLevel = Do_s32(p, display_brightnessLevel)
+    }
+    display_width = Do_s32(p, display_width)
+    display_height = Do_s32(p, display_height)
+    DoVector(p, display_waitingThreads, display_doWait)
+    DoMap(p, display_pausedWaits, Do_s32, Do_s32)
+
+    display_enterVblankEvent = Do_s32(p, display_enterVblankEvent)
+    display_enterVblankEvent = CoreTiming_RestoreRegisterEvent(
+      display_enterVblankEvent,
+      "EnterVBlank",
+      hleEnterVblank
+    )
+    display_leaveVblankEvent = Do_s32(p, display_leaveVblankEvent)
+    display_leaveVblankEvent = CoreTiming_RestoreRegisterEvent(
+      display_leaveVblankEvent,
+      "LeaveVBlank",
+      hleLeaveVblank
+    )
+    display_afterFlipEvent = Do_s32(p, display_afterFlipEvent)
+    display_afterFlipEvent = CoreTiming_RestoreRegisterEvent(
+      display_afterFlipEvent,
+      "AfterFlip",
+      hleAfterFlip
+    )
+    if (s >= 8) {
+      display_vblankWakeEvent = Do_s32(p, display_vblankWakeEvent)
+      DoVector(p, display_vblankWakePending, Do_s32)
+    } else {
+      display_vblankWakeEvent = -1
+      display_vblankWakePending.length = 0
+    }
+    display_vblankWakeEvent = CoreTiming_RestoreRegisterEvent(
+      display_vblankWakeEvent,
+      "VBlankWake",
+      hleVblankWake
+    )
+    display_lagSyncEvent = s >= 5 ? Do_s32(p, display_lagSyncEvent) : -1
+    lagSyncScheduled = s >= 5 && Do_bool(p, false)
+    display_lagSyncEvent = CoreTiming_RestoreRegisterEvent(
+      display_lagSyncEvent,
+      "LagSync",
+      hleLagSync
+    )
+    if (p.mode === MODE_READ && lagSyncScheduled) {
+      CoreTiming_UnscheduleEvent(display_lagSyncEvent, 0)
+    }
+
+    DoArray(p, gstate, 256)
+    DoArray(p, gstate_matrices, 148)
+    gstate_c_DoState(p)
+
+    if (s < 6) {
+      DoPadding(p, 120) // GPUStatistics_v0
+    }
+    if (s >= 7) {
+      display_lastFlipCycles = Do_u64(p, display_lastFlipCycles)
+      display_nextFlipCycles = Do_u64(p, display_nextFlipCycles)
+    } else {
+      display_lastFlipCycles = CoreTiming_GetTicks()
+      display_nextFlipCycles = display_lastFlipCycles
+    }
+    if (p.mode === MODE_READ) {
+      // Not saved. Start counting again rather than carry over the session before
+      // the load.
+      display_lastFlipsTooFrequent = 0
+      display_lastVblankTicks = 0
+      display_pacedFrameDoneTicks = 0
+      display_flippedSincePacedFrame = false
+      // JS: a flip that the page has not shown was of that session too.
+      display_present = false
+    }
+
+    gpu_DoState(p)
+
+    if (p.mode === MODE_READ) {
+      gpu_ReapplyGfxState()
+      gpu_SetDisplayFramebuffer(
+        display_framebuf.topaddr,
+        display_framebuf.stride,
+        display_framebuf.fmt
+      )
+    }
+    p.EndSection()
+  }
+
   function __DisplayShutdown() {
     display_waitingThreads = []
     display_pausedWaits = {}
+    display_vblankWakePending = []
   }
 
   function __DisplayVblankBeginCallback(threadID, prevCallbackId) {
@@ -62951,7 +69242,6 @@
   }
 
   // The time passed while the emulation stood still is not lag.
-  // eslint-disable-next-line no-unused-vars
   function __DisplaySetWasPaused() {
     display_wasPaused = true
   }
@@ -63088,7 +69378,7 @@
       }
     }
     if (fbDirty) {
-      display_numFlips = display_numFlips + 1
+      gpuStats.totals.numFlips = gpuStats.totals.numFlips + 1
     }
 
     skipFrame = display_doFrameTiming()
@@ -63122,6 +69412,26 @@
     display_present = false
     return present
   }
+
+  function hleVblankWake() {
+    var woke = false
+    var i
+    var threadID
+    for (i = 0; i < display_vblankWakePending.length; i++) {
+      threadID = display_vblankWakePending[i]
+      // Only wake it if it wasn't already released by someone else.
+      if (__KernelGetWaitID(threadID, WAITTYPE_VBLANK) === 1) {
+        __KernelResumeThreadFromWait(threadID, __KernelGetWaitValue(threadID))
+        woke = true
+      }
+    }
+    display_vblankWakePending = []
+    if (woke) {
+      __KernelReSchedule("vblank waiters released")
+    }
+  }
+
+  function hleLagSync() {}
 
   function hleLeaveVblank(vbCount, cyclesLate) {
     display_flippedThisFrame = false
@@ -63682,6 +69992,68 @@
     this.clear()
   }
 
+  // The old format, from when the emulator copied each buffer into a ring of samples. There
+  // is no way to turn that back into a buffer and a position, so that sound is dropped.
+  AudioChannel.prototype.DoOldState = function (p, version) {
+    var waiting = []
+    var i
+    DoVector(p, waiting, function (q, x) {
+      var threadID = Do_s32(q, x)
+      Do_s32(q, 0) // numSamples
+      return threadID
+    })
+    if (version >= 2) {
+      defaultRoutingMode = Do_s32(p, defaultRoutingMode)
+      defaultRoutingVolMode = Do_s32(p, defaultRoutingVolMode)
+    }
+    DoOldQueue(p, 32768 * 8, version >= 3)
+    if (p.mode !== MODE_READ) {
+      return
+    }
+    this.sampleAddress = 0
+    this.remainingSamples = 0
+    this.waitingThread = 0
+    this.waitingAddress = 0
+    this.waitingLeftVolume = 0
+    this.waitingRightVolume = 0
+    // Nothing is going to wake the threads that wait now, so hand them their buffer back.
+    for (i = 0; i < waiting.length; i++) {
+      if (__KernelGetWaitIDNoError(waiting[i], WAITTYPE_AUDIOCHANNEL) !== 0) {
+        __KernelResumeThreadFromWait(waiting[i], this.sampleCount)
+      }
+    }
+  }
+
+  AudioChannel.prototype.DoState = function (p) {
+    var s
+    s = p.Section("AudioChannel", 4, 1)
+    if (!s) {
+      return
+    }
+    this.reserved = Do_bool(p, this.reserved)
+    this.sampleAddress = Do_u32(p, this.sampleAddress)
+    this.sampleCount = Do_u32(p, this.sampleCount)
+    this.leftVolume = Do_u32(p, this.leftVolume)
+    this.rightVolume = Do_u32(p, this.rightVolume)
+    this.format = Do_u32(p, this.format)
+    this.prefetch.count = 0
+    if (s < 4) {
+      this.DoOldState(p, s)
+      p.EndSection()
+      return
+    }
+    this.remainingSamples = Do_u32(p, this.remainingSamples)
+    this.waitingThread = Do_s32(p, this.waitingThread)
+    // Versions of PPSSPP left -1 here for a while.
+    if (this.waitingThread < 0) {
+      this.waitingThread = 0
+    }
+    this.waitingAddress = Do_u32(p, this.waitingAddress)
+    this.waitingLeftVolume = Do_s32(p, this.waitingLeftVolume)
+    this.waitingRightVolume = Do_s32(p, this.waitingRightVolume)
+    p.EndSection()
+  }
+
   AudioChannel.prototype.clear = function () {
     this.reserved = false
     this.leftVolume = 0
@@ -63709,6 +70081,36 @@
     this.bufferSamples = new Int32Array(2)
     this.waitingThreads = []
     this.clear()
+  }
+
+  AudioSRCChannel.prototype.DoState = function (p) {
+    var i
+    if (!p.Section("AudioSRCChannel", 1)) {
+      return
+    }
+    this.reserved = Do_bool(p, this.reserved)
+    this.sampleCount = Do_u32(p, this.sampleCount)
+    this.leftVolume = Do_u32(p, this.leftVolume)
+    this.rightVolume = Do_u32(p, this.rightVolume)
+    this.format = Do_u32(p, this.format)
+    this.bufferCount = Do_s32(p, this.bufferCount)
+    if (this.bufferCount < 0 || this.bufferCount > 2) {
+      ERROR_LOG("sceAudio", "%d buffers on the SRC channel", this.bufferCount)
+      p.SetError()
+      return
+    }
+    for (i = 0; i < 2; i++) {
+      this.bufferAddress[i] = Do_u32(p, this.bufferAddress[i])
+      this.bufferSamples[i] = Do_u32(p, this.bufferSamples[i])
+    }
+    this.playedSamples = Do_u32(p, this.playedSamples)
+    this.frac = Do_u32(p, this.frac)
+    this.completion = Do_bool(p, this.completion)
+    DoVector(p, this.waitingThreads, function (q, x) {
+      return Do_s32(q, x)
+    })
+    this.prefetch.count = 0
+    p.EndSection()
   }
 
   AudioSRCChannel.prototype.clear = function () {
@@ -63817,6 +70219,83 @@
     audioInputInited = false
     fillArray(audio_mixBuffer, 0)
     WebAudio_Clear()
+  }
+
+  function __AudioDoState(p) {
+    var s
+    var expected
+    var old
+    var chanCount
+    var i
+    s = p.Section("sceAudio", 5, 1)
+    if (!s) {
+      return
+    }
+    eventAudioUpdate = Do_s32(p, eventAudioUpdate)
+    eventAudioUpdate = CoreTiming_RestoreRegisterEvent(
+      eventAudioUpdate,
+      "AudioUpdate",
+      hleAudioUpdate
+    )
+    eventHostAudioUpdate = Do_s32(p, eventHostAudioUpdate)
+    eventHostAudioUpdate = CoreTiming_RestoreRegisterEvent(
+      eventHostAudioUpdate,
+      "AudioUpdateHost",
+      hleHostAudioUpdate
+    )
+    mixFrequency = Do_s32(p, mixFrequency)
+    if (mixFrequency <= 0) {
+      mixFrequency = 44100
+    }
+    if (s >= 2) {
+      srcFrequency = Do_s32(p, srcFrequency)
+    } else {
+      // Assume that it was actually the SRC channel frequency.
+      srcFrequency = mixFrequency
+      mixFrequency = 44100
+    }
+    // What the mixer had, that is of no use any more.
+    if (s === 2) {
+      if (p.Section("resampler", 1)) {
+        p.EndSection()
+      }
+    } else if (s < 2) {
+      DoOldQueue(p, 512 * 16, false)
+    }
+    if (p.mode === MODE_READ) {
+      WebAudio_Cut()
+    }
+    // Before version 3 the SRC channel was a ninth one.
+    expected = PSP_AUDIO_CHANNEL_MAX + (s >= 3 ? 0 : 1)
+    chanCount = Do_s32(p, expected)
+    if (chanCount !== expected) {
+      ERROR_LOG("sceAudio", "Savestate failure: different number of audio channels.")
+      p.SetError()
+      return
+    }
+    for (i = 0; i < PSP_AUDIO_CHANNEL_MAX; i++) {
+      g_audioChans[i].DoState(p)
+    }
+    if (s >= 3) {
+      g_audioSRC.DoState(p)
+      __AudioRoutingDoState(p)
+    } else {
+      old = new AudioChannel()
+      old.DoState(p)
+      if (p.mode === MODE_READ) {
+        g_audioSRC.clear()
+        g_audioSRC.reserved = old.reserved
+        g_audioSRC.sampleCount = old.sampleCount
+        g_audioSRC.leftVolume = old.leftVolume
+        g_audioSRC.rightVolume = old.rightVolume
+        g_audioSRC.format = old.format
+      }
+    }
+    mixerDMABusy = s >= 4 && Do_bool(p, mixerDMABusy)
+    // A game that was already capturing had initialized it.
+    audioInputInited = s >= 5 ? Do_bool(p, audioInputInited) : true
+    __AudioCPUMHzChange()
+    p.EndSection()
   }
 
   function __AudioShutdown() {
@@ -64759,6 +71238,15 @@
     defaultRoutingVolMode = 0
   }
 
+  function __AudioRoutingDoState(p) {
+    if (!p.Section("sceAudioRouting", 1)) {
+      return
+    }
+    defaultRoutingMode = Do_s32(p, defaultRoutingMode)
+    defaultRoutingVolMode = Do_s32(p, defaultRoutingVolMode)
+    p.EndSection()
+  }
+
   // Also exported as sceAudioRouting.
   function sceAudioRoutingSetMode(mode) {
     var previousMode = defaultRoutingMode
@@ -64934,6 +71422,17 @@
   function __VaudioInit() {
     vaudioReserved = false
     vaudioMeParam = -1
+  }
+
+  function __VaudioDoState(p) {
+    var s
+    s = p.Section("sceVaudio", 2, 1)
+    if (!s) {
+      return
+    }
+    vaudioReserved = Do_bool(p, vaudioReserved)
+    vaudioMeParam = s >= 2 ? Do_s32(p, vaudioMeParam) : -1
+    p.EndSection()
   }
 
   function sceVaudioChReserve(sampleCount, freq, format) {
@@ -65269,6 +71768,30 @@
     webaudio_least = Infinity
     webaudio_leastEnd = 0
     webaudio_excess = 0
+  }
+
+  // For a state that is loaded, whose sound has nothing to do with this one: it also
+  // silences what is scheduled, and forgets the past that a jump back would repeat.
+  function WebAudio_Cut() {
+    var old = webaudio_gain
+    var now
+    fillArray(webaudio_ring, 0)
+    webaudio_write = 0
+    webaudio_read = 0
+    WebAudio_Clear()
+    if (!webaudio_ctx) {
+      return
+    }
+    now = webaudio_ctx.currentTime
+    old.gain.cancelScheduledValues(now)
+    old.gain.setTargetAtTime(0, now, 0.003)
+    webaudio_gain = webaudio_ctx.createGain()
+    webaudio_gain.gain.value = webaudio_enabled ? 1 : 0
+    webaudio_gain.connect(webaudio_ctx.destination)
+    window.setTimeout(function () {
+      old.disconnect()
+    }, 100)
+    webaudio_next = 0
   }
 
   // eslint-disable-next-line no-unused-vars
@@ -65734,6 +72257,55 @@
     this.read_ = this.read_ + (readp - origp)
   }
 
+  VagDecoder.prototype.DoState = function (p) {
+    var s
+    var i
+    var badSample
+    s = p.Section("VagDecoder", 2, 1)
+    if (!s) {
+      return
+    }
+    if (s >= 2) {
+      DoArray(p, this.samples, 28)
+    } else {
+      for (i = 0; i < 28; i++) {
+        this.samples[i] = Do_s32(p, this.samples[i])
+      }
+    }
+    this.curSample = Do_s32(p, this.curSample)
+    badSample = this.curSample < 0 || this.curSample > 28
+    if (badSample) {
+      WARN_LOG("SaveState", "Bad VAG sample position %d", this.curSample)
+      this.curSample = 28
+    }
+    this.data_ = Do_u32(p, this.data_)
+    this.read_ = Do_u32(p, this.read_)
+    this.curBlock_ = Do_s32(p, this.curBlock_)
+    this.loopStartBlock_ = Do_s32(p, this.loopStartBlock_)
+    this.numBlocks_ = Do_s32(p, this.numBlocks_)
+    this.s_1 = Do_s32(p, this.s_1)
+    this.s_2 = Do_s32(p, this.s_2)
+    this.loopEnabled_ = Do_bool(p, this.loopEnabled_)
+    this.loopAtNextBlock_ = Do_bool(p, this.loopAtNextBlock_)
+    this.end_ = Do_bool(p, this.end_)
+    // GetSamples goes back to the block of the loop without checking it.
+    if (
+      p.mode === MODE_READ &&
+      !this.end_ &&
+      (this.numBlocks_ < 0 ||
+        this.curBlock_ > this.numBlocks_ ||
+        this.loopStartBlock_ >= this.numBlocks_ ||
+        !Memory_IsValidRange(this.data_, (this.numBlocks_ * 16) >>> 0))
+    ) {
+      WARN_LOG("SaveState", "Bad VAG blocks, ending the voice")
+      this.end_ = true
+    }
+    if (badSample) {
+      this.end_ = true
+    }
+    p.EndSection()
+  }
+
   // The voices that play an ATRAC3 context of sceAtrac.
   var SASATRAC3_QUEUE_SIZE = 0x10000 // samples: BufferQueue has 0x20000 bytes
 
@@ -65749,14 +72321,18 @@
     this.result_ = { SamplesNum: 0, finish: 0 }
   }
 
-  // The context pointer is assumed to be valid.
-  SasAtrac3.prototype.SetContext = function (contextAddr) {
-    this.contextAddr_ = contextAddr
-    this.atracID_ = AtracSasBindContextAndGetID(contextAddr)
+  SasAtrac3.prototype.makeQueue = function () {
     if (!this.queue_) {
       this.queue_ = new Int16Array(SASATRAC3_QUEUE_SIZE)
       this.buf_ = new Int16Array(0x800)
     }
+  }
+
+  // The context pointer is assumed to be valid.
+  SasAtrac3.prototype.SetContext = function (contextAddr) {
+    this.contextAddr_ = contextAddr
+    this.atracID_ = AtracSasBindContextAndGetID(contextAddr)
+    this.makeQueue()
     this.queueStart_ = 0
     this.queueFilled_ = 0
     this.end_ = false
@@ -65819,6 +72395,24 @@
 
   SasAtrac3.prototype.End = function () {
     return this.end_
+  }
+
+  // As in PPSSPP, what is in the queue is not saved.
+  SasAtrac3.prototype.DoState = function (p) {
+    var s
+    s = p.Section("SasAtrac3", 2, 1)
+    if (!s) {
+      return
+    }
+    this.contextAddr_ = Do_u32(p, this.contextAddr_)
+    this.atracID_ = Do_s32(p, this.atracID_)
+    if (p.mode === MODE_READ && this.atracID_ >= 0) {
+      this.makeQueue()
+    }
+    if (s >= 2) {
+      this.end_ = Do_bool(p, this.end_)
+    }
+    p.EndSection()
   }
 
   // The rates of sceSasSetSimpleADSR, as jpcsp found them.
@@ -66091,6 +72685,32 @@
     this.height_ = 0
   }
 
+  ADSREnvelope.prototype.DoState = function (p) {
+    var s
+    s = p.Section("ADSREnvelope", 2, 1)
+    if (!s) {
+      return
+    }
+    this.attackRate = Do_s32(p, this.attackRate)
+    this.decayRate = Do_s32(p, this.decayRate)
+    this.sustainRate = Do_s32(p, this.sustainRate)
+    this.releaseRate = Do_s32(p, this.releaseRate)
+    this.attackType = Do_s32(p, this.attackType)
+    this.decayType = Do_s32(p, this.decayType)
+    this.sustainType = Do_s32(p, this.sustainType)
+    this.sustainLevel = Do_s32(p, this.sustainLevel)
+    this.releaseType = Do_s32(p, this.releaseType)
+    this.state_ = Do_s32(p, this.state_)
+    if (s < 2) {
+      if (this.state_ === 4) {
+        this.state_ = SAS_STATE_OFF
+      }
+      DoPadding(p, 4) // stepsLegacy
+    }
+    this.height_ = Do_s64(p, this.height_)
+    p.EndSection()
+  }
+
   function SasVoice() {
     this.playing = false
     this.paused = false // a voice can be playing and paused: it does not play
@@ -66207,6 +72827,61 @@
       default:
         return false
     }
+  }
+
+  SasVoice.prototype.DoState = function (p) {
+    var s
+    s = p.Section("SasVoice", 3, 1)
+    if (!s) {
+      return
+    }
+    this.playing = Do_bool(p, this.playing)
+    this.paused = Do_bool(p, this.paused)
+    this.on = Do_bool(p, this.on)
+    this.type = Do_s32(p, this.type)
+    this.vagAddr = Do_u32(p, this.vagAddr)
+    this.vagSize = Do_u32(p, this.vagSize)
+    this.pcmAddr = Do_u32(p, this.pcmAddr)
+    this.pcmSize = Do_s32(p, this.pcmSize)
+    this.pcmIndex = Do_s32(p, this.pcmIndex)
+    this.pcmLoopPos = s >= 2 ? Do_s32(p, this.pcmLoopPos) : 0
+    this.sampleRate = Do_s32(p, this.sampleRate)
+    this.sampleFrac = Do_u32(p, this.sampleFrac)
+    this.pitch = Do_s32(p, this.pitch)
+    if (
+      this.sampleFrac >= PSP_SAS_PITCH_BASE ||
+      this.pitch < PSP_SAS_PITCH_MIN ||
+      this.pitch > PSP_SAS_PITCH_MAX ||
+      (this.type === VOICETYPE_PCM &&
+        (this.pcmSize <= 0 ||
+          this.pcmIndex < 0 ||
+          this.pcmIndex > this.pcmSize ||
+          this.pcmLoopPos < 0 ||
+          this.pcmLoopPos >= this.pcmSize))
+    ) {
+      ERROR_LOG("SaveState", "Bad SAS voice state")
+      p.SetError()
+      return
+    }
+    this.loop = Do_bool(p, this.loop)
+    if (s < 2 && this.type === VOICETYPE_PCM) {
+      // It was always looped before.
+      this.loop = true
+    }
+    this.noiseFreq = Do_s32(p, this.noiseFreq)
+    this.volumeLeft = Do_s32(p, this.volumeLeft)
+    this.volumeRight = Do_s32(p, this.volumeRight)
+    if (s < 3) {
+      DoPadding(p, 8) // two more that were for the same purpose
+    }
+    this.effectLeft = Do_s32(p, this.effectLeft)
+    this.effectRight = Do_s32(p, this.effectRight)
+    this.resampleHist0 = Do_s16(p, this.resampleHist0)
+    this.resampleHist1 = Do_s16(p, this.resampleHist1)
+    this.envelope.DoState(p)
+    this.vag.DoState(p)
+    this.atrac3.DoState(p)
+    p.EndSection()
   }
 
   function SasInstance() {
@@ -66518,6 +73193,58 @@
     )
   }
 
+  SasInstance.prototype.DoState = function (p) {
+    var effect = this.waveformEffect
+    var savedGrainSize
+    var i
+    if (!p.Section("SasInstance", 1)) {
+      return
+    }
+    // The buffers below have the size that was saved.
+    savedGrainSize = Do_s32(p, this.grainSize)
+    if (p.mode === MODE_READ) {
+      this.SetGrainSize(Math.max(0, Math.min(savedGrainSize, PSP_SAS_MAX_GRAIN)))
+    }
+    this.maxVoices = Do_s32(p, this.maxVoices)
+    if (this.maxVoices <= 0 || this.maxVoices > PSP_SAS_VOICES_MAX) {
+      ERROR_LOG("SaveState", "Bad SAS voice count %d", this.maxVoices)
+      p.SetError()
+      return
+    }
+    this.sampleRate = Do_s32(p, this.sampleRate)
+    this.outputMode = Do_s32(p, this.outputMode)
+    if (savedGrainSize > 0) {
+      if (savedGrainSize === this.grainSize) {
+        DoArray(p, this.mixBuffer, savedGrainSize * 2)
+        DoArray(p, this.sendBuffer, savedGrainSize * 2)
+      } else {
+        DoPadding(p, savedGrainSize * 16)
+      }
+      // A buffer that PPSSPP does not have any more.
+      DoPadding(p, (savedGrainSize * 4 + 3) * 2)
+    }
+    if (Do_s32(p, PSP_SAS_VOICES_MAX) !== PSP_SAS_VOICES_MAX) {
+      ERROR_LOG("SaveState", "Wrong number of SAS voices")
+      p.SetError()
+      return
+    }
+    for (i = 0; i < PSP_SAS_VOICES_MAX; i++) {
+      this.voices[i].DoState(p)
+    }
+    effect.type = Do_s32(p, effect.type)
+    effect.delay = Do_s32(p, effect.delay)
+    effect.feedback = Do_s32(p, effect.feedback)
+    effect.leftVol = Do_s32(p, effect.leftVol)
+    effect.rightVol = Do_s32(p, effect.rightVol)
+    effect.isDryOn = Do_s32(p, effect.isDryOn ? 1 : 0) !== 0
+    effect.isWetOn = Do_s32(p, effect.isWetOn ? 1 : 0) !== 0
+    if (p.mode === MODE_READ) {
+      this.reverb_.SetPreset(effect.type)
+      this.reverb_.SetParams(effect.delay, effect.feedback)
+    }
+    p.EndSection()
+  }
+
   // Core/HLE/sceSas.cpp
   //
   // JS: the mix runs at once, inside the call: there is no SAS thread (it is off
@@ -66537,6 +73264,25 @@
   function __SasInit() {
     sas = new SasInstance()
     sasMixEvent = CoreTiming_RegisterEvent("SasMix", sasMixFinish)
+  }
+
+  function __SasDoState(p) {
+    var s
+    s = p.Section("sceSas", 2, 1)
+    if (!s) {
+      return
+    }
+    if (p.mode === MODE_READ) {
+      sas = new SasInstance()
+    }
+    sas.DoState(p)
+    sasMixEvent = s >= 2 ? Do_s32(p, sasMixEvent) : -1
+    sasMixEvent = CoreTiming_RestoreRegisterEvent(
+      sasMixEvent,
+      "SasMix",
+      sasMixFinish
+    )
+    p.EndSection()
   }
 
   function __SasShutdown() {
@@ -71759,6 +78505,7 @@
     this.codecType = 0
     // The whole file, which can be larger than the buffer.
     this.fileSize = 0
+    this.bitrate = 64 // only in the saved states
     this.jointStereo = 0
     this.channels = 2
     this.bytesPerFrame = 0
@@ -71767,7 +78514,8 @@
     // Samples to skip at the start, without FirstOffsetExtra.
     this.firstSampleOffset = 0
     this.endSample = -1
-    this.numLoops = 0 // the size of loopinfo
+    // Of each loop: cuePointID, type, startSample, endSample, fraction, playCount.
+    this.loopinfo = []
     this.loopStartSample = -1
     this.loopEndSample = -1
   }
@@ -71827,6 +78575,8 @@
     var foundData = false
     var dataChunkSize = 0
     var sampleOffsetAdjust = 0
+    var loop
+    var i
     // 72 is about the size of the minimum required data to even be valid.
     if (size < 72) {
       return SCE_ERROR_ATRAC_SIZE_TOO_SMALL
@@ -71892,6 +78642,7 @@
           if (atrac_Read32(buffer + offset + 4) !== 44100) {
             return SCE_ERROR_ATRAC_UNKNOWN_FORMAT
           }
+          track.bitrate = (atrac_Read32(buffer + offset + 8) * 8) >>> 0
           track.bytesPerFrame = atrac_Read16(buffer + offset + 12)
           if (track.bytesPerFrame === 0) {
             return SCE_ERROR_ATRAC_UNKNOWN_FORMAT
@@ -71926,7 +78677,13 @@
           ) {
             return SCE_ERROR_ATRAC_UNKNOWN_FORMAT
           }
-          track.numLoops = numLoops
+          track.loopinfo = []
+          for (i = 0; i < numLoops; i++) {
+            loop = new Uint8Array(24)
+            chunk = buffer + offset + 36 + i * 24
+            loop.set(HEAPU8.subarray(chunk, chunk + 24))
+            track.loopinfo.push(new Int32Array(loop.buffer))
+          }
           // The PSP only cares about the first loop.
           if (numLoops > 0) {
             loopStart = atrac_Read32(buffer + offset + 36 + 8)
@@ -71954,7 +78711,7 @@
     if (!foundData) {
       return SCE_ERROR_ATRAC_SIZE_TOO_SMALL
     }
-    if (track.numLoops > 0) {
+    if (track.loopinfo.length > 0) {
       sampleOffsetAdjust = sampleOffsetAdjust + track.FirstOffsetExtra()
       track.loopStartSample = (loopStart + sampleOffsetAdjust) | 0
       track.loopEndSample = (loopEnd + sampleOffsetAdjust) | 0
@@ -71980,6 +78737,7 @@
     var buffer
     var tagSize
     var codecParams
+    var rate
     if (size < 10) {
       return SCE_ERROR_ATRAC_AA3_SIZE_TOO_SMALL
     }
@@ -72007,16 +78765,19 @@
     }
     track.fileSize = fileSize >>> 0
     codecParams = atrac_Read32(buffer + 33) & 0xffffff
+    rate = [32000, 44100, 48000, 88200, 96000, 0, 0, 0][(codecParams >> 13) & 7]
     switch (HEAPU8[buffer + 32]) {
       case 0:
         track.codecType = PSP_CODEC_AT3
         track.bytesPerFrame = (codecParams & 0x03ff) * 8
+        track.bitrate = ((rate * track.bytesPerFrame * 8) >>> 0) >>> 10
         track.channels = 2
         track.jointStereo = (codecParams >> 17) & 1
         break
       case 1:
         track.codecType = PSP_CODEC_AT3PLUS
         track.bytesPerFrame = (codecParams & 0x03ff) * 8 + 8
+        track.bitrate = ((rate * track.bytesPerFrame * 8) >>> 0) >>> 11
         track.channels = (codecParams >> 10) & 7
         break
       default:
@@ -72564,19 +79325,25 @@
   var atrac_assembly = new Uint8Array(0x1000)
 
   function Atrac2(contextAddr, codecType) {
-    // The rest is initialized in SetData.
     this.context_ = contextAddr
-    this.info = new SceAtracIdInfo(contextAddr + 128)
-    this.info.codec = codecType
-    this.info.state = ATRAC_STATUS_NO_DATA
-    this.info.curBuffer = 0
+    this.info = null
+    // With 0, DoState brings the context.
+    if (contextAddr) {
+      // The rest is initialized in SetData.
+      this.info = new SceAtracIdInfo(contextAddr + 128)
+      this.info.codec = codecType
+      this.info.state = ATRAC_STATUS_NO_DATA
+      this.info.curBuffer = 0
+    }
     this.outputChannels_ = 2
+    this.jointStereo_ = false
     this.setDataSkippedFrames_ = 0
     this.decoder_ = null
     // AtracSasStreamState. It is hidden state of sceSas, really.
     this.sas_bufPtr = [0, 0]
     this.sas_bufSize = [0, 0]
     this.sas_streamOffset = 0
+    this.sas_fileOffset = 0 // only in the saved states
     this.sas_curBuffer = 0
     this.sas_isStreaming = false
   }
@@ -72617,6 +79384,63 @@
   Atrac2.prototype.CreateDecoder = AtracBase_CreateDecoder
   Atrac2.prototype.GetOutputChannels = AtracBase_GetOutputChannels
   Atrac2.prototype.DecodeLowLevel = AtracBase_DecodeLowLevel
+
+  Atrac2.prototype.DoState = function (p) {
+    var s
+    var info
+    s = p.Section("Atrac2", 4, 1)
+    if (!s) {
+      return
+    }
+    this.outputChannels_ = Do_u16(p, this.outputChannels_)
+    this.context_ = Do_u32(p, this.context_)
+    // JS: signed, as in the memory of the PSP, where they come from.
+    if (s >= 2) {
+      this.sas_streamOffset = Do_s32(p, this.sas_streamOffset)
+      this.sas_bufPtr[0] = Do_s32(p, this.sas_bufPtr[0])
+    }
+    if (s >= 3) {
+      this.sas_bufPtr[1] = Do_s32(p, this.sas_bufPtr[1])
+      this.sas_bufSize[0] = Do_s32(p, this.sas_bufSize[0])
+      this.sas_bufSize[1] = Do_s32(p, this.sas_bufSize[1])
+      this.sas_isStreaming = Do_bool(p, this.sas_isStreaming)
+      this.sas_curBuffer = Do_s32(p, this.sas_curBuffer)
+      this.sas_fileOffset = Do_s32(p, this.sas_fileOffset)
+    }
+    if (
+      p.mode === MODE_READ &&
+      (!Memory_IsValidRange(this.context_, ATRAC_CONTEXT_SIZE) ||
+        this.sas_curBuffer < 0 ||
+        this.sas_curBuffer > 1)
+    ) {
+      ERROR_LOG("SaveState", "Atrac2: bad context %08x", this.context_)
+      p.SetError()
+      return
+    }
+    if (s >= 4) {
+      this.jointStereo_ = Do_bool(p, this.jointStereo_)
+    }
+    if (p.mode === MODE_READ) {
+      info = new SceAtracIdInfo(this.context_ + 128)
+      this.info = info
+      if (s < 4) {
+        this.jointStereo_ = IsAtrac3StreamJointStereo(
+          info.codec,
+          info.sampleSize,
+          info.numChan
+        )
+      }
+      if (info.state !== ATRAC_STATUS_NO_DATA) {
+        this.CreateDecoder(
+          info.codec,
+          info.sampleSize,
+          info.numChan,
+          this.jointStereo_
+        )
+      }
+    }
+    p.EndSection()
+  }
 
   Atrac2.prototype.GetContextVersion = function () {
     return 2
@@ -73294,7 +80118,6 @@
   ) {
     var info = this.info
     var trackInfo = new TrackInfo()
-    var jointStereo = track.jointStereo !== 0
     var retval
     if (Memory_IsValidAddress(bufferAddr)) {
       // Games can abuse bufferSize, so it can't be checked.
@@ -73319,7 +80142,8 @@
       ERROR_LOG("Atrac", "Atrac2::SetData: bad track: %08x", retval)
       return retval
     }
-    this.CreateDecoder(info.codec, info.sampleSize, info.numChan, jointStereo)
+    this.jointStereo_ = track.jointStereo !== 0
+    this.CreateDecoder(info.codec, info.sampleSize, info.numChan, this.jointStereo_)
     this.outputChannels_ = outputChannels
     INFO_LOG(
       "Atrac",
@@ -73412,12 +80236,12 @@
     info.decodePos = 0
     info.state = ATRAC_STATUS_LOW_LEVEL
     // There's no track header here, so go by the bitrate.
-    this.CreateDecoder(
+    this.jointStereo_ = IsAtrac3StreamJointStereo(
       codecType,
       info.sampleSize,
-      info.numChan,
-      IsAtrac3StreamJointStereo(codecType, info.sampleSize, info.numChan)
+      info.numChan
     )
+    this.CreateDecoder(codecType, info.sampleSize, info.numChan, this.jointStereo_)
   }
 
   Atrac2.prototype.CheckForSas = function () {
@@ -73462,6 +80286,7 @@
       this.sas_bufPtr[0] = info.buffer
       this.sas_bufSize[0] = info.bufferByte - info.streamOff
       this.sas_streamOffset = 0
+      this.sas_fileOffset = info.bufferByte
       info.buffer = 0 // yes, this happens.
     }
 
@@ -73539,6 +80364,7 @@
     this.sas_curBuffer = cur
     this.sas_bufPtr[cur] = info.secondBuffer
     this.sas_bufSize[cur] = info.secondBufferByte
+    this.sas_fileOffset = (this.sas_fileOffset + info.secondBufferByte) | 0
     this.sas_streamOffset = part2Size
     info.secondBuffer = -1
 
@@ -73569,11 +80395,13 @@
     this.first_fileoffset = 0
     this.second_addr = 0
     this.second_size = 0
+    this.second_fileoffset = 0
     // A copy of the file, unless ignoreDataBuf_: then it is in the memory of the
     // PSP, and games can load it while it plays.
     this.dataBuf_ = null
     this.ignoreDataBuf_ = false
     this.currentSample_ = 0
+    this.decodePos_ = 0 // only in the saved states
     this.bufferMaxSize_ = 0
     this.loopNum_ = 0
     // For the streaming.
@@ -73586,6 +80414,122 @@
   Atrac.prototype.CreateDecoder = AtracBase_CreateDecoder
   Atrac.prototype.GetOutputChannels = AtracBase_GetOutputChannels
   Atrac.prototype.DecodeLowLevel = AtracBase_DecodeLowLevel
+
+  Atrac.prototype.DoState = function (p) {
+    var s
+    var track = this.track_
+    var hasDataBuf
+    s = p.Section("Atrac", 9, 1)
+    if (!s) {
+      return
+    }
+    track.channels = Do_u16(p, track.channels)
+    this.outputChannels_ = Do_u16(p, this.outputChannels_)
+    if (s >= 5) {
+      track.jointStereo = Do_s32(p, track.jointStereo)
+    }
+    this.atracID_ = Do_s32(p, this.atracID_)
+    this.first_addr = Do_u32(p, this.first_addr)
+    this.first_size = Do_u32(p, this.first_size)
+    this.first_offset = Do_u32(p, this.first_offset)
+    this.first_writableBytes = Do_u32(p, this.first_writableBytes)
+    DoPadding(p, 4) // neededBytes, which is always 0
+    track.fileSize = Do_u32(p, track.fileSize)
+    this.first_fileoffset = Do_u32(p, this.first_fileoffset)
+    this.bufferMaxSize_ = Do_u32(p, this.bufferMaxSize_)
+    track.codecType = Do_u32(p, track.codecType)
+    this.currentSample_ = Do_s32(p, this.currentSample_)
+    track.endSample = Do_s32(p, track.endSample)
+    track.firstSampleOffset = Do_s32(p, track.firstSampleOffset)
+    track.dataByteOffset =
+      s >= 3 ? Do_s32(p, track.dataByteOffset) : track.firstSampleOffset
+    // JS: with ignoreDataBuf_ PPSSPP has it too, with zeros.
+    hasDataBuf = Do_u32(p, this.dataBuf_ || this.ignoreDataBuf_ ? 1 : 0) !== 0
+    if (hasDataBuf) {
+      if (!p.CheckRead(track.fileSize)) {
+        ERROR_LOG("SaveState", "Atrac: bad file size %d", track.fileSize)
+        return
+      }
+      if (p.mode === MODE_READ) {
+        this.first_size = Math.min(this.first_size, track.fileSize)
+      }
+      this.MakeDataBuf()
+      DoVoid(p, this.dataBuf_, track.fileSize)
+    }
+    this.second_addr = Do_u32(p, this.second_addr)
+    this.second_size = Do_u32(p, this.second_size)
+    DoPadding(p, 16) // offset, writableBytes, neededBytes and the size of the file
+    this.second_fileoffset = Do_u32(p, this.second_fileoffset)
+    this.decodePos_ = Do_u32(p, this.decodePos_)
+    if (s < 9) {
+      DoPadding(p, 4) // decodeEnd
+    }
+    this.bufferPos_ = s >= 4 ? Do_u32(p, this.bufferPos_) : this.decodePos_
+    track.bitrate = Do_u32(p, track.bitrate)
+    track.bytesPerFrame = Do_u16(p, track.bytesPerFrame)
+    DoVector(p, track.loopinfo, function (q, x) {
+      var loop = x || new Int32Array(6)
+      DoArray(q, loop, 6)
+      return loop
+    })
+    if (s < 9) {
+      DoPadding(p, 4) // loopInfoNum
+    }
+    track.loopStartSample = Do_s32(p, track.loopStartSample)
+    track.loopEndSample = Do_s32(p, track.loopEndSample)
+    this.loopNum_ = Do_s32(p, this.loopNum_)
+    this.context_ = Do_u32(p, this.context_)
+    if (s >= 6) {
+      this.bufferState_ = Do_u8(p, this.bufferState_)
+    } else if (!hasDataBuf) {
+      this.bufferState_ = ATRAC_STATUS_NO_DATA
+    } else {
+      this.UpdateBufferState()
+    }
+    this.ignoreDataBuf_ = s >= 7 && Do_bool(p, this.ignoreDataBuf_)
+    if (s >= 9) {
+      this.bufferValidBytes_ = Do_u32(p, this.bufferValidBytes_)
+      this.bufferHeaderSize_ = Do_u32(p, this.bufferHeaderSize_)
+    } else if (p.mode === MODE_READ) {
+      this.bufferHeaderSize_ = track.dataByteOffset
+      this.bufferValidBytes_ = Math.min(
+        (this.first_size - track.dataByteOffset) >>> 0,
+        (this.StreamBufferEnd() - track.dataByteOffset) >>> 0
+      )
+      if (
+        (this.bufferState_ & ATRAC_STATUS_STREAMED_MASK) ===
+        ATRAC_STATUS_STREAMED_MASK
+      ) {
+        this.bufferPos_ = track.dataByteOffset
+      }
+    }
+    if (s < 8 && this.bufferState_ === ATRAC_STATUS_STREAMED_LOOP_WITH_TRAILER) {
+      // We didn't actually allow the second buffer to be set this far back.
+      this.bufferState_ = ATRAC_STATUS_STREAMED_LOOP_FROM_END
+    }
+    if (p.mode === MODE_READ && this.bufferState_ !== ATRAC_STATUS_NO_DATA) {
+      this.CreateDecoder(
+        track.codecType,
+        track.bytesPerFrame,
+        track.channels,
+        track.jointStereo !== 0
+      )
+    }
+    if (s >= 2 && s < 9) {
+      DoPadding(p, 1) // resetBuffer
+    }
+    p.EndSection()
+  }
+
+  // Longer than the file, for a bitstream that is bad.
+  Atrac.prototype.MakeDataBuf = function () {
+    var track = this.track_
+    if (!this.dataBuf_) {
+      this.dataBuf_ = new Uint8Array(
+        track.fileSize + Math.max(16384, track.bytesPerFrame)
+      )
+    }
+  }
 
   Atrac.prototype.GetContextVersion = function () {
     return 1
@@ -73608,7 +80552,7 @@
   }
 
   Atrac.prototype.LoopStatus = function () {
-    return this.track_.numLoops > 0 ? 1 : 0
+    return this.track_.loopinfo.length > 0 ? 1 : 0
   }
 
   Atrac.prototype.Bitrate = function () {
@@ -73900,6 +80844,7 @@
     this.first_writableBytes = 0
     this.currentSample_ = 0
     this.loopNum_ = 0
+    this.decodePos_ = 0
     this.bufferPos_ = 0
     this.outputChannels_ = outputChannels
     this.track_ = track
@@ -73916,9 +80861,7 @@
       this.bufferHeaderSize_ = track.dataByteOffset
       this.bufferPos_ = track.dataByteOffset + track.bytesPerFrame
       this.bufferValidBytes_ = (this.first_size - this.bufferPos_) >>> 0
-      this.dataBuf_ = new Uint8Array(
-        track.fileSize + Math.max(16384, track.bytesPerFrame)
-      )
+      this.MakeDataBuf()
       copybytes = Math.min(this.bufferMaxSize_, track.fileSize)
       if (Memory_IsValidRange(buffer, copybytes)) {
         this.dataBuf_.set(Memory_GetBytes(buffer, copybytes))
@@ -73961,6 +80904,7 @@
     }
     this.second_addr = secondBuffer
     this.second_size = secondBufferSize
+    this.second_fileoffset = atrac_fileOffset >>> 0
     return 0
   }
 
@@ -74226,6 +81170,7 @@
 
     atrac_SamplesNum = numSamples
     this.currentSample_ = (this.currentSample_ + numSamples) | 0
+    this.decodePos_ = track.DecodePosBySample(this.currentSample_) >>> 0
     this.ConsumeFrame()
 
     atrac_finish = 0
@@ -74262,7 +81207,7 @@
   }
 
   Atrac.prototype.SetLoopNum = function (loopNum) {
-    if (this.track_.numLoops === 0) {
+    if (this.track_.loopinfo.length === 0) {
       return SCE_ERROR_ATRAC_NO_LOOP_INFORMATION
     }
     this.loopNum_ = loopNum
@@ -74296,6 +81241,11 @@
     }
     if (this.bufferState_ === ATRAC_STATUS_HALFWAY_BUFFER) {
       if (bytesWrittenFirstBuf !== 0) {
+        this.CopyToDataBuf(
+          this.first_size,
+          this.first_addr + this.first_size,
+          bytesWrittenFirstBuf
+        )
         this.first_fileoffset = this.first_fileoffset + bytesWrittenFirstBuf
         this.first_size = this.first_size + bytesWrittenFirstBuf
         this.first_offset = this.first_offset + bytesWrittenFirstBuf
@@ -74355,6 +81305,7 @@
     )
       ? 1
       : 0
+    track.bitrate = track.Bitrate()
     this.first_size = 0
     track.fileSize = track.bytesPerFrame // not really meaningful
     this.bufferState_ = ATRAC_STATUS_LOW_LEVEL
@@ -74391,7 +81342,8 @@
     var addbytes
     bytesToAdd = bytesToAdd >>> 0
     addbytes = Math.max(0, Math.min(bytesToAdd, fileSize - destOffset))
-    if (addbytes > 0 && this.dataBuf_ && Memory_IsValidRange(bufPtr, addbytes)) {
+    if (addbytes > 0 && Memory_IsValidRange(bufPtr, addbytes)) {
+      this.MakeDataBuf()
       this.dataBuf_.set(Memory_GetBytes(bufPtr, addbytes), destOffset)
     }
     this.first_size = (this.first_size + bytesToAdd) >>> 0
@@ -74471,6 +81423,8 @@
   var atracContextTypes = [0, 0, 0, 0, 0, 0]
   var g_atracMaxContexts = 6
   var g_atracBSS = 0
+  var atracLibVersion = 0 // both only in the saved states
+  var atracLibCrc = 0
 
   // On a PSP the samples land in the output buffer when sceAtracDecodeData
   // returns, a frame decode later, and a game can still be playing out of that
@@ -74504,6 +81458,8 @@
     var i
     g_atracMaxContexts = 6
     g_atracBSS = 0
+    atracLibVersion = 0
+    atracLibCrc = 0
     atracInited = true
     for (i = 0; i < PSP_MAX_ATRAC_IDS; i++) {
       atracContexts[i] = null
@@ -74538,14 +81494,96 @@
       bssAddr,
       bssSize
     )
+    atracLibVersion = version
+    atracLibCrc = crc
     g_atracBSS = bssAddr
     g_atracMaxContexts = version <= 0x101 ? 4 : 6
     Memory_Memset(g_atracBSS, 0, g_atracMaxContexts * ATRAC_CONTEXT_SIZE)
   }
 
   function __AtracNotifyUnloadModule() {
+    atracLibVersion = 0
+    atracLibCrc = 0
     g_atracBSS = 0
     g_atracMaxContexts = 6
+  }
+
+  function __AtracDoState(p) {
+    var s
+    var atrac
+    var version
+    var i
+    s = p.Section("sceAtrac", 5, 1)
+    if (!s) {
+      return
+    }
+    atracInited = Do_bool(p, atracInited)
+    if (s >= 4) {
+      g_atracBSS = Do_u32(p, g_atracBSS)
+      g_atracMaxContexts = Math.min(Do_s32(p, g_atracMaxContexts), PSP_MAX_ATRAC_IDS)
+    } else {
+      g_atracBSS = 0
+      g_atracMaxContexts = 6
+    }
+    for (i = 0; i < PSP_MAX_ATRAC_IDS; i++) {
+      atrac = atracContexts[i]
+      if (Do_bool(p, atrac !== null)) {
+        version = s >= 4 ? Do_s32(p, atrac ? atrac.GetContextVersion() : 0) : 1
+        if (p.mode === MODE_READ) {
+          atrac_Delete(i)
+          atracContexts[i] = version === 1 ? new Atrac(i, 0) : new Atrac2(0, 0)
+        }
+        atracContexts[i].DoState(p)
+      } else {
+        atrac_Delete(i)
+      }
+      if (p.mode === MODE_NOOP) {
+        return
+      }
+    }
+    for (i = 0; i < PSP_MAX_ATRAC_IDS; i++) {
+      atracContextTypes[i] = Do_u32(p, atracContextTypes[i])
+    }
+    if (s >= 2) {
+      atracLibVersion = Do_s32(p, atracLibVersion)
+      atracLibCrc = Do_u32(p, atracLibCrc)
+    } else if (p.mode === MODE_READ) {
+      atracLibVersion = 0
+      atracLibCrc = 0
+    }
+    if (s >= 5) {
+      DoVector(p, g_pendingOutput, atrac_DoPendingOutput)
+      g_pendingOutputId = Do_u32(p, g_pendingOutputId)
+      g_atracOutputEvent = Do_s32(p, g_atracOutputEvent)
+    } else if (p.mode === MODE_READ) {
+      g_pendingOutput.length = 0
+      g_atracOutputEvent = -1
+    }
+    g_atracOutputEvent = CoreTiming_RestoreRegisterEvent(
+      g_atracOutputEvent,
+      "AtracOutput",
+      AtracOutputEvent
+    )
+    p.EndSection()
+  }
+
+  // AtracPendingOutput. Its data is a vector of bytes.
+  function atrac_DoPendingOutput(p, x) {
+    var pending = x || { id: 0, addr: 0, data: null, count: 0 }
+    var size
+    pending.id = Do_u32(p, pending.id)
+    pending.addr = Do_u32(p, pending.addr)
+    size = Do_u32(p, pending.count * 2)
+    if (p.mode === MODE_READ && p.CheckRead(size)) {
+      pending.data = new Int16Array(
+        Math.max(ATRAC3PLUS_MAX_SAMPLES * 2, (size + 1) >> 1)
+      )
+      pending.count = size >> 1
+    }
+    if (p.mode !== MODE_NOOP) {
+      DoVoid(p, new Uint8Array(pending.data.buffer), size)
+    }
+    return pending
   }
 
   function getAtrac(atracID) {
@@ -74575,15 +81613,19 @@
   }
 
   function UnregisterAndDeleteAtrac(atracID) {
-    var atrac = getAtrac(atracID)
-    if (atrac) {
-      if (atrac.GetContextVersion() === 1) {
-        atrac.ResetData()
-      }
-      atracContexts[atracID] = null
+    if (getAtrac(atracID)) {
+      atrac_Delete(atracID)
       return 0
     }
     return SCE_ERROR_ATRAC_BAD_ATRACID
+  }
+
+  function atrac_Delete(atracID) {
+    var atrac = atracContexts[atracID]
+    if (atrac && atrac.GetContextVersion() === 1) {
+      atrac.ResetData()
+    }
+    atracContexts[atracID] = null
   }
 
   // Really, allocate an Atrac context of a specific codec type. Useful to
@@ -75716,12 +82758,84 @@
     this.FrameNum = 0
     this.decoder = null
     // The data still to decode: from sourceStart to sourceEnd of sourcebuff.
-    this.sourcebuff = new Uint8Array(0x4000)
+    this.sourcebuff = new Uint8Array(0)
     this.sourceStart = 0
     this.sourceEnd = 0
     this.AuBufAvailable = 0
     this.readPos = 0
+    this.askedReadSize = 0 // not 0 only after a state that began in an old PPSSPP
     this.nextOutputHalf = 0
+  }
+
+  AuCtx.prototype.DoState = function (p) {
+    var s
+    var audioType
+    var size
+    s = p.Section("AuContext", 2, 0)
+    if (!s) {
+      return
+    }
+    this.startPos = Do_u64(p, this.startPos)
+    this.endPos = Do_u64(p, this.endPos)
+    this.AuBuf = Do_u32(p, this.AuBuf)
+    this.AuBufSize = Do_u32(p, this.AuBufSize)
+    this.PCMBuf = Do_u32(p, this.PCMBuf)
+    this.PCMBufSize = Do_u32(p, this.PCMBufSize)
+    this.freq = Do_s32(p, this.freq)
+    this.SumDecodedSamples = Do_u32(p, this.SumDecodedSamples)
+    this.LoopNum = Do_s32(p, this.LoopNum)
+    this.Channels = Do_s32(p, this.Channels)
+    this.MaxOutputSample = Do_u32(p, this.MaxOutputSample)
+    this.readPos = Do_s32(p, this.readPos)
+    audioType = Do_s32(p, this.decoder ? this.decoder.GetAudioType() : 0)
+    this.BitRate = Do_s32(p, this.BitRate)
+    this.SamplingRate = Do_s32(p, this.SamplingRate)
+    this.askedReadSize = Do_s32(p, this.askedReadSize)
+    DoPadding(p, 4) // it was used once
+    this.FrameNum = Do_s32(p, this.FrameNum)
+    if (p.mode === MODE_READ) {
+      // A frame is decoded whole in each half. A handle without parameters has none.
+      if (this.PCMBuf === 0) {
+        this.PCMBufSize = 0
+      } else if (this.PCMBufSize < (audioType === PSP_CODEC_AAC ? 8192 : 9216)) {
+        ERROR_LOG("SaveState", "AuCtx: too small a PCM buffer: %d", this.PCMBufSize)
+        p.SetError()
+        return
+      }
+    }
+    if (s < 2) {
+      this.AuBufAvailable = 0
+      this.Version = 3
+      if (p.mode === MODE_READ) {
+        this.decoder = CreateAudioDecoder(audioType)
+      }
+      p.EndSection()
+      return
+    }
+    this.Version = Do_s32(p, this.Version)
+    this.AuBufAvailable = Do_s32(p, this.AuBufAvailable)
+    size = Do_u32(p, this.sourceEnd - this.sourceStart)
+    if (p.mode === MODE_READ) {
+      if (!p.CheckRead(size)) {
+        return
+      }
+      this.sourcebuff = new Uint8Array(Math.max(0x4000, size))
+      this.sourceStart = 0
+      this.sourceEnd = size
+    }
+    DoVoid(p, this.sourcebuff, size, this.sourceStart)
+    this.nextOutputHalf = Do_s32(p, this.nextOutputHalf)
+    if (p.mode === MODE_READ) {
+      this.decoder = CreateAudioDecoder(audioType)
+    }
+    p.EndSection()
+  }
+
+  // The element of the maps of sceMp3 and sceAac.
+  function AuCtx_DoElement(p, x) {
+    var ctx = x || new AuCtx()
+    ctx.DoState(p)
+    return ctx
   }
 
   AuCtx.prototype.SetReadPos = function (pos) {
@@ -75915,13 +83029,15 @@
     // before the looped stream in Fortix.
     if (
       this.decoder.GetAudioType() === PSP_CODEC_AAC &&
+      this.askedReadSize === 0 &&
       size > 0 &&
       this.readPos + size > this.endPos
     ) {
       size = Math.max(0, this.endPos - this.readPos)
     }
-    this.readPos = (this.readPos + size) | 0
-    this.AuBufAvailable = (this.AuBufAvailable + size) | 0
+    this.readPos = (this.readPos + size - this.askedReadSize) | 0
+    this.AuBufAvailable = (this.AuBufAvailable + size - this.askedReadSize) | 0
+    this.askedReadSize = 0
     if (
       size > 0 &&
       offset + writeOffset + size <= this.AuBufSize &&
@@ -75958,6 +83074,7 @@
     if (Memory_IsValidAddress(srcPosPtr)) {
       Memory_Write_U32(readsize !== 0 ? this.readPos : 0, srcPosPtr)
     }
+    this.askedReadSize = 0
     return 0
   }
 
@@ -76046,6 +83163,7 @@
   // frame. primingFrames, how many more good frames will give no output: one for
   // ATRAC3+, two for AAC.
   var g_audioDecoderContexts = {}
+  var audiocodec_oldStateLoaded = false
   // What sceMeBootStart booted the ME for. Games get mode 2, the VSH mode 3.
   var g_meBootMode = 2
 
@@ -76165,6 +83283,7 @@
 
   function __AudioCodecInit() {
     g_audioDecoderContexts = {}
+    audiocodec_oldStateLoaded = false
     g_meBootMode = 2
   }
 
@@ -76475,6 +83594,11 @@
         break
     }
 
+    if (!g_audioDecoderContexts[ctx] && audiocodec_oldStateLoaded) {
+      // We must have loaded an old state that did not have sceAudiocodec information.
+      // Fake it by creating the desired context.
+      CreateDecoderForContext(ctx, codec)
+    }
     entry = g_audioDecoderContexts[ctx]
     if (!entry) {
       return 0
@@ -76826,6 +83950,62 @@
       // The NIDs of other firmware versions are aliased to this one.
       [0x5dff5c50, sceMeBootStart, "sceMeBootStart", "i", "i", HLE_KERNEL_SYSCALL],
     ])
+  }
+
+  // As in PPSSPP, the decoders are made again and start without a past.
+  function __sceAudiocodecDoState(p) {
+    var s
+    var n
+    var contexts = g_audioDecoderContexts
+    var priming = {}
+    var ptrs = Object.keys(contexts).map(Number).sort(ser_order)
+    var codecs = []
+    var count
+    var i
+    s = p.Section("AudioList", 4, 0)
+    if (!s) {
+      if (p.mode === MODE_READ) {
+        g_audioDecoderContexts = {}
+        audiocodec_oldStateLoaded = true
+        g_meBootMode = 2
+      }
+      return
+    }
+    if (p.mode === MODE_READ) {
+      audiocodec_oldStateLoaded = false
+    }
+    count = Do_s32(p, ptrs.length)
+    if (p.mode === MODE_READ && count > 0 && !p.CheckRead(count * 8)) {
+      return
+    }
+    // Version 1 has always two.
+    n = s === 1 && count > 0 ? 2 : count
+    for (i = 0; i < n; i++) {
+      codecs[i] = Do_s32(
+        p,
+        p.mode === MODE_WRITE ? contexts[ptrs[i]].decoder.GetAudioType() : 0
+      )
+    }
+    for (i = 0; i < n; i++) {
+      ptrs[i] = Do_u32(p, ptrs[i])
+      if (p.mode === MODE_WRITE) {
+        priming[ptrs[i]] = contexts[ptrs[i]].primingFrames
+      }
+    }
+    if (s >= 3) {
+      DoMap(p, priming, Do_u32, Do_s32)
+    }
+    if (p.mode === MODE_READ) {
+      g_audioDecoderContexts = {}
+      for (i = 0; i < count; i++) {
+        if (Memory_IsValidRange(ptrs[i], 128)) {
+          CreateDecoderForContext(ptrs[i], codecs[i])
+          g_audioDecoderContexts[ptrs[i]].primingFrames = priming[ptrs[i]] || 0
+        }
+      }
+    }
+    g_meBootMode = s >= 4 ? Do_s32(p, g_meBootMode) : 2
+    p.EndSection()
   }
 
   //### mp3.js ##############################################################
@@ -78757,6 +85937,49 @@
 
   function __Mp3Shutdown() {
     g_mp3Map = {}
+  }
+
+  // Mp3ContextOld
+  function mp3_doOldElement(p, x) {
+    var ctx = x || new AuCtx()
+    if (!p.Section("Mp3Context", 1)) {
+      return ctx
+    }
+    ctx.startPos = Do_s32(p, ctx.startPos)
+    ctx.endPos = Do_s32(p, ctx.endPos)
+    ctx.AuBuf = Do_u32(p, ctx.AuBuf)
+    ctx.AuBufSize = Do_s32(p, ctx.AuBufSize)
+    ctx.PCMBuf = Do_u32(p, ctx.PCMBuf)
+    ctx.PCMBufSize = Do_s32(p, ctx.PCMBufSize)
+    ctx.SetReadPos(Do_s32(p, ctx.ReadPos()))
+    DoPadding(p, 16) // bufferRead, bufferWrite, bufferAvailable and mp3DecodedBytes
+    ctx.LoopNum = Do_s32(p, ctx.LoopNum)
+    ctx.MaxOutputSample = Do_s32(p, ctx.MaxOutputSample)
+    ctx.SumDecodedSamples = Do_s32(p, ctx.SumDecodedSamples)
+    ctx.Channels = Do_s32(p, ctx.Channels)
+    ctx.BitRate = Do_s32(p, ctx.BitRate)
+    ctx.SamplingRate = Do_s32(p, ctx.SamplingRate)
+    ctx.freq = ctx.SamplingRate
+    ctx.Version = Do_s32(p, ctx.Version)
+    ctx.decoder = CreateAudioDecoder(PSP_CODEC_MP3)
+    p.EndSection()
+    return ctx
+  }
+
+  function __Mp3DoState(p) {
+    var s
+    s = p.Section("sceMp3", 3, 0)
+    if (!s) {
+      if (p.mode === MODE_READ) {
+        __Mp3Shutdown()
+        mp3_resourceInited = false
+      }
+      return
+    }
+    DoMap(p, g_mp3Map, Do_u32, s >= 2 ? AuCtx_DoElement : mp3_doOldElement)
+    // Previous behavior acted as if it was already inited.
+    mp3_resourceInited = s >= 3 ? Do_bool(p, mp3_resourceInited) : true
+    p.EndSection()
   }
 
   // The errors that most functions begin with. needInit: 0 if it works before
@@ -81140,6 +88363,59 @@
     return bytesgot
   }
 
+  BufferQueue.prototype.DoState = function (p) {
+    var s
+    var allocatedSize = this.bufQueueSize
+    var size
+    s = p.Section("BufferQueue", 2, 1)
+    if (!s) {
+      return
+    }
+    size = Do_s32(p, allocatedSize)
+    this.start = Do_s32(p, this.start)
+    this.end = Do_s32(p, this.end)
+    if (p.mode === MODE_READ) {
+      if (
+        size <= 0 ||
+        this.start < 0 ||
+        this.end < 0 ||
+        this.start > size ||
+        this.end > size ||
+        !p.CheckRead(size)
+      ) {
+        this.clear()
+        p.SetError()
+        return
+      }
+      if (size !== allocatedSize) {
+        this.bufQueue = new Uint8Array(size)
+        this.bufQueueSize = size
+      }
+    }
+    DoVoid(p, this.bufQueue, this.bufQueueSize)
+    // A std::map of the pts by position.
+    DoVector(p, this.ptsMarks, function (q, x) {
+      var mark = x || [0, 0]
+      mark[0] = Do_u32(q, mark[0])
+      mark[1] = Do_s64(q, mark[1])
+      return mark
+    })
+    if (s >= 2) {
+      this.filled = Do_s32(p, this.filled)
+    } else {
+      // calcQueueSize
+      this.filled =
+        this.end < this.start
+          ? this.bufQueueSize + this.end - this.start
+          : this.end - this.start
+    }
+    if (p.mode === MODE_READ && (this.filled < 0 || this.filled > size)) {
+      p.SetError()
+      this.clear()
+    }
+    p.EndSection()
+  }
+
   BufferQueue.prototype.savePts = function (pts) {
     var marks = this.ptsMarks
     var i = 0
@@ -81212,6 +88488,30 @@
     // The PES header being read.
     this.pesPts = 0
     this.pesChannel = 0
+  }
+
+  MpegDemux.prototype.DoState = function (p) {
+    var len
+    if (!p.Section("MpegDemux", 1)) {
+      return
+    }
+    this.m_index = Do_s32(p, this.m_index)
+    len = Do_s32(p, this.m_len)
+    this.m_audioChannel = Do_s32(p, this.m_audioChannel)
+    this.m_readSize = Do_s32(p, this.m_readSize)
+    if (p.mode === MODE_READ) {
+      // The buffer below is m_len long, so that has to match.
+      if (len !== this.m_len) {
+        ERROR_LOG("SaveState", "Savestate loading error: invalid MPEG demux state")
+        p.SetError()
+        return
+      }
+      this.m_index = Math.max(0, Math.min(this.m_index, len))
+      this.m_readSize = Math.max(0, Math.min(this.m_readSize, len))
+    }
+    DoVoid(p, this.m_buf, this.m_len)
+    this.m_audioStream.DoState(p)
+    p.EndSection()
   }
 
   MpegDemux.prototype.getRemainSize = function () {
@@ -81634,9 +88934,7 @@
       return
     }
     this.ended = false
-    if (pts >= 0) {
-      stream.marks.push([stream.len, pts])
-    }
+    stream.marks.push([stream.len, pts])
     if (stream.len + end - start > stream.es.length) {
       bigger = new Uint8Array((stream.len + end - start) * 2)
       bigger.set(stream.es.subarray(0, stream.len), 0)
@@ -81692,7 +88990,8 @@
     var start = this.auStart
     var marks = this.marks
     var i
-    // The pts of a packet is that of the first unit that starts in it.
+    // The pts of a packet is that of the first unit that starts in it. A packet that
+    // does not say it hides the one before.
     while (marks.length && marks[0][0] <= start) {
       pts = marks.shift()[1]
     }
@@ -84141,11 +91440,13 @@
     this.m_audioType = PSP_CODEC_AT3PLUS
     this.m_ringbuffersize = 0
     this.m_mpegheader = new Uint8Array(0x10000)
+    this.m_mpegheaderReadPos = 0
     this.m_mpegheaderSize = 0x10000
     // JS: in place of the demuxer of FFmpeg.
     this.m_video = null
     this.m_readPos = 0 // how much of the stream it would have read
     this.m_pushed = 0
+    this.m_before = 0 // how much of the stream went by before a saved state
     this.m_waiting = [] // decoded, until it is their turn
     this.m_ptsBase = null
     this.m_maxPts = 0
@@ -84159,6 +91460,103 @@
     this.m_demux = null
     this.m_audioContext = null
     this.m_isVideoEnd = false
+  }
+
+  MediaEngine.prototype.DoState = function (p) {
+    var s
+    var hasloadStream
+    var hasopencontext
+    s = p.Section("MediaEngine", 7, 1)
+    if (!s) {
+      return
+    }
+    this.m_videoStream = Do_s32(p, this.m_videoStream)
+    this.m_audioStream = Do_s32(p, this.m_audioStream)
+    DoVoid(p, this.m_mpegheader, this.m_mpegheader.length)
+    this.m_mpegheaderSize =
+      s >= 4 ? Do_s32(p, this.m_mpegheaderSize) : this.m_mpegheader.length
+    this.m_mpegheaderReadPos =
+      s >= 5 ? Do_s32(p, this.m_mpegheaderReadPos) : this.m_mpegheaderSize
+    this.m_expectedVideoStreams = s >= 6 ? Do_s32(p, this.m_expectedVideoStreams) : 0
+    this.m_ringbuffersize = Do_s32(p, this.m_ringbuffersize)
+    if (p.mode === MODE_READ) {
+      this.m_mpegheaderSize = Math.max(
+        0,
+        Math.min(this.m_mpegheaderSize, this.m_mpegheader.length)
+      )
+      this.m_mpegheaderReadPos = Math.max(
+        0,
+        Math.min(this.m_mpegheaderReadPos, this.m_mpegheaderSize)
+      )
+    }
+
+    hasloadStream = Do_u32(p, this.m_pdata ? 1 : 0) !== 0
+    if (
+      p.mode === MODE_READ &&
+      (this.m_ringbuffersize < 0 ||
+        this.m_ringbuffersize > MediaEngine_MAX_RINGBUFFER_SIZE)
+    ) {
+      if (hasloadStream) {
+        ERROR_LOG(
+          "SaveState",
+          "MediaEngine: bad ringbuffer size %d in savestate",
+          this.m_ringbuffersize
+        )
+        p.SetError()
+        return
+      }
+      this.m_ringbuffersize = 0
+    }
+    if (hasloadStream && p.mode === MODE_READ) {
+      this.reloadStream()
+    }
+    hasopencontext = Do_u32(p, this.m_open ? 1 : 0) !== 0
+    if (this.m_pdata) {
+      this.m_pdata.DoState(p)
+    }
+    if (this.m_demux) {
+      this.m_demux.DoState(p)
+    }
+
+    this.m_videopts = Do_s64(p, this.m_videopts)
+    this.m_lastPts = s >= 7 ? Do_s64(p, this.m_lastPts) : this.m_videopts
+    this.m_audiopts = Do_s64(p, this.m_audiopts)
+    if (s >= 2) {
+      this.m_firstTimeStamp = Do_s64(p, this.m_firstTimeStamp)
+      this.m_lastTimeStamp = Do_s64(p, this.m_lastTimeStamp)
+    }
+
+    // JS: FFmpeg does not open a stream without any data.
+    if (
+      hasopencontext &&
+      p.mode === MODE_READ &&
+      this.m_pdata &&
+      this.m_pdata.getQueueSize() > 0
+    ) {
+      this.openContext(true)
+      this.readFirst()
+    }
+
+    this.m_isVideoEnd = Do_bool(p, this.m_isVideoEnd)
+    // noAudioDataRemoved
+    DoPadding(p, 1)
+    this.m_audioType = s >= 3 ? Do_s32(p, this.m_audioType) : PSP_CODEC_AT3PLUS
+    p.EndSection()
+  }
+
+  // DoClass, for the one that a class has: returns it.
+  function MediaEngine_DoClass(p, engine) {
+    if (p.mode === MODE_READ) {
+      engine = new MediaEngine()
+    }
+    engine.DoState(p)
+    return engine
+  }
+
+  // JS: after a load, sets how much of the stream had been added in all. The last
+  // picture needs it to know that it is the last one.
+  MediaEngine.prototype.setAdded = function (size) {
+    this.m_before = Math.max(0, size - this.m_pushed)
   }
 
   MediaEngine.prototype.SetupStreams = function () {
@@ -84196,9 +91594,13 @@
     return true
   }
 
-  MediaEngine.prototype.openContext = function () {
+  MediaEngine.prototype.openContext = function (keepReadPos) {
     if (this.m_open || !this.m_pdata) {
       return false
+    }
+    if (!keepReadPos) {
+      // FFmpeg reads all the header at once.
+      this.m_mpegheaderReadPos = this.m_mpegheaderSize
     }
     this.m_decodingsize = 0
     this.m_bufSize = Math.max(this.m_bufSize, this.m_mpegheaderSize)
@@ -84207,6 +91609,7 @@
     this.m_video = new PsmfVideoDemux()
     this.m_readPos = 0
     this.m_pushed = 0
+    this.m_before = 0
     this.m_waiting = []
     this.m_ptsBase = null
     this.m_maxPts = 0
@@ -84292,12 +91695,20 @@
     return false
   }
 
+  // avformat_open_input reads once.
+  MediaEngine.prototype.readFirst = function () {
+    var rest = new Uint8Array(this.m_pdata.getQueueSize())
+    this.m_pdata.get_front(rest, rest.length)
+    this.pushVideo(rest)
+    this.m_readPos = this.m_pdata.pop_front(null, this.m_bufSize)
+    this.m_decodingsize = this.m_readPos
+  }
+
   // buffer is a Uint8Array, or null.
   MediaEngine.prototype.addStreamData = function (buffer, addSize) {
     var size = addSize
     var header = this.m_mpegheader
     var streamOffset
-    var rest
     if (size > 0 && this.m_pdata) {
       if (!this.m_pdata.push(buffer, 0, size, 0)) {
         size = 0
@@ -84313,12 +91724,7 @@
           this.m_pdata.pop_front(null, this.m_mpegheaderSize)
           this.openContext()
           if (this.m_open) {
-            rest = new Uint8Array(this.m_pdata.getQueueSize())
-            this.m_pdata.get_front(rest, rest.length)
-            this.pushVideo(rest)
-            // avformat_open_input reads once.
-            this.m_readPos = this.m_pdata.pop_front(null, this.m_bufSize)
-            this.m_decodingsize = this.m_readPos
+            this.readFirst()
           }
         }
       } else if (this.m_open && size > 0) {
@@ -84373,7 +91779,8 @@
     // decodes it broken, when the game is late with the data.
     if (
       !stream.aus.length &&
-      (this.m_video.ended || (streamSize > 0 && this.m_pushed >= streamSize))
+      (this.m_video.ended ||
+        (streamSize > 0 && this.m_before + this.m_pushed >= streamSize))
     ) {
       stream.flush(this.m_pushed)
     }
@@ -84909,6 +92316,7 @@
   var mpegLibVersion = 0
   var mpegLibCrc = 0
   var mpeg_streamIdGen = 1
+  var actionPostPut = -1
   var g_mpegCtxs = {} // by the address of the handle
 
   // MPEG AVC Resource Management
@@ -84933,6 +92341,8 @@
     this.mpegStreamSize = 0
     this.mpegFirstTimestamp = 0
     this.mpegLastTimestamp = 0
+    this.mpegFirstDate = 0
+    this.mpegLastDate = 0
     this.mpegRingbufferAddr = 0
     this.mpegwarmUp = 0
     this.esBuffers = [false, false]
@@ -84944,10 +92354,87 @@
     this.atracRegistered = false
     this.pcmRegistered = false
     this.dataRegistered = false
+    this.ignoreAtrac = false
+    this.ignorePcm = false
+    this.ignoreAvc = false
     this.isAnalyzed = false
     this.streamMap = {} // by uid: { type, num, sid, needsReset }
     this.streamIgnoreMap = {}
     this.mediaengine = null
+  }
+
+  MpegContext.prototype.DoState = function (p) {
+    var s
+    var sid
+    var type
+    var ring
+    s = p.Section("MpegContext", 4, 2)
+    if (!s) {
+      return
+    }
+    this.mpegwarmUp = s >= 3 ? Do_s32(p, this.mpegwarmUp) : 1000
+    DoVoid(p, this.mpegheader, 2048)
+    this.defaultFrameWidth = Do_u32(p, this.defaultFrameWidth)
+    this.videoFrameCount = Do_s32(p, this.videoFrameCount)
+    this.audioFrameCount = Do_s32(p, this.audioFrameCount)
+    this.endOfAudioReached = Do_bool(p, this.endOfAudioReached)
+    this.endOfVideoReached = Do_bool(p, this.endOfVideoReached)
+    this.videoPixelMode = Do_s32(p, this.videoPixelMode)
+    this.mpegMagic = Do_u32(p, this.mpegMagic)
+    this.mpegVersion = Do_s32(p, this.mpegVersion)
+    this.mpegRawVersion = Do_u32(p, this.mpegRawVersion)
+    this.mpegOffset = Do_u32(p, this.mpegOffset)
+    this.mpegStreamSize = Do_u32(p, this.mpegStreamSize)
+    this.mpegFirstTimestamp = Do_s64(p, this.mpegFirstTimestamp)
+    this.mpegLastTimestamp = Do_s64(p, this.mpegLastTimestamp)
+    this.mpegFirstDate = Do_u32(p, this.mpegFirstDate)
+    this.mpegLastDate = Do_u32(p, this.mpegLastDate)
+    this.mpegRingbufferAddr = Do_u32(p, this.mpegRingbufferAddr)
+    this.esBuffers[0] = Do_bool(p, this.esBuffers[0])
+    this.esBuffers[1] = Do_bool(p, this.esBuffers[1])
+    this.avcDetailFrameWidth = Do_s32(p, this.avcDetailFrameWidth)
+    this.avcDetailFrameHeight = Do_s32(p, this.avcDetailFrameHeight)
+    this.avcDecodeResult = Do_s32(p, this.avcDecodeResult)
+    this.avcFrameStatus = Do_s32(p, this.avcFrameStatus)
+    this.avcRegistered = Do_bool(p, this.avcRegistered)
+    this.atracRegistered = Do_bool(p, this.atracRegistered)
+    this.pcmRegistered = Do_bool(p, this.pcmRegistered)
+    this.dataRegistered = Do_bool(p, this.dataRegistered)
+    this.ignoreAtrac = Do_bool(p, this.ignoreAtrac)
+    this.ignorePcm = Do_bool(p, this.ignorePcm)
+    this.ignoreAvc = Do_bool(p, this.ignoreAvc)
+    this.isAnalyzed = Do_bool(p, this.isAnalyzed)
+    DoMap(p, this.streamMap, Do_u32, function (q, x) {
+      var info = x || { type: 0, num: 0, sid: 0, needsReset: false }
+      info.type = Do_s32(q, info.type)
+      info.num = Do_s32(q, info.num)
+      info.sid = Do_s32(q, info.sid)
+      info.needsReset = Do_bool(q, info.needsReset)
+      DoPadding(q, 3)
+      return info
+    })
+    if (s >= 4) {
+      DoMap(p, this.streamIgnoreMap, Do_u32, Do_bool)
+    } else if (p.mode === MODE_READ) {
+      this.streamIgnoreMap = {}
+      for (sid in this.streamMap) {
+        if (this.streamMap.hasOwnProperty(sid)) {
+          type = this.streamMap[sid].type
+          this.streamIgnoreMap[sid] =
+            type === MPEG_AVC_STREAM
+              ? this.ignoreAvc
+              : type === MPEG_ATRAC_STREAM || type === MPEG_AUDIO_STREAM
+                ? this.ignoreAtrac
+                : type === MPEG_PCM_STREAM && this.ignorePcm
+        }
+      }
+    }
+    this.mediaengine = MediaEngine_DoClass(p, this.mediaengine)
+    ring = this.mpegRingbufferAddr
+    if (p.mode === MODE_READ && mpeg_IsRing(ring)) {
+      this.mediaengine.setAdded(Memory_Read_U32(ring + MPEG_RING_packetsRead) * 2048)
+    }
+    p.EndSection()
   }
 
   function mpeg_DeleteContext(ctx) {
@@ -85005,6 +92492,8 @@
     ctx.mpegStreamSize = psmf_ReadU32BE(buffer, PSMF_STREAM_SIZE_OFFSET)
     ctx.mpegFirstTimestamp = getMpegTimeStamp(buffer, PSMF_FIRST_TIMESTAMP_OFFSET)
     ctx.mpegLastTimestamp = getMpegTimeStamp(buffer, PSMF_LAST_TIMESTAMP_OFFSET)
+    ctx.mpegFirstDate = lo32(ctx.mpegFirstTimestamp)
+    ctx.mpegLastDate = lo32(ctx.mpegLastTimestamp)
     ctx.mpegwarmUp = 0
     ctx.avcDetailFrameWidth = buffer[142] * 0x10
     ctx.avcDetailFrameHeight = buffer[143] * 0x10
@@ -85092,6 +92581,46 @@
     sceMpegAvcResourceAddr = 0
     sceMpegAvcResourceDataAddr = 0
     sceMpegAvcResourceFlags = 0
+    actionPostPut = __KernelRegisterActionType(PostPutAction_Create)
+  }
+
+  function __MpegDoState(p) {
+    var s
+    var inited
+    if (p.mode === MODE_READ) {
+      // JS: this is the first section that has videos. The browser's decoders from
+      // before the load end here. Nobody waits for them (SaveState_CanRun).
+      AvcDecoder_Shutdown()
+    }
+    s = p.Section("sceMpeg", 5, 3)
+    if (!s) {
+      return
+    }
+    ringbufferPutPacketsAdded = Do_s32(p, ringbufferPutPacketsAdded)
+    mpegLibCrc = s >= 4 ? Do_u32(p, mpegLibCrc) : 0
+    mpeg_streamIdGen = Do_u32(p, mpeg_streamIdGen)
+    mpegLibVersion = Do_s32(p, mpegLibVersion)
+    isMpegInit = Do_bool(p, isMpegInit)
+    actionPostPut = Do_s32(p, actionPostPut)
+    __KernelRestoreActionType(actionPostPut, PostPutAction_Create)
+
+    if (p.mode === MODE_READ) {
+      ClearMpegContexts()
+    }
+    DoMap(p, g_mpegCtxs, Do_u32, function (q, x) {
+      var ctx = x || new MpegContext()
+      ctx.DoState(q)
+      return ctx
+    })
+
+    sceMpegAvcResourceFlags = s >= 5 ? Do_s32(p, sceMpegAvcResourceFlags) : 0
+    if (p.mode === MODE_READ) {
+      // Constant for now, see sceMpegAvcResourceInit.
+      inited = (sceMpegAvcResourceFlags & MPEG_AVC_RESOURCE_FLAG) !== 0
+      sceMpegAvcResourceAddr = inited ? 0x10000000 : 0
+      sceMpegAvcResourceDataAddr = inited ? sceMpegAvcResourceAddr + 8 : 0
+    }
+    p.EndSection()
   }
 
   function __MpegShutdown() {
@@ -85522,6 +93051,19 @@
     pmp_ContextList = []
   }
 
+  function __VideoPmpDoState(p) {
+    if (!p.Section("PMPVideo", 1, 0)) {
+      return
+    }
+    pmp_videoSource = Do_u32(p, pmp_videoSource)
+    pmp_nBlocks = Do_s32(p, pmp_nBlocks)
+    if (p.mode === MODE_READ) {
+      // for loadstate, we will reinitialize the pmp codec
+      __VideoPmpShutdown()
+    }
+    p.EndSection()
+  }
+
   // What sceMpegAvcDecode and sceMpegAvcDecodeYCbCr do to the ring buffer after
   // a decode.
   function mpeg_UpdateAvail(ctx, ring, beforeAvail) {
@@ -85838,6 +93380,9 @@
     var writeOffset = Memory_Read_U32(ring + MPEG_RING_packetsWritePos) % packets
     // min(How many avail, how many will fit)
     var desiredPacketsThisRound = Math.min(desired, packets - writeOffset)
+    var action = __KernelCreateAction(actionPostPut)
+    action.ringAddr_ = ring
+    action.remainingPackets_ = remaining - desiredPacketsThisRound
     hleEnqueueCall(
       Memory_Read_U32(ring + MPEG_RING_callback_addr),
       [
@@ -85845,13 +93390,30 @@
         desiredPacketsThisRound,
         Memory_Read_U32(ring + MPEG_RING_callback_args),
       ],
-      new PostPutAction(ring, remaining - desiredPacketsThisRound)
+      action
     )
   }
 
-  function PostPutAction(ringAddr, remainingPackets) {
-    this.ringAddr_ = ringAddr
-    this.remainingPackets_ = remainingPackets
+  function PostPutAction() {
+    this.ringAddr_ = 0
+    this.remainingPackets_ = 0
+  }
+
+  function PostPutAction_Create() {
+    return new PostPutAction()
+  }
+
+  PostPutAction.prototype.DoState = function (p) {
+    var s
+    s = p.Section("PostPutAction", 2, 1)
+    if (!s) {
+      return
+    }
+    this.ringAddr_ = Do_u32(p, this.ringAddr_)
+    if (s >= 2) {
+      this.remainingPackets_ = Do_s32(p, this.remainingPackets_)
+    }
+    p.EndSection()
   }
 
   PostPutAction.prototype.run = function (call) {
@@ -86858,7 +94420,7 @@
   // the addresses mpeg.prx picks for itself, which have all been well down in it.
   var ME_ALLOC_BASE = 1024 * 1024
   var g_meRam = null
-  var g_meAlloc = null
+  var g_meAlloc = new BlockAllocator(64)
 
   // When the Media Engine finishes the last job it was given.
   var g_meBusyUntilUs = 0
@@ -86868,7 +94430,6 @@
   function MEEnsureRam() {
     if (!g_meRam) {
       g_meRam = new Uint8Array(ME_MEM_SIZE)
-      g_meAlloc = new BlockAllocator(64)
       g_meAlloc.Init(ME_ALLOC_BASE, ME_MEM_SIZE - ME_ALLOC_BASE, false)
     }
   }
@@ -86916,10 +94477,17 @@
     }
   }
 
-  function videocodec_ClearContexts() {
+  function videocodec_ClearContexts(freeMemory) {
     var k
+    var ctx
     for (k in g_videocodecCtxs) {
-      videocodec_FreeContext(g_videocodecCtxs[k])
+      ctx = g_videocodecCtxs[k]
+      if (freeMemory) {
+        videocodec_FreeContext(ctx)
+      } else if (ctx.decoder) {
+        ctx.decoder.Close()
+        ctx.decoder = null
+      }
     }
     g_videocodecCtxs = {}
   }
@@ -86933,14 +94501,69 @@
   }
 
   function __VideocodecInit() {
-    videocodec_ClearContexts()
+    // The decoders have to be deleted; the ME blocks they hold don't need freeing
+    // individually, since the allocator is emptied right below.
+    videocodec_ClearContexts(false)
     g_meBusyUntilUs = 0
     g_meRam = null
-    g_meAlloc = null
+    g_meAlloc.Shutdown()
+  }
+
+  function __VideocodecDoState(p) {
+    var s
+    var size
+    if (p.mode === MODE_READ) {
+      // Not serialized, and the clock it was measured against just moved (maybe
+      // backwards).
+      g_meBusyUntilUs = 0
+    }
+    s = p.Section("sceVideocodec", 1, 0)
+    if (!s) {
+      if (p.mode === MODE_READ) {
+        videocodec_ClearContexts(false)
+        g_meRam = null
+        g_meAlloc.Shutdown()
+      }
+      return
+    }
+
+    // The decoders themselves aren't serializable - a savestate resumes with fresh
+    // ones, which costs at most the frames up to the next keyframe. The frame buffer
+    // allocations do have to come back, or we'd lose track of memory the restored
+    // allocator still has handed out.
+    if (p.mode === MODE_READ) {
+      videocodec_ClearContexts(false)
+    }
+    DoMap(p, g_videocodecCtxs, Do_u32, function (q, x) {
+      var ctx = x || new VideocodecCtx()
+      ctx.type = Do_s32(q, ctx.type)
+      ctx.frameCount = Do_s32(q, ctx.frameCount)
+      ctx.frameBuffers = Do_u32(q, ctx.frameBuffers)
+      ctx.frameBuffersSize = Do_u32(q, ctx.frameBuffersSize)
+      ctx.frameBufferWidth = Do_s32(q, ctx.frameBufferWidth)
+      ctx.frameBufferHeight = Do_s32(q, ctx.frameBufferHeight)
+      ctx.edram = Do_u32(q, ctx.edram)
+      return ctx
+    })
+
+    // The Media Engine's memory and who holds what of it. Empty until a video plays,
+    // and then it is the one copy - the contexts above only carry addresses into it.
+    size = Do_u32(p, g_meRam ? g_meRam.length : 0)
+    if (!p.CheckRead(size)) {
+      return
+    }
+    if (p.mode === MODE_READ) {
+      g_meRam = size ? new Uint8Array(Math.max(size, ME_MEM_SIZE)) : null
+    }
+    if (size) {
+      DoVoid(p, g_meRam, size)
+    }
+    g_meAlloc.DoState(p)
+    p.EndSection()
   }
 
   function __VideocodecShutdown() {
-    videocodec_ClearContexts()
+    videocodec_ClearContexts(true)
     AvcDecoder_Shutdown()
   }
 
@@ -86992,7 +94615,9 @@
     }
     if (
       vctx.frameBuffers &&
-      (width !== vctx.frameBufferWidth || height !== vctx.frameBufferHeight)
+      (width !== vctx.frameBufferWidth ||
+        height !== vctx.frameBufferHeight ||
+        vctx.frameBuffersSize < total * VIDEOCODEC_MAX_PICTURES)
     ) {
       g_meAlloc.Free(vctx.frameBuffers)
       vctx.frameBuffers = 0
@@ -87659,6 +95284,23 @@
     csc_row = null
     g_mpegBaseBufferWidth = 512
     g_mpegBasePixelMode = GE_CMODE_32BIT_ABGR8888
+  }
+
+  function __MpegBaseDoState(p) {
+    var s
+    s = p.Section("sceMpegbase", 2, 0)
+    if (!s) {
+      return
+    }
+    g_mpegBaseBufferWidth = Do_s32(p, g_mpegBaseBufferWidth)
+    g_mpegBasePixelMode = Do_s32(p, g_mpegBasePixelMode)
+    if (s < 2) {
+      // The PES packets, that are in the memory of the Media Engine now.
+      DoMap(p, {}, Do_u32, function (q) {
+        q.Take(Do_u32(q, 0))
+      })
+    }
+    p.EndSection()
   }
 
   function __MpegBaseShutdown() {
@@ -88465,7 +96107,6 @@
   var psmf_videoPixelMode = 3 // GE_CMODE_32BIT_ABGR8888
   var psmf_videoLoopStatus = PSMF_PLAYER_CONFIG_NO_LOOP
   var psmfPlayerLibVersion = 0
-  // eslint-disable-next-line no-unused-vars
   var psmfPlayerLibcrc = 0
 
   var eventPsmfPlayerStatusChange = -1
@@ -88524,6 +96165,8 @@
   var PSMF_TEMPBUF_SIZE = 0x10000
 
   var PSMF_STREAM_INVALID = -1
+  // In the states where a stream does not have its sizes: it is what the Psmf has.
+  var PSMF_STREAM_USE_PSMF = -2
 
   function PsmfStream(type, channel) {
     this.type_ = type
@@ -88532,6 +96175,23 @@
     this.videoHeight_ = PSMF_STREAM_INVALID
     this.audioChannels_ = PSMF_STREAM_INVALID
     this.audioFrequency_ = PSMF_STREAM_INVALID
+  }
+
+  PsmfStream.prototype.DoState = function (p) {
+    var s
+    s = p.Section("PsmfStream", 2, 1)
+    if (!s) {
+      return
+    }
+    this.type_ = Do_s32(p, this.type_)
+    this.channel_ = Do_s32(p, this.channel_)
+    if (s >= 2) {
+      this.videoWidth_ = Do_s32(p, this.videoWidth_)
+      this.videoHeight_ = Do_s32(p, this.videoHeight_)
+      this.audioChannels_ = Do_s32(p, this.audioChannels_)
+      this.audioFrequency_ = Do_s32(p, this.audioFrequency_)
+    }
+    p.EndSection()
   }
 
   // data is the header, addr the offset of the stream's entry in it.
@@ -88619,10 +96279,13 @@
     this.version = psmf_ReadU32LE(ptr, 4) | 0
     this.streamOffset = psmf_ReadU32BE(ptr, 8) | 0
     this.streamSize = psmf_ReadU32BE(ptr, 12) | 0
+    this.streamDataTotalSize = psmf_ReadU32BE(ptr, 0x50) | 0
     this.presentationStartTime =
       getMpegTimeStamp(ptr, PSMF_FIRST_TIMESTAMP_OFFSET) >>> 0
     this.presentationEndTime =
       getMpegTimeStamp(ptr, PSMF_LAST_TIMESTAMP_OFFSET) >>> 0
+    this.streamDataNextBlockSize = psmf_ReadU32BE(ptr, 0x6a) | 0
+    this.streamDataNextInnerBlockSize = psmf_ReadU32BE(ptr, 0x7c) | 0
     this.numStreams = psmf_ReadU16BE(ptr, 0x80)
     this.headerSize = 0x800
     this.currentStreamNum = -1
@@ -88631,6 +96294,11 @@
     this.EPMapOffset = 0
     this.EPMapEntriesNum = 0
     this.EPMap = []
+    // These shouldn't be here, just here for convenience with old states.
+    this.videoWidth = 0
+    this.videoHeight = 0
+    this.audioChannels = 0
+    this.audioFrequency = 0
     this.streams = []
 
     if (data !== 0 && !Memory_IsValidRange(data, 0x82 + this.numStreams * 16)) {
@@ -88670,6 +96338,81 @@
 
     // Default to the first stream.
     this.currentStreamNum = 0
+  }
+
+  // The constructor for savestates only.
+  function Psmf_ForState() {
+    var psmf = Object.create(Psmf.prototype)
+    // Not in the states.
+    psmf.headerSize = 0
+    psmf.EPMap = []
+    psmf.streams = []
+    return psmf
+  }
+
+  Psmf.prototype.DoState = function (p) {
+    var s
+    var current
+    s = p.Section("Psmf", 3, 1)
+    if (!s) {
+      return
+    }
+    this.magic = Do_s32(p, this.magic)
+    this.version = Do_s32(p, this.version)
+    this.streamOffset = Do_s32(p, this.streamOffset)
+    this.streamSize = Do_s32(p, this.streamSize)
+    this.headerOffset = Do_u32(p, this.headerOffset)
+    this.streamDataTotalSize = Do_s32(p, this.streamDataTotalSize)
+    this.presentationStartTime = Do_u32(p, this.presentationStartTime)
+    this.presentationEndTime = Do_u32(p, this.presentationEndTime)
+    this.streamDataNextBlockSize = Do_s32(p, this.streamDataNextBlockSize)
+    this.streamDataNextInnerBlockSize = Do_s32(p, this.streamDataNextInnerBlockSize)
+    this.numStreams = Do_s32(p, this.numStreams)
+
+    this.currentStreamNum = Do_s32(p, this.currentStreamNum)
+    // legacyStreamNums, two times
+    DoPadding(p, 8)
+
+    this.EPMapOffset = Do_u32(p, this.EPMapOffset)
+    this.EPMapEntriesNum = Do_u32(p, this.EPMapEntriesNum)
+    this.videoWidth = Do_s32(p, this.videoWidth)
+    this.videoHeight = Do_s32(p, this.videoHeight)
+    this.audioChannels = Do_s32(p, this.audioChannels)
+    this.audioFrequency = Do_s32(p, this.audioFrequency)
+
+    if (s >= 2) {
+      DoVector(p, this.EPMap, function (q, x) {
+        var entry = x || { EPPts: 0, EPOffset: 0, EPIndex: 0, EPPicOffset: 0 }
+        entry.EPPts = Do_s32(q, entry.EPPts)
+        entry.EPOffset = Do_s32(q, entry.EPOffset)
+        entry.EPIndex = Do_s32(q, entry.EPIndex)
+        entry.EPPicOffset = Do_s32(q, entry.EPPicOffset)
+        return entry
+      })
+    }
+
+    // A std::map by the number of the stream.
+    DoMap(p, this.streams, Do_s32, function (q, x) {
+      var stream = x
+      if (!stream) {
+        stream = new PsmfStream(0, 0)
+        stream.videoWidth_ = PSMF_STREAM_USE_PSMF
+        stream.videoHeight_ = PSMF_STREAM_USE_PSMF
+        stream.audioChannels_ = PSMF_STREAM_USE_PSMF
+        stream.audioFrequency_ = PSMF_STREAM_USE_PSMF
+      }
+      stream.DoState(q)
+      return stream
+    })
+    if (s >= 3) {
+      this.currentStreamType = Do_s32(p, this.currentStreamType)
+      this.currentStreamChannel = Do_s32(p, this.currentStreamChannel)
+    } else if (p.mode === MODE_READ) {
+      current = this.streams[this.currentStreamNum]
+      this.currentStreamType = current ? current.type_ : -1
+      this.currentStreamChannel = current ? current.channel_ : -1
+    }
+    p.EndSection()
   }
 
   Psmf.prototype.isValidCurrentStreamNumber = function () {
@@ -88741,7 +96484,7 @@
     return best
   }
 
-  // data is the address of a PsmfPlayerCreateData.
+  // data is the address of a PsmfPlayerCreateData, or 0 for savestates.
   function PsmfPlayer(data) {
     this.videoCodec = -1
     this.videoStreamNum = -1
@@ -88767,11 +96510,81 @@
     this.videoWidth = 480
     this.videoHeight = 272
 
-    this.psmfPlayerAvcAu_pts = -1
+    this.psmfPlayerAtracAu = { pts: -1, dts: -1, esBuffer: 0, esSize: 0 }
+    this.psmfPlayerAvcAu = { pts: -1, dts: -1, esBuffer: 0, esSize: 0 }
 
-    this.displayBuffer = Memory_Read_U32(data + PSMF_CREATE_buffer)
-    this.displayBufferSize = Memory_Read_U32(data + PSMF_CREATE_bufferSize)
-    this.playbackThreadPriority = Memory_Read_U32(data + PSMF_CREATE_threadPriority)
+    this.displayBuffer = 0
+    this.displayBufferSize = 0
+    this.playbackThreadPriority = 0
+    if (data) {
+      this.displayBuffer = Memory_Read_U32(data + PSMF_CREATE_buffer)
+      this.displayBufferSize = Memory_Read_U32(data + PSMF_CREATE_bufferSize)
+      this.playbackThreadPriority = Memory_Read_U32(
+        data + PSMF_CREATE_threadPriority
+      )
+    }
+  }
+
+  // SceMpegAu
+  function psmf_DoAu(p, au) {
+    au.pts = Do_s64(p, au.pts)
+    au.dts = Do_s64(p, au.dts)
+    au.esBuffer = Do_u32(p, au.esBuffer)
+    au.esSize = Do_u32(p, au.esSize)
+  }
+
+  PsmfPlayer.prototype.DoState = function (p) {
+    var s
+    s = p.Section("PsmfPlayer", 8, 4)
+    if (!s) {
+      return
+    }
+    this.videoCodec = Do_s32(p, this.videoCodec)
+    this.videoStreamNum = Do_s32(p, this.videoStreamNum)
+    this.audioCodec = Do_s32(p, this.audioCodec)
+    this.audioStreamNum = Do_s32(p, this.audioStreamNum)
+    this.playMode = Do_s32(p, this.playMode)
+    this.playSpeed = Do_s32(p, this.playSpeed)
+
+    this.displayBuffer = Do_s32(p, this.displayBuffer)
+    this.displayBufferSize = Do_s32(p, this.displayBufferSize)
+    this.playbackThreadPriority = Do_s32(p, this.playbackThreadPriority)
+    // oldMaxAheadTimestamp
+    DoPadding(p, 4)
+    this.totalDurationTimestamp = Do_u64(p, this.totalDurationTimestamp)
+    this.totalVideoStreams = Do_s32(p, this.totalVideoStreams)
+    this.totalAudioStreams = Do_s32(p, this.totalAudioStreams)
+    this.playerVersion = Do_s32(p, this.playerVersion)
+    this.videoStep = Do_s32(p, this.videoStep)
+    this.warmUp = Do_s32(p, this.warmUp)
+    this.seekDestTimeStamp = s >= 5 ? Do_s64(p, this.seekDestTimeStamp) : 0
+    this.mediaengine = MediaEngine_DoClass(p, this.mediaengine)
+    this.filehandle = Do_s32(p, this.filehandle)
+    this.fileoffset = Do_u32(p, this.fileoffset)
+    this.readSize = Do_s32(p, this.readSize)
+    this.streamSize = Do_s32(p, this.streamSize)
+    if (p.mode === MODE_READ) {
+      this.mediaengine.setAdded(this.readSize)
+    }
+
+    this.status = Do_s32(p, this.status)
+    psmf_DoAu(p, this.psmfPlayerAtracAu)
+    psmf_DoAu(p, this.psmfPlayerAvcAu)
+    // Version 6 always has one.
+    if (s === 6 || (s >= 7 && Do_bool(p, this.finishThread !== null))) {
+      if (p.mode === MODE_READ) {
+        this.finishThread = Object.create(HLEHelperThread.prototype)
+      }
+      this.finishThread.DoState(p)
+    } else {
+      this.finishThread = null
+    }
+
+    if (s >= 8) {
+      this.videoWidth = Do_s32(p, this.videoWidth)
+      this.videoHeight = Do_s32(p, this.videoHeight)
+    }
+    p.EndSection()
   }
 
   PsmfPlayer.prototype.Delete = function () {
@@ -88860,7 +96673,49 @@
     psmfPlayerLibcrc = crc
   }
 
-  function __PsmfShutdown() {
+  function __PsmfDoState(p) {
+    if (!p.Section("scePsmf", 1)) {
+      return
+    }
+    DoMap(p, psmfMap, Do_u32, function (q, x) {
+      var psmf = x || Psmf_ForState()
+      psmf.DoState(q)
+      return psmf
+    })
+    p.EndSection()
+  }
+
+  function __PsmfPlayerDoState(p) {
+    var s
+    s = p.Section("scePsmfPlayer", 4, 1)
+    if (!s) {
+      return
+    }
+    if (p.mode === MODE_READ) {
+      // The threads of the players belong to the kernel state from before the load.
+      psmf_DeletePlayers()
+    }
+    DoMap(p, psmfPlayerMap, Do_u32, function (q, x) {
+      var player = x || new PsmfPlayer(0)
+      player.DoState(q)
+      return player
+    })
+    psmf_videoPixelMode = Do_s32(p, psmf_videoPixelMode)
+    psmf_videoLoopStatus = Do_s32(p, psmf_videoLoopStatus)
+    eventPsmfPlayerStatusChange =
+      s >= 3 ? Do_s32(p, eventPsmfPlayerStatusChange) : -1
+    eventPsmfPlayerStatusChange = CoreTiming_RestoreRegisterEvent(
+      eventPsmfPlayerStatusChange,
+      "PsmfPlayerStatusChangeEvent",
+      __PsmfPlayerStatusChange
+    )
+    psmfPlayerLibcrc = s >= 4 ? Do_u32(p, psmfPlayerLibcrc) : 0
+    // Assume the latest, which is what we were emulating before.
+    psmfPlayerLibVersion = s >= 2 ? Do_s32(p, psmfPlayerLibVersion) : 0x06060010
+    p.EndSection()
+  }
+
+  function psmf_DeletePlayers() {
     var k
     for (k in psmfPlayerMap) {
       // Don't bother freeing, may already be freed.
@@ -88870,8 +96725,12 @@
       }
       psmfPlayerMap[k].Delete()
     }
-    psmfMap = {}
     psmfPlayerMap = {}
+  }
+
+  function __PsmfShutdown() {
+    psmf_DeletePlayers()
+    psmfMap = {}
   }
 
   function DelayPsmfStateChange(psmfPlayer, newState, delayUs) {
@@ -88991,6 +96850,10 @@
     return 0
   }
 
+  function psmf_streamValue(own, ofPsmf) {
+    return own === PSMF_STREAM_USE_PSMF ? ofPsmf : own
+  }
+
   function scePsmfGetVideoInfo(psmfStruct, videoInfoAddr) {
     var psmf = getPsmf(psmfStruct)
     var info
@@ -89005,8 +96868,14 @@
     if (info.videoWidth_ === PSMF_STREAM_INVALID) {
       return SCE_PSMF_ERROR_INVALID_ID
     }
-    Memory_Write_U32(info.videoWidth_, videoInfoAddr)
-    Memory_Write_U32(info.videoHeight_, videoInfoAddr + 4)
+    Memory_Write_U32(
+      psmf_streamValue(info.videoWidth_, psmf.videoWidth),
+      videoInfoAddr
+    )
+    Memory_Write_U32(
+      psmf_streamValue(info.videoHeight_, psmf.videoHeight),
+      videoInfoAddr + 4
+    )
     return 0
   }
 
@@ -89024,8 +96893,14 @@
     if (info.audioChannels_ === PSMF_STREAM_INVALID) {
       return SCE_PSMF_ERROR_INVALID_ID
     }
-    Memory_Write_U32(info.audioChannels_, audioInfoAddr)
-    Memory_Write_U32(info.audioFrequency_, audioInfoAddr + 4)
+    Memory_Write_U32(
+      psmf_streamValue(info.audioChannels_, psmf.audioChannels),
+      audioInfoAddr
+    )
+    Memory_Write_U32(
+      psmf_streamValue(info.audioFrequency_, psmf.audioFrequency),
+      audioInfoAddr + 4
+    )
     return 0
   }
 
@@ -89657,10 +97532,10 @@
   function __PsmfUpdatePts(psmfplayer, videoData) {
     // getVideoTimestamp() includes the frame duration, remove it for this frame's
     // pts.
-    psmfplayer.psmfPlayerAvcAu_pts =
+    psmfplayer.psmfPlayerAvcAu.pts =
       psmfplayer.mediaengine.getVideoTimeStamp() - PSMF_VIDEO_FRAME_DURATION_TS
     Memory_Write_U32(
-      psmfplayer.psmfPlayerAvcAu_pts,
+      psmfplayer.psmfPlayerAvcAu.pts,
       videoData + PSMF_VIDEO_displaypts
     )
   }
@@ -89783,7 +97658,7 @@
     if (psmfplayer.mediaengine.getAudioSamples(audioDataAddr) === 0) {
       if (
         psmfplayer.totalAudioStreams > 0 &&
-        psmfplayer.psmfPlayerAvcAu_pts <
+        psmfplayer.psmfPlayerAvcAu.pts <
           psmfplayer.totalDurationTimestamp - PSMF_VIDEO_FRAME_DURATION_TS
       ) {
         // Write zeros for any missing trailing frames so it syncs with the video.
@@ -89811,11 +97686,11 @@
     if (!psmfplayer || psmfplayer.status < PSMF_PLAYER_STATUS_STANDBY) {
       return SCE_PSMFPLAYER_ERROR_INVALID_STATUS
     }
-    if (psmfplayer.psmfPlayerAvcAu_pts < 0) {
+    if (psmfplayer.psmfPlayerAvcAu.pts < 0) {
       return SCE_PSMFPLAYER_ERROR_NO_MORE_DATA
     }
     if (Memory_IsValidAddress(currentPtsAddr)) {
-      Memory_Write_U32(psmfplayer.psmfPlayerAvcAu_pts, currentPtsAddr)
+      Memory_Write_U32(psmfplayer.psmfPlayerAvcAu.pts, currentPtsAddr)
     }
     return 0
   }
@@ -91073,7 +98948,6 @@
   var SKIPDRAW_SKIPFRAME = 1
   var SKIPDRAW_NON_DISPLAYED_FB = 2
   var SKIPDRAW_BAD_FB_TEXTURE = 4
-  // eslint-disable-next-line no-unused-vars
   var SKIPDRAW_WINDOW_MINIMIZED = 8
 
   // ShaderDepalMode
@@ -92380,6 +100254,10 @@
     [0xf8, 0xf9],
   ]
 
+  // 0: the contexts have the layout of old versions of PPSSPP. Only after loading a
+  // state that comes from one of them.
+  var gstate_savedContextVersion = 1
+
   // cmds is the address where the next word goes. Returns that after the matrix.
   function gstate_SaveMatrix(cmds, type, sz, numcmd, datacmd) {
     var i
@@ -92414,9 +100292,46 @@
       gstate[i] = i << 24
     }
     fillArray(gstate_matrices, 0)
+    gstate_savedContextVersion = 1
     gstate_Dirty(
       DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX
     )
+  }
+
+  // The part of a context with the old layout that comes after the commands: the
+  // numbers of the matrices, and the matrices as floats.
+  function gstate_OldContext(cmds, restore) {
+    var numbers = [0x2a, 0x3a, 0x3c, 0x3e, 0x40]
+    var matrices = [
+      gstate_boneMatrixI,
+      gstate_worldMatrixI,
+      gstate_viewMatrixI,
+      gstate_projMatrixI,
+      gstate_tgenMatrixI,
+    ]
+    var i
+    var j
+    function next(value) {
+      var old = value
+      if (restore) {
+        old = Memory_Read_U32(cmds)
+      } else {
+        Memory_Write_U32(value, cmds)
+      }
+      cmds = cmds + 4
+      return old
+    }
+    if (Memory_IsValidAddress(gstate_getClutAddress())) {
+      gstate[0xc4] = next(gstate[0xc4]) // loadclut
+    }
+    for (i = 0; i < 5; i++) {
+      gstate[numbers[i]] = next(gstate[numbers[i]])
+    }
+    for (i = 0; i < 5; i++) {
+      for (j = 0; j < matrices[i].length; j++) {
+        matrices[i][j] = next(matrices[i][j])
+      }
+    }
   }
 
   // ptr: the address of the 512 words of the context.
@@ -92439,6 +100354,10 @@
         Memory_Write_U32(gstate[n], cmds)
         cmds = cmds + 4
       }
+    }
+    if (gstate_savedContextVersion === 0) {
+      gstate_OldContext(cmds, false)
+      return
     }
     cmds = gstate_SaveMatrix(cmds, GE_MTX_BONE0, 96, 0x2a, 0x2b)
     cmds = gstate_SaveMatrix(cmds, GE_MTX_WORLD, 12, 0x3a, 0x3b)
@@ -92482,20 +100401,72 @@
         cmds = cmds + 4
       }
     }
-    cmds = gstate_LoadMatrix(cmds, gstate_boneMatrixI, 96)
-    cmds = gstate_LoadMatrix(cmds, gstate_worldMatrixI, 12)
-    cmds = gstate_LoadMatrix(cmds, gstate_viewMatrixI, 12)
-    cmds = gstate_LoadMatrix(cmds, gstate_projMatrixI, 16)
-    cmds = gstate_LoadMatrix(cmds, gstate_tgenMatrixI, 12)
-    gstate[0x2a] = Memory_Read_U32(cmds) & 0xff00007f
-    gstate[0x3a] = Memory_Read_U32(cmds + 4) & 0xff00000f
-    gstate[0x3c] = Memory_Read_U32(cmds + 8) & 0xff00000f
-    gstate[0x3e] = Memory_Read_U32(cmds + 12) & 0xff00000f
-    gstate[0x40] = Memory_Read_U32(cmds + 16) & 0xff00000f
+    if (gstate_savedContextVersion === 0) {
+      gstate_OldContext(cmds, true)
+    } else {
+      cmds = gstate_LoadMatrix(cmds, gstate_boneMatrixI, 96)
+      cmds = gstate_LoadMatrix(cmds, gstate_worldMatrixI, 12)
+      cmds = gstate_LoadMatrix(cmds, gstate_viewMatrixI, 12)
+      cmds = gstate_LoadMatrix(cmds, gstate_projMatrixI, 16)
+      cmds = gstate_LoadMatrix(cmds, gstate_tgenMatrixI, 12)
+      gstate[0x2a] = Memory_Read_U32(cmds) & 0xff00007f
+      gstate[0x3a] = Memory_Read_U32(cmds + 4) & 0xff00000f
+      gstate[0x3c] = Memory_Read_U32(cmds + 8) & 0xff00000f
+      gstate[0x3e] = Memory_Read_U32(cmds + 12) & 0xff00000f
+      gstate[0x40] = Memory_Read_U32(cmds + 16) & 0xff00000f
+    }
     gpu_ResetMatrices()
     gstate_Dirty(
       DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX
     )
+  }
+
+  // GPUStateCache::DoState. The rest of gstate_c does not need to be saved.
+  function gstate_c_DoState(p) {
+    var s
+    s = p.Section("GPUStateCache", 5, 0)
+    if (!s) {
+      if (p.mode === MODE_READ) {
+        // Not versioned: GPUStateCache_v0
+        p.SetError()
+      }
+      return
+    }
+    gstate_c.vertexAddr = Do_u32(p, gstate_c.vertexAddr)
+    gstate_c.indexAddr = Do_u32(p, gstate_c.indexAddr)
+    gstate_c.offsetAddr = Do_u32(p, gstate_c.offsetAddr)
+    Do_u8(p, 0) // textureChanged, of old versions
+    if (p.mode === MODE_READ) {
+      gstate_Dirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS)
+    }
+    gstate_c.textureSolidAlpha = Do_bool(p, gstate_c.textureSolidAlpha)
+    gstate_c.vertexFullAlpha = Do_bool(p, gstate_c.vertexFullAlpha)
+    Do_bool(p, false) // framebufChanged, of old versions
+    gstate_c.skipDrawReason = Do_s32(p, gstate_c.skipDrawReason)
+    if (p.mode === MODE_READ) {
+      // It was about the window of the computer that saved the state.
+      gstate_c.skipDrawReason &= ~SKIPDRAW_WINDOW_MINIMIZED
+    }
+    // uv, flipTexture and textureSimpleAlpha, of old versions
+    DoPadding(p, s >= 3 ? 18 : 17)
+    if (s < 2) {
+      DoPadding(p, 320) // the lights
+    }
+    DoArray(p, gstate_c.morphWeights, 8)
+    gstate_c.curTextureWidth = Do_u32(p, gstate_c.curTextureWidth)
+    gstate_c.curTextureHeight = Do_u32(p, gstate_c.curTextureHeight)
+    gstate_c.actualTextureHeight = Do_u32(p, gstate_c.actualTextureHeight)
+    // vpWidth, vpHeight and depth, of old versions
+    DoPadding(p, s === 4 ? 12 : 8)
+    gstate_c.curRTWidth = Do_u32(p, gstate_c.curRTWidth)
+    gstate_c.curRTHeight = Do_u32(p, gstate_c.curRTHeight)
+    gstate_savedContextVersion = s >= 5 ? Do_s32(p, gstate_savedContextVersion) : 0
+    if (p.mode === MODE_READ) {
+      gstate_Dirty(
+        DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX
+      )
+    }
+    p.EndSection()
   }
 
   // JS: there are no camera hacks (field of view, offsets), so these are always
@@ -92638,9 +100609,9 @@
   // How many flips a video range stays known after the last frame written to it.
   var GPU_VIDEO_DECIMATE_AGE = 4
 
-  function DisplayList(id) {
+  function DisplayList() {
     var i
-    this.id = id
+    this.id = 0
     this.startpc = 0
     this.pc = 0
     this.stall = 0
@@ -93166,7 +101137,7 @@
     var i
     gpu_dls = []
     for (i = 0; i < GPU_DISPLAY_LIST_MAX_COUNT; i++) {
-      gpu_dls.push(new DisplayList(i))
+      gpu_dls.push(new DisplayList())
     }
     gpu_immBuffer = []
     for (i = 0; i < GPU_MAX_IMMBUFFER_SIZE; i++) {
@@ -93393,14 +101364,23 @@
 
   function gpu_ResetQueue() {
     var i
+    var k
     var dl
     for (i = 0; i < GPU_DISPLAY_LIST_MAX_COUNT; ++i) {
       dl = gpu_dls[i]
+      dl.id = 0
       dl.startpc = 0
       dl.pc = 0
       dl.stall = 0
       dl.state = PSP_GE_DL_STATE_NONE
       dl.signal = PSP_GE_SIGNAL_NONE
+      dl.subIntrBase = 0
+      dl.subIntrToken = 0
+      for (k = 0; k < GPU_DISPLAY_LIST_STACK; k++) {
+        dl.stack[k].pc = 0
+        dl.stack[k].offsetAddr = 0
+        dl.stack[k].baseAddr = 0
+      }
       dl.stackptr = 0
       dl.interrupted = false
       dl.waitUntilTicks = 0
@@ -93906,6 +101886,7 @@
     var context
     var other
     var possible
+    var possibleID
     var dl
     var i
     gpu_runList = false
@@ -93947,19 +101928,20 @@
       }
     }
     for (i = 0; i < GPU_DISPLAY_LIST_MAX_COUNT; ++i) {
-      possible = gpu_dls[(i + gpu_nextListID) % GPU_DISPLAY_LIST_MAX_COUNT]
+      possibleID = (i + gpu_nextListID) % GPU_DISPLAY_LIST_MAX_COUNT
+      possible = gpu_dls[possibleID]
       if (possible.pendingInterrupt) {
         continue
       }
       if (possible.state === PSP_GE_DL_STATE_NONE) {
-        id = possible.id
+        id = possibleID
         break
       }
       if (
         possible.state === PSP_GE_DL_STATE_COMPLETED &&
         possible.waitUntilTicks < currentTicks
       ) {
-        id = possible.id
+        id = possibleID
       }
     }
     if (id < 0) {
@@ -93969,6 +101951,7 @@
     gpu_nextListID = id + 1
 
     dl = gpu_dls[id]
+    dl.id = id
     dl.startpc = listpc & 0x0fffffff
     dl.pc = listpc & 0x0fffffff
     dl.stall = stall & 0x0fffffff
@@ -95229,6 +103212,181 @@
     gstate_c.viewportZPlanesOnClipPlanes =
       gpu_OnClipPlane(zCenter - zScale, zMin, zMax) &&
       gpu_OnClipPlane(zCenter + zScale, zMin, zMax)
+  }
+
+  // Saved states --------------------------------------------------------------
+
+  // A u64: -1 is Infinity here.
+  function gpu_doTicks(p, x) {
+    var never = x === Infinity
+    var lo = Do_s32(p, never ? -1 : lo32(x) | 0)
+    var hi = Do_s32(p, never ? -1 : hi32(x) | 0)
+    if (p.mode !== MODE_READ) {
+      return x
+    }
+    return lo === -1 && hi === -1 ? Infinity : u64(lo, hi)
+  }
+
+  function gpu_doList(p, dl, version, hasPadding) {
+    var i
+    dl.id = Do_s32(p, dl.id)
+    dl.startpc = Do_u32(p, dl.startpc)
+    dl.pc = Do_u32(p, dl.pc)
+    dl.stall = Do_u32(p, dl.stall)
+    dl.state = Do_s32(p, dl.state)
+    dl.signal = Do_s32(p, dl.signal)
+    dl.subIntrBase = Do_s32(p, dl.subIntrBase)
+    dl.subIntrToken = Do_u16(p, dl.subIntrToken)
+    DoPadding(p, 2)
+    for (i = 0; i < GPU_DISPLAY_LIST_STACK; i++) {
+      dl.stack[i].pc = Do_u32(p, dl.stack[i].pc)
+      dl.stack[i].offsetAddr = Do_u32(p, dl.stack[i].offsetAddr)
+      dl.stack[i].baseAddr = Do_u32(p, dl.stack[i].baseAddr)
+    }
+    dl.stackptr = Do_s32(p, dl.stackptr)
+    dl.interrupted = Do_bool(p, dl.interrupted)
+    DoPadding(p, 3)
+    dl.waitUntilTicks = gpu_doTicks(p, dl.waitUntilTicks)
+    dl.interruptsEnabled = Do_bool(p, dl.interruptsEnabled)
+    dl.pendingInterrupt = Do_bool(p, dl.pendingInterrupt)
+    dl.started = Do_bool(p, dl.started)
+    DoPadding(p, 1)
+    if (version < 2) {
+      DoPadding(p, 12) // a pointer, aligned
+      dl.context = 0
+    } else {
+      dl.context = Do_u32(p, dl.context)
+    }
+    dl.offsetAddr = Do_u32(p, dl.offsetAddr)
+    dl.bboxResult = Do_bool(p, dl.bboxResult)
+    DoPadding(p, 3)
+    dl.stackAddr = version >= 3 ? Do_u32(p, dl.stackAddr) : 0
+    if (version >= 4 || hasPadding) {
+      DoPadding(p, 4)
+    }
+  }
+
+  function gpu_validLists(currentID) {
+    var valid = gpu_IsValidListId(currentID)
+    var i
+    for (i = 0; i < gpu_dlQueue.length; i++) {
+      valid = valid && gpu_IsValidListId(gpu_dlQueue[i])
+    }
+    for (i = 0; i < GPU_DISPLAY_LIST_MAX_COUNT; i++) {
+      valid =
+        valid &&
+        gpu_dls[i].stackptr >= 0 &&
+        gpu_dls[i].stackptr <= GPU_DISPLAY_LIST_STACK
+    }
+    return valid
+  }
+
+  // matrixVisible: what the CPU sees of the matrices.
+  // JS: that of the state is ignored, as PPSSPP does with OpenGL: it is always made
+  // from gstate.
+  function gpu_doMatrixVisible(p) {
+    var visible = new Uint32Array(148)
+    var i
+    for (i = 0; i < 148; i++) {
+      // The bones go first here.
+      visible[i] = gstate_matricesI[i < 96 ? i + 52 : i - 96] >>> 8
+    }
+    DoArray(p, visible, 148)
+  }
+
+  // GPUCommon::DoState
+  function gpu_commonDoState(p) {
+    var s
+    var hasPadding = false
+    var at
+    var currentID = gpu_currentList ? gpu_dls.indexOf(gpu_currentList) : 0
+    var i
+    s = p.Section("GPUCommon", 9, 1)
+    if (!s) {
+      return
+    }
+    DoVector(p, gpu_dlQueue, Do_s32)
+    for (i = 0; i < GPU_DISPLAY_LIST_MAX_COUNT; i++) {
+      gpu_doList(p, gpu_dls[i], s, hasPadding)
+      if (s === 3 && i === 0 && p.mode === MODE_READ) {
+        // It was saved with or without padding, depending on the platform. The id is always
+        // the index, and what comes next is an address, never 1.
+        at = p.pos + 4
+        hasPadding =
+          (p.bytes[at] |
+            (p.bytes[at + 1] << 8) |
+            (p.bytes[at + 2] << 16) |
+            (p.bytes[at + 3] << 24)) ===
+          1
+        if (hasPadding) {
+          DoPadding(p, 4)
+        }
+      }
+    }
+    if (s < 7 && p.mode === MODE_READ) {
+      // A PAUSE signal was not marked as delivered, which sceGeContinue now goes by.
+      for (i = 0; i < GPU_DISPLAY_LIST_MAX_COUNT; i++) {
+        if (
+          gpu_dls[i].state === PSP_GE_DL_STATE_PAUSED &&
+          gpu_dls[i].signal === PSP_GE_SIGNAL_HANDLER_PAUSE &&
+          !gpu_dls[i].pendingInterrupt
+        ) {
+          gpu_dls[i].signal = PSP_GE_SIGNAL_HANDLER_SUSPEND
+        }
+      }
+    }
+    currentID = Do_s32(p, currentID)
+    if (p.mode === MODE_READ) {
+      if (!gpu_validLists(currentID)) {
+        ERROR_LOG("G3D", "The state has a bad display list id or stack pointer")
+        p.SetError()
+        return
+      }
+      // Video frames aren't saved, and the ones before the load are no longer in
+      // memory.
+      gpu_videos = []
+    }
+    // List 0 looks the same as no list here, but no list means an empty queue.
+    if (currentID === 0 && gpu_dlQueue[0] !== 0) {
+      gpu_currentList = null
+    } else {
+      gpu_currentList = gpu_dls[currentID] || null
+    }
+    gpu_interruptRunning = Do_bool(p, gpu_interruptRunning)
+    gpu_state = Do_s32(p, gpu_state)
+    gpu_isbreak = Do_bool(p, gpu_isbreak)
+    gpu_drawCompleteTicks = gpu_doTicks(p, gpu_drawCompleteTicks)
+    gpu_busyTicks = gpu_doTicks(p, gpu_busyTicks)
+    if (s >= 5) {
+      gpu_doMatrixVisible(p)
+    }
+    if (s < 9 && p.mode === MODE_READ) {
+      gpu_ResetMatrices()
+    }
+    gpu_edramTranslation = s >= 6 ? Do_u32(p, gpu_edramTranslation) : 0x400
+    // Which slot (and so which id) the next list gets.
+    gpu_nextListID = s >= 8 ? Do_s32(p, gpu_nextListID) : 0
+    if (p.mode === MODE_READ) {
+      gpu_paceListStartTicks = 0
+      if (gpu_nextListID < 0 || gpu_nextListID > GPU_DISPLAY_LIST_MAX_COUNT) {
+        gpu_nextListID = 0
+      }
+    }
+    p.EndSection()
+  }
+
+  // GPUCommonHW::DoState
+  function gpu_DoState(p) {
+    gpu_commonDoState(p)
+    if (p.mode === MODE_READ) {
+      // JS: here a state can be loaded in the middle of a frame of the page, and
+      // only the start of one makes everything dirty.
+      gstate_Dirty(DIRTY_ALL)
+      if (gpu_active) {
+        textureCache_RecheckAllAfterLoad()
+        framebufferManager_DestroyAllFBOs()
+      }
+    }
   }
 
   // Interrupts ----------------------------------------------------------------
@@ -96647,14 +104805,8 @@
     }
   }
 
-  // JS: hleEnterVblank (display.js) asks this once for each flip, and here is where
-  // the flips are counted: gpuStats.totals.numFlips, the clock of the caches.
   function gpu_FramebufferDirty() {
-    var dirty = !gpu_active || framebufferManager_ConsumeDisplayDirty(false)
-    if (dirty) {
-      gpuStats.totals.numFlips = gpuStats.totals.numFlips + 1
-    }
-    return dirty
+    return !gpu_active || framebufferManager_ConsumeDisplayDirty(false)
   }
 
   function gpu_FramebufferReallyDirty() {
@@ -96735,6 +104887,7 @@
   var ge_pending_cb = [] // { listid, pc, cmd }
   var ge_syncEvent = -1
   var ge_interruptEvent = -1
+  var ge_cycleEvent = -1
   var ge_intrHandler = null
 
   // GeIntrHandler::run
@@ -96858,16 +105011,19 @@
     gpu_ProcessDLQueue()
   }
 
-  // userdata: the id of the list * 2 + the type of the sync
+  // userdata: the id of the list << 32 | the type of the sync
   function __GeExecuteSync(userdata, _cyclesLate) {
-    var type = userdata & 1
-    var listid = userdata >> 1
+    var type = lo32(userdata)
+    var listid = hi32(userdata) | 0
     gpu_SyncEnd(type, listid, __GeTriggerWait(type, listid))
   }
 
   function __GeExecuteInterrupt(_userdata, _cyclesLate) {
     __TriggerInterrupt(PSP_INTR_IMMEDIATE, PSP_GE_INTR, PSP_INTR_SUB_NONE)
   }
+
+  // Deprecated: nothing schedules it.
+  function __GeCheckCycles() {}
 
   function __GeInit() {
     var i
@@ -96889,6 +105045,92 @@
       "GeInterruptEvent",
       __GeExecuteInterrupt
     )
+    ge_cycleEvent = CoreTiming_RegisterEvent("GeCycleEvent", __GeCheckCycles)
+  }
+
+  function ge_doCallbackData(p, x) {
+    var data = x || { signal_func: 0, signal_arg: 0, finish_func: 0, finish_arg: 0 }
+    data.signal_func = Do_u32(p, data.signal_func)
+    data.signal_arg = Do_u32(p, data.signal_arg)
+    data.finish_func = Do_u32(p, data.finish_func)
+    data.finish_arg = Do_u32(p, data.finish_arg)
+    return data
+  }
+
+  function ge_doOldPending(p, x) {
+    var data = x || { listid: 0, pc: 0, cmd: 0 }
+    data.listid = Do_s32(p, data.listid)
+    data.pc = Do_u32(p, data.pc)
+    if (p.mode === MODE_READ) {
+      data.cmd = Memory_IsValid4AlignedAddress(data.pc - 4)
+        ? Memory_Read_U32(data.pc - 4) >>> 24
+        : 0
+    }
+    return data
+  }
+
+  function ge_doPending(p, x) {
+    var data = x || { listid: 0, pc: 0, cmd: 0 }
+    data.listid = Do_s32(p, data.listid)
+    data.pc = Do_u32(p, data.pc)
+    data.cmd = Do_u32(p, data.cmd)
+    return data
+  }
+
+  function ge_doThreads(p, x) {
+    var threads = x || []
+    DoVector(p, threads, Do_s32)
+    return threads
+  }
+
+  function __GeDoState(p) {
+    var s
+    var i
+    s = p.Section("sceGe", 2, 1)
+    if (!s) {
+      return
+    }
+    for (i = 0; i < GE_CALLBACKS; i++) {
+      ge_callback_data[i] = ge_doCallbackData(p, ge_callback_data[i])
+    }
+    for (i = 0; i < GE_CALLBACKS; i++) {
+      ge_used_callbacks[i] = Do_bool(p, ge_used_callbacks[i])
+    }
+    DoVector(p, ge_pending_cb, s >= 2 ? ge_doPending : ge_doOldPending)
+    if (p.mode === MODE_READ) {
+      for (i = 0; i < ge_pending_cb.length; i++) {
+        if (!gpu_IsValidListId(ge_pending_cb[i].listid)) {
+          ERROR_LOG("sceGe", "The state has a bad id of a list that interrupts")
+          p.SetError()
+          ge_pending_cb = []
+          return
+        }
+      }
+    }
+
+    ge_syncEvent = Do_s32(p, ge_syncEvent)
+    ge_syncEvent = CoreTiming_RestoreRegisterEvent(
+      ge_syncEvent,
+      "GeSyncEvent",
+      __GeExecuteSync
+    )
+    ge_interruptEvent = Do_s32(p, ge_interruptEvent)
+    ge_interruptEvent = CoreTiming_RestoreRegisterEvent(
+      ge_interruptEvent,
+      "GeInterruptEvent",
+      __GeExecuteInterrupt
+    )
+    ge_cycleEvent = Do_s32(p, ge_cycleEvent)
+    ge_cycleEvent = CoreTiming_RestoreRegisterEvent(
+      ge_cycleEvent,
+      "GeCycleEvent",
+      __GeCheckCycles
+    )
+
+    DoMap(p, ge_listWaitingThreads, Do_s32, ge_doThreads)
+    ge_doThreads(p, ge_drawWaitingThreads)
+    // Everything else is done in sceDisplay.
+    p.EndSection()
   }
 
   function __GeShutdown() {
@@ -96899,7 +105141,7 @@
 
   // Ends the waits for a list, or for all the drawing, at a time.
   function __GeTriggerSync(type, id, atTicks) {
-    var userdata = id * 2 + type
+    var userdata = u64(type, id)
     var future = atTicks - CoreTiming_GetTicks()
     var left
     if (type === GPU_SYNC_DRAW) {
@@ -96937,7 +105179,7 @@
     CoreTiming_ScheduleEvent(
       atTicks - CoreTiming_GetTicks(),
       ge_interruptEvent,
-      listid
+      u64(pc, listid)
     )
     return true
   }
@@ -106636,6 +114878,17 @@
     // The dynamic CLUT lived in framebuffers that are going away. Fall back to the
     // RAM copy until the next LoadClut.
     textureCache_clutRenderAddress = -1
+  }
+
+  // Decoding them all again stutters, while hashing finds the ones that are still
+  // the same. The secondary cache is keyed by hash, so it's fine as it is.
+  function textureCache_RecheckAllAfterLoad() {
+    var list = textureCache_cache.list
+    var i
+    for (i = 0; i < list.length; i++) {
+      list[i].status |= TexStatus_HASH_RECHECK
+    }
+    textureCache_ReleaseDynamicClut()
   }
 
   // One type of texture update can happen without the involvement of the CPU: Block
@@ -117320,6 +125573,7 @@
       drawEngine_vsid = new ShaderID()
     }
     de_Reset()
+    gstate_c.vertexFullAlpha = false
     de_prevPrim = GE_PRIM_INVALID
     de_flags = 0
     de_lastFlags = 0
@@ -123773,6 +132027,16 @@
     ssl_currentMemSize = 0
   }
 
+  function __SslDoState(p) {
+    if (!p.Section("sceSsl", 1)) {
+      return
+    }
+    ssl_isInit = Do_bool(p, ssl_isInit)
+    ssl_maxMemSize = Do_u32(p, ssl_maxMemSize)
+    ssl_currentMemSize = Do_u32(p, ssl_currentMemSize)
+    p.EndSection()
+  }
+
   function sceSslInit(heapSize) {
     if (ssl_isInit) {
       return SCE_SSL_ERROR_ALREADY_INIT
@@ -125051,8 +133315,12 @@
 
   var netInetInited = false
 
-  // A thread that waits in select or poll, by its ID: { poll, args }. There is
-  // nothing to look at meanwhile, so it only waits for its time.
+  // InetWaitOp: in what a thread waits.
+  var InetWaitOp_Select = 0
+  var InetWaitOp_Poll = 1
+
+  // A thread that waits in select or poll, by its ID: { op, args, deadline }. The
+  // deadline is in ticks, or -1. It is looked at every ms.
   var g_inetWaits = {}
   var eventInetWaitPoll = -1
   // A wait with a time ends about 120 us after it, and lasts about 330 us at
@@ -125060,10 +133328,43 @@
   var INET_TIMEOUT_LATE_US = 120
   var INET_TIMEOUT_MIN_US = 330
   var INET_WAIT_ID = 0x494e4554
+  var INET_WAIT_POLL_US = 1000
 
   function __NetInetInit() {
     g_inetWaits = {}
     eventInetWaitPoll = CoreTiming_RegisterEvent(
+      "NetInetWaitPoll",
+      __NetInetWaitPoll
+    )
+  }
+
+  function inet_doWait(p, x) {
+    var wait = x || { op: 0, args: [0, 0, 0, 0, 0, 0], deadline: 0 }
+    var i
+    wait.op = Do_s32(p, wait.op)
+    for (i = 0; i < 6; i++) {
+      wait.args[i] = Do_u32(p, wait.args[i])
+    }
+    DoPadding(p, 4)
+    wait.deadline = Do_s64(p, wait.deadline)
+    return wait
+  }
+
+  function __NetInetDoState(p, hasState, hasErrno) {
+    if (hasState) {
+      DoMap(p, g_inetWaits, Do_s32, inet_doWait)
+      eventInetWaitPoll = Do_s32(p, eventInetWaitPoll)
+    } else {
+      g_inetWaits = {}
+      eventInetWaitPoll = -1
+    }
+    if (hasErrno) {
+      DoMap(p, g_inetLastErrno, Do_s32, Do_s32)
+    } else {
+      g_inetLastErrno = {}
+    }
+    eventInetWaitPoll = CoreTiming_RestoreRegisterEvent(
+      eventInetWaitPoll,
       "NetInetWaitPoll",
       __NetInetWaitPoll
     )
@@ -125305,21 +133606,48 @@
 
   // The result of a wait whose time ended: the sets are cleared. Poll has its
   // revents at 0 already.
-  function InetWouldBlockResult(sets) {
+  function InetWouldBlockResult(op, args) {
     var i
-    for (i = 0; i < sets.length; i++) {
-      if (sets[i]) {
-        Memory_Memset(sets[i], 0, SCENETINETFDSET_SIZE)
+    if (op === InetWaitOp_Select) {
+      for (i = 1; i < 4; i++) {
+        if (args[i]) {
+          Memory_Memset(args[i], 0, SCENETINETFDSET_SIZE)
+        }
       }
     }
     return 0
   }
 
+  // Those of a saved state can be anything. The other operations end in TryInetOp:
+  // there are no sockets.
+  function InetWaitArgsValid(wait, threadID) {
+    var args = wait.args
+    var ok = true
+    var i
+    if (args[wait.op === InetWaitOp_Poll ? 1 : 0] >>> 0 > PSP_NET_INET_FD_SETSIZE) {
+      if (wait.op === InetWaitOp_Select || wait.op === InetWaitOp_Poll) {
+        g_inetLastErrno[threadID] = ERROR_INET_EINVAL
+        return false
+      }
+    }
+    if (wait.op === InetWaitOp_Select) {
+      for (i = 1; i < 4; i++) {
+        ok = ok && (!args[i] || Memory_IsValidRange(args[i], SCENETINETFDSET_SIZE))
+      }
+    } else if (wait.op === InetWaitOp_Poll && args[1]) {
+      ok = Memory_IsValidRange(args[0], args[1] * SCENETINETPOLLFD_SIZE)
+    }
+    if (!ok) {
+      g_inetLastErrno[threadID] = ERROR_INET_EFAULT
+    }
+    return ok
+  }
+
   // timeoutUs is below 0 to wait for ever. Returns whether the thread waits.
-  // InetWaitArgsValid: with invalid arguments it fails at the first look, 1 ms after.
-  function StartInetWait(sets, timeoutUs, invalid) {
+  function StartInetWait(op, args, timeoutUs) {
     var threadID = __KernelGetCurThread()
-    var wait
+    var firstPoll = usToCycles(INET_WAIT_POLL_US)
+    var deadline = -1
     if (
       timeoutUs === 0 ||
       timeoutUs === 1 ||
@@ -125328,43 +133656,88 @@
     ) {
       return false
     }
-    wait = { sets: sets, deadline: -1, invalid: invalid }
-    g_inetWaits[threadID] = wait
-    if (invalid && (timeoutUs < 0 || timeoutUs > 1000 - INET_TIMEOUT_LATE_US)) {
-      timeoutUs = 1000 - INET_TIMEOUT_LATE_US
-    }
     if (timeoutUs > 0) {
       timeoutUs = Math.max(timeoutUs + INET_TIMEOUT_LATE_US, INET_TIMEOUT_MIN_US)
-      timeoutUs = usToCycles(timeoutUs)
-      wait.deadline = CoreTiming_GetTicks() + timeoutUs
-      CoreTiming_ScheduleEvent(timeoutUs, eventInetWaitPoll, threadID)
+      deadline = CoreTiming_GetTicks() + usToCycles(timeoutUs)
+      firstPoll = Math.min(firstPoll, usToCycles(timeoutUs))
     }
+    g_inetWaits[threadID] = {
+      op: op,
+      args: args.concat([0, 0, 0, 0]).slice(0, 6),
+      deadline: deadline,
+    }
+    CoreTiming_ScheduleEvent(firstPoll, eventInetWaitPoll, threadID)
     __KernelWaitCurThread(WAITTYPE_NET, INET_WAIT_ID, 0, 0, false, "inet wait")
     return true
   }
 
+  // Looks again at a wait. One of a saved state may be of a socket: there are none
+  // after a load, in PPSSPP either. Returns 0 if it goes on.
+  function TryInetOp(threadID, wait) {
+    var args = wait.args
+    if (wait.op === InetWaitOp_Poll) {
+      return TryPoll(args[0], args[1])
+    }
+    if (
+      wait.op !== InetWaitOp_Select ||
+      CountFdSetSockets(MIN_VALID_INET_SOCKET, args[0], args.slice(1, 4)) > 0
+    ) {
+      g_inetLastErrno[threadID] = ERROR_INET_EBADF
+      return -1
+    }
+    return 0
+  }
+
   function __NetInetWaitPoll(threadID, _cyclesLate) {
     var wait = g_inetWaits[threadID]
-    // The event may be of a wait that something else ended, before this one.
-    if (!wait || wait.deadline < 0 || CoreTiming_GetTicks() < wait.deadline) {
+    var now = CoreTiming_GetTicks()
+    var result = 0
+    var next
+    if (!wait) {
+      return
+    }
+    if (__KernelGetWaitID(threadID, WAITTYPE_NET) !== INET_WAIT_ID) {
+      delete g_inetWaits[threadID]
+      return
+    }
+    result = InetWaitArgsValid(wait, threadID) ? TryInetOp(threadID, wait) : -1
+    if (result === 0 && (wait.deadline < 0 || now < wait.deadline)) {
+      next = usToCycles(INET_WAIT_POLL_US)
+      if (wait.deadline >= 0) {
+        next = Math.min(next, wait.deadline - now)
+      }
+      CoreTiming_ScheduleEvent(next, eventInetWaitPoll, threadID)
       return
     }
     delete g_inetWaits[threadID]
-    if (__KernelGetWaitID(threadID, WAITTYPE_NET) !== INET_WAIT_ID) {
-      return
+    if (result === 0) {
+      result = InetWouldBlockResult(wait.op, wait.args)
     }
-    if (wait.invalid) {
-      g_inetLastErrno[threadID] = ERROR_INET_EINVAL
-      __KernelResumeThreadFromWait(threadID, -1)
-    } else {
-      __KernelResumeThreadFromWait(threadID, InetWouldBlockResult(wait.sets))
-    }
+    __KernelResumeThreadFromWait(threadID, result)
     __KernelReSchedule("inet wait done")
   }
 
   // Worse than linear, as each socket costs more the further along the list.
   function InetPollUs(sockets, select) {
     return (select ? 15 : 10) + 3 * sockets + Math.floor((sockets * sockets) / 8)
+  }
+
+  // From the descriptor first on.
+  function CountFdSetSockets(first, nfds, sets) {
+    var sockets = 0
+    var bits
+    var fd
+    var i
+    for (fd = first; fd < nfds; fd++) {
+      bits = 0
+      for (i = 0; i < 3; i++) {
+        bits |= sets[i] ? Memory_Read_U8(sets[i] + (fd >> 3)) : 0
+      }
+      if (bits & (1 << (fd & 7))) {
+        sockets = sockets + 1
+      }
+    }
+    return sockets
   }
 
   function sceNetInetSelect(
@@ -125375,11 +133748,9 @@
     timeoutPtr
   ) {
     var sets = [readfdsPtr, writefdsPtr, exceptfdsPtr]
-    var sockets = 0
     var waitUs = -1
-    var bad = false
-    var bits
-    var fd
+    var sockets
+    var args
     var i
     if (!InetStackOk(0x1000)) {
       return -1
@@ -125403,32 +133774,32 @@
       waitUs = waitUs + (net_Read_U32(timeoutPtr) >>> 0) * 1000000
     }
     nfds = Math.min(nfds, PSP_NET_INET_FD_SETSIZE)
-    for (fd = 0; fd < nfds; fd++) {
-      bits = 0
-      for (i = 0; i < 3; i++) {
-        bits |= sets[i] ? Memory_Read_U8(sets[i] + (fd >> 3)) : 0
-      }
-      if (bits & (1 << (fd & 7))) {
-        sockets = sockets + 1
-        bad = bad || fd >= MIN_VALID_INET_SOCKET
-      }
-    }
-    if (bad) {
+    sockets = CountFdSetSockets(0, nfds, sets)
+    args = [nfds].concat(sets)
+    if (CountFdSetSockets(MIN_VALID_INET_SOCKET, nfds, sets) > 0) {
       // Fails, leaving the sets alone (pspautotests net/inet/polledge).
       SetInetErrno(ERROR_INET_EBADF)
       hleEatMicro(InetPollUs(sockets, true))
       return -1
     }
     // Nothing to check: a select() used as a sleep.
-    if (StartInetWait(sets, waitUs, nfds < 0)) {
+    if (StartInetWait(InetWaitOp_Select, args, waitUs)) {
       return 0
     }
     hleEatMicro(InetPollUs(sockets, true))
-    return InetWouldBlockResult(sets)
+    return InetWouldBlockResult(InetWaitOp_Select, args)
+  }
+
+  function TryPoll(fdsPtr, nfds) {
+    var i
+    for (i = 0; i < nfds; i++) {
+      net_Write_U16(INET_POLLNVAL, fdsPtr + i * SCENETINETPOLLFD_SIZE + 6)
+    }
+    return nfds
   }
 
   function sceNetInetPoll(fdsPtr, nfds, timeout) {
-    var i
+    var waitUs = timeout < 0 ? -1 : timeout * 1000
     if (!InetStackOk(0x1000)) {
       return -1
     }
@@ -125437,10 +133808,8 @@
     if (!InetValidRange(fdsPtr, nfds * SCENETINETPOLLFD_SIZE)) {
       return -1
     }
-    for (i = 0; i < nfds; i++) {
-      net_Write_U16(INET_POLLNVAL, fdsPtr + i * SCENETINETPOLLFD_SIZE + 6)
-    }
-    if (nfds === 0 && StartInetWait([], timeout < 0 ? -1 : timeout * 1000, false)) {
+    TryPoll(fdsPtr, nfds)
+    if (nfds === 0 && StartInetWait(InetWaitOp_Poll, [fdsPtr, nfds], waitUs)) {
       return 0
     }
     hleEatMicro(InetPollUs(nfds, false))
@@ -125494,6 +133863,8 @@
   var PSP_NET_APCTL_STATE_GETTING_IP = 3
   var PSP_NET_APCTL_STATE_GOT_IP = 4
   var PSP_NET_APCTL_EVENT_DISCONNECT_REQUEST = 5
+  var PSP_NET_APCTL_EVENT_ERROR = 6
+  var APCTL_EVENT_INTERNAL_WAIT = 0x1000
 
   var MAX_APCTL_HANDLERS = 32
   var MAX_APCTL_GAME_HANDLERS = 2 // Through sceNetApctlAddHandler
@@ -125523,6 +133894,8 @@
   var apctlThreadHackAddr = 0
   var apctlThreadID = 0
   var apctlStateEvent = -1
+  var actionAfterApctlMipsCall = -1
+  var netApctlInfoId = 0 // of the last connection
   var apctlEvents = [] // [oldState, newState, event, error]
 
   // The IDs of an object with numbers for names, in order.
@@ -125541,24 +133914,24 @@
     return id
   }
 
-  // JS: the thread and the new state are in the user data of the event, that
-  // here is an object.
-  function __ApctlState(data, _cyclesLate) {
-    if (__KernelGetWaitID(data.thread, WAITTYPE_NET) !== data.uid) {
+  // The user data of many events: the current thread in the high word, and an ID.
+  function net_threadParam(uid) {
+    return u64(uid, __KernelGetCurThread())
+  }
+
+  function __ApctlState(userdata, _cyclesLate) {
+    var threadID = hi32(userdata)
+    if (__KernelGetWaitID(threadID, WAITTYPE_NET) !== lo32(userdata)) {
       return
     }
-    netApctlState = data.newState
-    __KernelResumeThreadFromWait(data.thread, 0)
+    netApctlState = __KernelGetWaitValue(threadID)
+    __KernelResumeThreadFromWait(threadID, 0)
   }
 
   // Changes the state after a delay and before the callback runs.
   function ScheduleApctlState(event, newState, usec, reason) {
     var uid = event + 1
-    CoreTiming_ScheduleEvent(usToCycles(usec), apctlStateEvent, {
-      thread: __KernelGetCurThread(),
-      uid: uid,
-      newState: newState,
-    })
+    CoreTiming_ScheduleEvent(usToCycles(usec), apctlStateEvent, net_threadParam(uid))
     __KernelWaitCurThread(WAITTYPE_NET, uid, newState, 0, false, reason)
   }
 
@@ -125604,6 +133977,50 @@
       "__NetApctlCallbacks",
       "apctlThreadHack"
     )
+    actionAfterMatchingMipsCall = __KernelRegisterActionType(
+      AfterMatchingMipsCall_Create
+    )
+    actionAfterAdhocMipsCall = __KernelRegisterActionType(AfterAdhocMipsCall_Create)
+    actionAfterApctlMipsCall = __KernelRegisterActionType(AfterApctlMipsCall_Create)
+  }
+
+  // It does nothing: only a saved state shows that it is there.
+  function AfterApctlMipsCall() {
+    this.handlerID = -1
+    this.oldState = 0
+    this.newState = 0
+    this.event = 0
+    this.error = 0
+    this.argsAddr = 0
+  }
+
+  function AfterApctlMipsCall_Create() {
+    return new AfterApctlMipsCall()
+  }
+
+  AfterApctlMipsCall.prototype.DoState = function (p) {
+    if (!p.Section("AfterApctlMipsCall", 1)) {
+      return
+    }
+    this.handlerID = Do_s32(p, this.handlerID)
+    this.oldState = Do_s32(p, this.oldState)
+    this.newState = Do_s32(p, this.newState)
+    this.event = Do_s32(p, this.event)
+    this.error = Do_s32(p, this.error)
+    this.argsAddr = Do_u32(p, this.argsAddr)
+    p.EndSection()
+  }
+
+  AfterApctlMipsCall.prototype.run = function (_call) {}
+
+  // args: [oldState, newState, event, error]
+  AfterApctlMipsCall.prototype.SetData = function (handlerID, args, argsAddr) {
+    this.handlerID = handlerID
+    this.oldState = args[0]
+    this.newState = args[1]
+    this.event = args[2]
+    this.error = args[3]
+    this.argsAddr = argsAddr
   }
 
   function __NetInit() {
@@ -125635,33 +134052,148 @@
     __ResetInitNetLib()
   }
 
+  function net_doHandler(p, x) {
+    var handler = x || { entryPoint: 0, argument: 0 }
+    handler.entryPoint = Do_u32(p, handler.entryPoint)
+    handler.argument = Do_u32(p, handler.argument)
+    return handler
+  }
+
+  // SceNetApctlInfoInternal. A text is kept with one character for each byte.
+  function net_doApctlInfo(p) {
+    var types = { 1: Do_u8, 2: Do_u16, 4: Do_u32 }
+    var start = p.pos
+    var name
+    var size
+    var old
+    var text
+    var i
+    var j
+    for (i = 0; i < apctlInfoFields.length; i++) {
+      name = apctlInfoFields[i][0]
+      size = apctlInfoFields[i][1]
+      if (typeof netApctlInfo[name] === "string") {
+        old = netApctlInfo[name]
+        text = ""
+        for (j = 0; j < size; j++) {
+          text = text + String.fromCharCode(Do_u8(p, old.charCodeAt(j) | 0))
+        }
+        netApctlInfo[name] = text
+      } else {
+        DoPadding(p, -(p.pos - start) & (size - 1))
+        netApctlInfo[name] = types[size](p, netApctlInfo[name])
+      }
+    }
+  }
+
+  function net_doApctlEvent(p, x) {
+    var ev = x || [0, 0, 0, 0]
+    var i
+    for (i = 0; i < 4; i++) {
+      ev[i] = Do_u32(p, ev[i])
+    }
+    // ArgsAddr: not known yet
+    DoPadding(p, 4)
+    return ev
+  }
+
+  function __NetDoState(p) {
+    var s
+    var cur_netInited = g_netInited
+    var cur_netInetInited = netInetInited
+    var cur_netApctlInited = g_netApctlInited
+    var i
+    s = p.Section("sceNet", 9, 4)
+    if (!s) {
+      return
+    }
+    g_netInited = Do_bool(p, g_netInited)
+    netInetInited = Do_bool(p, netInetInited)
+    g_netApctlInited = Do_bool(p, g_netApctlInited)
+    DoMap(p, apctlHandlers, Do_s32, net_doHandler)
+    for (i = 0; i < 3; i++) {
+      netMallocStat[i] = Do_s32(p, netMallocStat[i])
+    }
+    netDropRate = Do_u32(p, netDropRate)
+    netDropDuration = Do_u32(p, netDropDuration)
+    netPoolAddr = Do_u32(p, netPoolAddr)
+    netThread1Addr = Do_u32(p, netThread1Addr)
+    netThread2Addr = Do_u32(p, netThread2Addr)
+    netApctlState = Do_s32(p, netApctlState)
+    net_doApctlInfo(p)
+    actionAfterApctlMipsCall = Do_s32(p, actionAfterApctlMipsCall)
+    if (actionAfterApctlMipsCall !== -1) {
+      __KernelRestoreActionType(actionAfterApctlMipsCall, AfterApctlMipsCall_Create)
+    }
+    apctlThreadHackAddr = Do_u32(p, apctlThreadHackAddr)
+    apctlThreadID = Do_s32(p, apctlThreadID)
+    apctlStateEvent = CoreTiming_RestoreRegisterEvent(
+      s >= 5 ? Do_s32(p, apctlStateEvent) : -1,
+      "__ApctlState",
+      __ApctlState
+    )
+    if (s >= 6) {
+      netApctlInfoId = Do_s32(p, netApctlInfoId)
+      net_doApctlInfo(p)
+    } else if (p.mode === MODE_READ) {
+      netApctlInfoId = 0
+      NetApctl_InitDefaultInfo()
+    }
+    if (s >= 7) {
+      DoVector(p, apctlEvents, net_doApctlEvent)
+      apctlProdCodeAddr = Do_u32(p, apctlProdCodeAddr)
+    } else if (p.mode === MODE_READ) {
+      apctlEvents.length = 0
+      apctlProdCodeAddr = 0
+    }
+    __NetInetDoState(p, s >= 8, s >= 9)
+    if (p.mode === MODE_READ) {
+      // As in PPSSPP, they stay as they were.
+      g_netApctlInited = cur_netApctlInited
+      netInetInited = cur_netInetInited
+      g_netInited = cur_netInited
+      __NetResolverShutdown()
+    }
+    p.EndSection()
+  }
+
   // The thread of apctl. It also runs the callbacks of sceNpAuth.
   function __NetApctlCallbacks() {
     var delayus = 10000
+    var stateDelayUs = APCTL_DISCONNECT_DELAY_US
     var args
     var ids
     var handler
+    var after
     var i
     hleSkipDeadbeef()
     if (NpAuthProcessEvents()) {
       delayus = adhocEventDelay + adhocExtraDelay
     }
     if (apctlEvents.length > 0) {
-      // PSP_NET_APCTL_EVENT_DISCONNECT_REQUEST
       args = apctlEvents.shift()
-      netApctlState = args[1]
+      if (args[2] === APCTL_EVENT_INTERNAL_WAIT) {
+        sceKernelDelayThread(args[3])
+        return
+      }
+      if (args[2] === PSP_NET_APCTL_EVENT_DISCONNECT_REQUEST) {
+        netApctlState = args[1]
+      } else {
+        // JS: a connection or a scan that was on its way in a saved state of PPSSPP.
+        apctlEvents = []
+        args[2] = PSP_NET_APCTL_EVENT_ERROR
+        args[3] = args[3] || SCE_NET_APCTL_ERROR_WLAN_SWITCH_OFF
+        stateDelayUs = adhocEventPollDelay
+      }
       args[1] = PSP_NET_APCTL_STATE_DISCONNECTED
       ids = net_ids(apctlHandlers)
       for (i = 0; i < ids.length; i++) {
         handler = apctlHandlers[ids[i]]
-        hleEnqueueCall(handler.entryPoint, args.concat(handler.argument))
+        after = __KernelCreateAction(actionAfterApctlMipsCall)
+        after.SetData(ids[i], args, handler.argument)
+        hleEnqueueCall(handler.entryPoint, args.concat(handler.argument), after)
       }
-      ScheduleApctlState(
-        args[2],
-        args[1],
-        APCTL_DISCONNECT_DELAY_US,
-        "apctl callback state"
-      )
+      ScheduleApctlState(args[2], args[1], stateDelayUs, "apctl callback state")
       return
     }
     // Long enough for the previous callback to end.
@@ -126262,6 +134794,12 @@
   var ADHOCCTL_EVENT_WOL = 6
   var ADHOCCTL_EVENT_WOL_INTERRUPT = 7
 
+  var ADHOC_CONNECT = 0
+  var ADHOC_CREATE = 1
+  var ADHOC_JOIN = 2
+
+  var OPCODE_CONNECT = 2
+
   var ADHOCCTL_STATE_DISCONNECTED = 0
   var ADHOCCTL_STATE_CONNECTED = 1
   var ADHOCCTL_STATE_DISCOVER = 4
@@ -126281,16 +134819,18 @@
   var netAdhocInited = false
   var netAdhocctlInited = false
   var netAdhocGameModeEntered = false
-  var netAdhocEnterGameModeTimeout = 0
+  var netAdhocEnterGameModeTimeout = 15000000
   var gameModeEnterTimeUs = 0
   var threadAdhocID = 0
   var dummyThreadHackAddr = 0
+  var adhocConnectionType = ADHOC_CONNECT
   var adhocctlState = ADHOCCTL_STATE_DISCONNECTED
   var adhocctlCurrentMode = ADHOCCTL_MODE_NONE
   var isAdhocctlBusy = false
   var adhocctlEvents = [] // [event, error]
   var adhocctlHandlers = {} // id: { entryPoint, argument }
-  var adhocctlRequested = false // adhocctlRequests: only one can be waiting
+  // id: { opcode, group }. Only one can be waiting, 1.
+  var adhocctlRequests = {}
   var adhocctlRequestTimeUs = 0
   var adhocctlDisconnectFromGameMode = false
   var adhocctlDeliveringError = 0
@@ -126302,7 +134842,10 @@
   var adhocctlNotifyEvent = -1
   var adhocctlStateEvent = -1
   var adhocctlPollEvent = -1
+  var adhocSocketNotifyEvent = -1
   var gameModeNotifyEvent = -1
+  var actionAfterAdhocMipsCall = -1
+  var actionAfterMatchingMipsCall = -1
   var masterGameModeMac = null // masterGameModeArea, when it has data
   var replicaGameModeAreas = [] // { id, mac }
   var gameModeMacs = [] // Members of the game mode, as text
@@ -126349,7 +134892,8 @@
 
   // JS: PPSSPP makes here the socket of the game mode once there are the master
   // and all the replicas, which without WLAN gives -1 and ends the wait.
-  function __GameModeNotify(threadID, cyclesLate) {
+  function __GameModeNotify(userdata, cyclesLate) {
+    var threadID = hi32(userdata)
     if (netAdhocGameModeEntered && masterGameModeMac !== null) {
       if (replicaGameModeAreas.length === gameModeMacs.length - 1) {
         ResumeGameModeWait(threadID, false, -1)
@@ -126358,7 +134902,7 @@
       CoreTiming_ScheduleEvent(
         usToCycles(GAMEMODE_UPDATE_INTERVAL) - cyclesLate,
         gameModeNotifyEvent,
-        threadID
+        userdata
       )
       return
     }
@@ -126393,11 +134937,22 @@
     )
   }
 
-  function __AdhocctlNotify(threadID, _cyclesLate) {
+  // JS: there are no sockets, so that this is only what is left of a wait for one in
+  // a saved state.
+  function __AdhocSocketNotify(userdata, _cyclesLate) {
+    var threadID = hi32(userdata)
+    if (__KernelGetWaitID(threadID, WAITTYPE_NET) !== 0) {
+      __KernelResumeThreadFromWait(threadID, SCE_NET_ADHOC_ERROR_TIMEOUT)
+    }
+  }
+
+  function __AdhocctlNotify(userdata, _cyclesLate) {
+    var threadID = hi32(userdata)
+    var uid = lo32(userdata)
     if (__KernelGetWaitID(threadID, WAITTYPE_NET) === 0) {
       return
     }
-    if (!adhocctlRequested) {
+    if (!adhocctlRequests.hasOwnProperty(uid)) {
       __KernelResumeThreadFromWait(threadID, SCE_NET_ADHOCCTL_ERROR_BUSY)
       return
     }
@@ -126406,44 +134961,46 @@
       SCE_NET_ADHOCCTL_ERROR_WLAN_SWITCH_OFF,
       0
     )
-    adhocctlRequested = false
+    delete adhocctlRequests[uid]
   }
 
-  function __AdhocctlState(data, _cyclesLate) {
-    if (__KernelGetWaitID(data.thread, WAITTYPE_NET) === 0) {
+  function __AdhocctlState(userdata, _cyclesLate) {
+    var threadID = hi32(userdata)
+    if (__KernelGetWaitID(threadID, WAITTYPE_NET) === 0) {
       return
     }
-    adhocctlState = __KernelGetWaitValue(data.thread)
-    NetAdhocDiscover_OnAdhocctlEvent(data.event, adhocctlDeliveringError)
+    adhocctlState = __KernelGetWaitValue(threadID)
+    NetAdhocDiscover_OnAdhocctlEvent(lo32(userdata) - 1, adhocctlDeliveringError)
     if (net_ids(adhocctlHandlers).length === 0) {
       isAdhocctlBusy = false
     }
-    __KernelResumeThreadFromWait(data.thread, 0)
+    __KernelResumeThreadFromWait(threadID, 0)
   }
 
   // Used to block while a request goes out to the adhoc server.
-  function WaitBlockingAdhocctlSocket(usec, reason) {
-    if (adhocctlRequested) {
+  function WaitBlockingAdhocctlSocket(request, usec, reason) {
+    if (adhocctlRequests.hasOwnProperty(1)) {
       return SCE_NET_ADHOCCTL_ERROR_BUSY
     }
     adhocctlRequestTimeUs = CoreTiming_GetGlobalTimeUs()
-    adhocctlRequested = true
+    adhocctlRequests[1] = request
     CoreTiming_ScheduleEvent(
       usToCycles(usec),
       adhocctlNotifyEvent,
-      __KernelGetCurThread()
+      net_threadParam(1)
     )
-    __KernelWaitCurThread(WAITTYPE_NET, 1, 0, 0, false, reason)
+    __KernelWaitCurThread(WAITTYPE_NET, 1, request.opcode, 0, false, reason)
     // The result comes with the event.
     return 0
   }
 
   // Changes the state after a delay and before the callback runs.
   function ScheduleAdhocctlState(event, newState, usec, reason) {
-    CoreTiming_ScheduleEvent(usToCycles(usec), adhocctlStateEvent, {
-      thread: __KernelGetCurThread(),
-      event: event,
-    })
+    CoreTiming_ScheduleEvent(
+      usToCycles(usec),
+      adhocctlStateEvent,
+      net_threadParam(event + 1)
+    )
     __KernelWaitCurThread(WAITTYPE_NET, event + 1, newState, 0, false, reason)
   }
 
@@ -126454,7 +135011,7 @@
     CoreTiming_ScheduleEvent(
       usToCycles(GAMEMODE_INIT_DELAY),
       gameModeNotifyEvent,
-      __KernelGetCurThread()
+      net_threadParam(0)
     )
     return 0
   }
@@ -126473,6 +135030,110 @@
     return left > 0 ? left : 0
   }
 
+  function StartFriendFinder() {
+    if (!CoreTiming_IsScheduled(adhocctlPollEvent)) {
+      CoreTiming_ScheduleEvent(
+        usToCycles(ADHOCCTL_POLL_INTERVAL_US),
+        adhocctlPollEvent,
+        0
+      )
+    }
+  }
+
+  function adhoc_doRequest(p, x) {
+    var request = x || { opcode: 0, group: "" }
+    var group = new Uint8Array(8)
+    var i
+    request.opcode = Do_u8(p, request.opcode)
+    for (i = 0; i < 8; i++) {
+      group[i] = request.group.charCodeAt(i)
+    }
+    DoVoid(p, group, 8)
+    request.group = String.fromCharCode.apply(null, group)
+    return request
+  }
+
+  function __NetAdhocDoState(p) {
+    var s
+    s = p.Section("sceNetAdhoc", 13, 8)
+    if (!s) {
+      return
+    }
+    netAdhocInited = Do_bool(p, netAdhocInited)
+    netAdhocctlInited = Do_bool(p, netAdhocctlInited)
+    netAdhocMatchingInited = Do_bool(p, netAdhocMatchingInited)
+    DoMap(p, adhocctlHandlers, Do_s32, net_doHandler)
+
+    actionAfterMatchingMipsCall = Do_s32(p, actionAfterMatchingMipsCall)
+    if (actionAfterMatchingMipsCall !== -1) {
+      __KernelRestoreActionType(
+        actionAfterMatchingMipsCall,
+        AfterMatchingMipsCall_Create
+      )
+    }
+    dummyThreadHackAddr = Do_u32(p, dummyThreadHackAddr)
+    actionAfterAdhocMipsCall = Do_s32(p, actionAfterAdhocMipsCall)
+    if (actionAfterAdhocMipsCall !== -1) {
+      __KernelRestoreActionType(actionAfterAdhocMipsCall, AfterAdhocMipsCall_Create)
+    }
+    matchingThreadHackAddr = Do_u32(p, matchingThreadHackAddr)
+    threadAdhocID = Do_s32(p, threadAdhocID)
+    DoVector(p, matchingThreads, Do_s32)
+
+    adhocConnectionType = Do_s32(p, adhocConnectionType)
+    adhocctlState = Do_s32(p, adhocctlState)
+    adhocctlNotifyEvent = Do_s32(p, adhocctlNotifyEvent)
+    adhocSocketNotifyEvent = Do_s32(p, adhocSocketNotifyEvent)
+    adhocctlNotifyEvent = CoreTiming_RestoreRegisterEvent(
+      adhocctlNotifyEvent,
+      "__AdhocctlNotify",
+      __AdhocctlNotify
+    )
+    adhocSocketNotifyEvent = CoreTiming_RestoreRegisterEvent(
+      adhocSocketNotifyEvent,
+      "__AdhocSocketNotify",
+      __AdhocSocketNotify
+    )
+    gameModeNotifyEvent = CoreTiming_RestoreRegisterEvent(
+      Do_s32(p, gameModeNotifyEvent),
+      "__GameModeNotify",
+      __GameModeNotify
+    )
+    adhocctlStateEvent = CoreTiming_RestoreRegisterEvent(
+      Do_s32(p, adhocctlStateEvent),
+      "__AdhocctlState",
+      __AdhocctlState
+    )
+    isAdhocctlBusy = Do_bool(p, isAdhocctlBusy)
+    netAdhocGameModeEntered = Do_bool(p, netAdhocGameModeEntered)
+    netAdhocEnterGameModeTimeout = Do_s32(p, netAdhocEnterGameModeTimeout)
+    // Not saved: it gets its whole time again. Also after a save, as in PPSSPP.
+    gameModeEnterTimeUs = CoreTiming_GetGlobalTimeUs()
+    if (s >= 9) {
+      DoMap(p, adhocctlRequests, Do_s32, adhoc_doRequest)
+    } else {
+      adhocctlRequests = {}
+    }
+    if (s >= 10) {
+      DoVoid(p, adhocProductCode, SCENETADHOCCTLADHOCID_SIZE)
+    }
+    adhocctlPollEvent = CoreTiming_RestoreRegisterEvent(
+      s >= 11 ? Do_s32(p, adhocctlPollEvent) : -1,
+      "__AdhocctlPoll",
+      __AdhocctlPoll
+    )
+    adhocctlRequestTimeUs = s >= 12 ? Do_u64(p, adhocctlRequestTimeUs) : 0
+    DoNetAdhocMatchingPollEvent(p, s >= 13)
+
+    if (p.mode === MODE_READ) {
+      adhocctlEvents = []
+      if (netAdhocctlInited) {
+        StartFriendFinder()
+      }
+    }
+    p.EndSection()
+  }
+
   function __NetAdhocInit() {
     netAdhocInited = false
     netAdhocctlInited = false
@@ -126484,13 +135145,17 @@
     adhocctlEvents = []
     adhocctlHandlers = {}
     adhocctlKernelHandlers = {}
-    adhocctlRequested = false
+    adhocctlRequests = {}
     adhocctlSleepState = ADHOCCTL_STATE_DISCONNECTED
     discoverStep = DiscoverStep_None
     deleteAllGMB()
     adhocctlNotifyEvent = CoreTiming_RegisterEvent(
       "__AdhocctlNotify",
       __AdhocctlNotify
+    )
+    adhocSocketNotifyEvent = CoreTiming_RegisterEvent(
+      "__AdhocSocketNotify",
+      __AdhocSocketNotify
     )
     gameModeNotifyEvent = CoreTiming_RegisterEvent(
       "__GameModeNotify",
@@ -126549,14 +135214,7 @@
     if (threadAdhocID > 0) {
       __KernelStartThread(threadAdhocID, 0, 0)
     }
-    // StartFriendFinder
-    if (!CoreTiming_IsScheduled(adhocctlPollEvent)) {
-      CoreTiming_ScheduleEvent(
-        usToCycles(ADHOCCTL_POLL_INTERVAL_US),
-        adhocctlPollEvent,
-        0
-      )
-    }
+    StartFriendFinder()
     hleEatMicro(adhocDefaultDelay)
     return 0
   }
@@ -126764,7 +135422,11 @@
       return SCE_NET_ADHOCCTL_ERROR_BUSY
     }
     isAdhocctlBusy = true
-    return WaitBlockingAdhocctlSocket(ADHOCCTL_REQUEST_US, "adhocctl connect")
+    return WaitBlockingAdhocctlSocket(
+      { opcode: OPCODE_CONNECT, group: groupName },
+      ADHOCCTL_REQUEST_US,
+      "adhocctl connect"
+    )
   }
 
   // For sceUtilityNetconf.
@@ -126813,6 +135475,7 @@
       return 0
     }
     deleteAllGMB()
+    adhocConnectionType = ADHOC_CREATE
     gameModeMacs.push(adhoc_localMac())
     return adhoc_enterGameMode(groupName, timeout)
   }
@@ -126831,6 +135494,7 @@
       return SCE_NET_ADHOCCTL_ERROR_INVALID_ARG
     }
     deleteAllGMB()
+    adhocConnectionType = ADHOC_JOIN
     gameModeMacs.push(adhoc_macString(hostMacAddr))
     return adhoc_enterGameMode(groupName, timeout)
   }
@@ -127076,10 +135740,38 @@
     return SCE_NET_ADHOC_ERROR_INVALID_SOCKET_ID
   }
 
-  var AfterAdhocMipsCall = {
-    run: function () {
-      isAdhocctlBusy = false
-    },
+  function AfterAdhocMipsCall() {
+    this.HandlerID = -1
+    this.EventID = -1
+    this.argsAddr = 0
+  }
+
+  function AfterAdhocMipsCall_Create() {
+    return new AfterAdhocMipsCall()
+  }
+
+  AfterAdhocMipsCall.prototype.DoState = function (p) {
+    var s
+    s = p.Section("AfterAdhocMipsCall", 4, 1)
+    if (!s) {
+      return
+    }
+    if (s >= 3) {
+      this.HandlerID = Do_s32(p, this.HandlerID)
+      this.EventID = Do_s32(p, this.EventID)
+      this.argsAddr = Do_u32(p, this.argsAddr)
+    }
+    p.EndSection()
+  }
+
+  AfterAdhocMipsCall.prototype.run = function (_call) {
+    isAdhocctlBusy = false
+  }
+
+  AfterAdhocMipsCall.prototype.SetData = function (handlerID, eventId, argsAddr) {
+    this.HandlerID = handlerID
+    this.EventID = eventId
+    this.argsAddr = argsAddr
   }
 
   // The thread of adhocctl.
@@ -127088,6 +135780,8 @@
     var delayus = adhocEventPollDelay
     var params
     var flags
+    var handler
+    var after
     var ids
     var i
     hleSkipDeadbeef()
@@ -127114,10 +135808,13 @@
     ids = net_ids(adhocctlHandlers)
     for (i = 0; i < ids.length; i++) {
       if (flags !== ADHOCCTL_EVENT_DISCOVER || adhocctlKernelHandlers[ids[i]]) {
+        handler = adhocctlHandlers[ids[i]]
+        after = __KernelCreateAction(actionAfterAdhocMipsCall)
+        after.SetData(ids[i], flags, handler.argument)
         hleEnqueueCall(
-          adhocctlHandlers[ids[i]].entryPoint,
-          [flags, params[1], adhocctlHandlers[ids[i]].argument],
-          AfterAdhocMipsCall
+          handler.entryPoint,
+          [flags, params[1], handler.argument],
+          after
         )
       }
     }
@@ -127588,6 +136285,48 @@
   // there is never one to stop or delete, and no thread that delivers its events.
   var netAdhocMatchingInited = false
   var matchingThreadHackAddr = 0
+  var matchingThreads = [] // their IDs: only a saved state can have them
+  var matchingPollEvent = -1
+
+  // JS: there is nothing to look at.
+  function __NetMatchingPoll(_userdata, _cyclesLate) {}
+
+  function DoNetAdhocMatchingPollEvent(p, saved) {
+    matchingPollEvent = CoreTiming_RestoreRegisterEvent(
+      saved ? Do_s32(p, matchingPollEvent) : -1,
+      "__NetMatchingPoll",
+      __NetMatchingPoll
+    )
+  }
+
+  // proAdhoc.cpp. JS: only a call that was on its way in a saved state has it.
+  function AfterMatchingMipsCall() {
+    this.EventID = -1
+    this.contextID = -1
+    this.bufAddr = 0
+  }
+
+  function AfterMatchingMipsCall_Create() {
+    return new AfterMatchingMipsCall()
+  }
+
+  AfterMatchingMipsCall.prototype.DoState = function (p) {
+    var s
+    s = p.Section("AfterMatchingMipsCall", 4, 1)
+    if (!s) {
+      return
+    }
+    this.EventID = Do_s32(p, this.EventID)
+    this.contextID = s >= 4 ? Do_s32(p, this.contextID) : -1
+    this.bufAddr = s >= 4 ? Do_u32(p, this.bufAddr) : 0
+    p.EndSection()
+  }
+
+  AfterMatchingMipsCall.prototype.run = function (_call) {
+    if (Memory_IsValidAddress(this.bufAddr)) {
+      userMemory.Free(this.bufAddr)
+    }
+  }
 
   function sceNetAdhocMatchingInit(_memsize) {
     if (netAdhocMatchingInited) {
@@ -127599,6 +136338,9 @@
 
   // This one, of sceNetTerm, leaves the library started: only the contexts end.
   function NetAdhocMatching_Term() {
+    if (netAdhocMatchingInited) {
+      matchingThreads = []
+    }
     return 0
   }
 
@@ -127645,6 +136387,11 @@
 
   function __NetAdhocMatchingInit() {
     netAdhocMatchingInited = false
+    matchingThreads = []
+    matchingPollEvent = CoreTiming_RegisterEvent(
+      "__NetMatchingPoll",
+      __NetMatchingPoll
+    )
   }
 
   function __NetAdhocMatchingShutdown() {
@@ -127679,6 +136426,18 @@
     ccc_errorSJIS = 0
     ccc_ucs2jisTable = 0
     ccc_jis2ucsTable = 0
+  }
+
+  function __CccDoState(p) {
+    if (!p.Section("sceCcc", 1)) {
+      return
+    }
+    ccc_errorUTF8 = Do_u16(p, ccc_errorUTF8)
+    ccc_errorUTF16 = Do_u16(p, ccc_errorUTF16)
+    ccc_errorSJIS = Do_u16(p, ccc_errorSJIS)
+    ccc_ucs2jisTable = Do_u32(p, ccc_ucs2jisTable)
+    ccc_jis2ucsTable = Do_u32(p, ccc_jis2ucsTable)
+    p.EndSection()
   }
 
   // The converters walk the source to its terminator, so it has to have one.
@@ -128385,6 +137144,18 @@
     npdrm_isLicenseeKeySet = false
   }
 
+  function __NpDrmDoState(p) {
+    if (!p.Section("sceNpDrm", 1, 0)) {
+      if (p.mode === MODE_READ) {
+        __NpDrmInit()
+      }
+      return
+    }
+    npdrm_isLicenseeKeySet = Do_bool(p, npdrm_isLicenseeKeySet)
+    DoArray(p, npdrm_licenseeKey, PSP_NPDRM_LICENSEE_KEY_LENGTH)
+    p.EndSection()
+  }
+
   // Whether the file starts as an encrypted EDAT file, "\0PSPEDAT".
   function npdrm_isEncrypted(fileHandle) {
     var header = new Uint8Array(8)
@@ -129030,6 +137801,19 @@
 
   function __AACShutdown() {
     g_aacMap = {}
+  }
+
+  function __AACDoState(p) {
+    var s
+    s = p.Section("sceAAC", 1, 0)
+    if (!s) {
+      if (p.mode === MODE_READ) {
+        __AACShutdown()
+      }
+      return
+    }
+    DoMap(p, g_aacMap, Do_u32, AuCtx_DoElement)
+    p.EndSection()
   }
 
   function sceAacExit(id) {
@@ -130427,6 +139211,18 @@
     mjpegHeight = 0
   }
 
+  function __JpegDoState(p) {
+    var s
+    s = p.Section("sceJpeg", 2, 1)
+    if (!s) {
+      return
+    }
+    mjpegWidth = Do_s32(p, mjpegWidth)
+    mjpegHeight = Do_s32(p, mjpegHeight)
+    mjpegInited = s >= 2 ? Do_s32(p, mjpegInited) : -1
+    p.EndSection()
+  }
+
   function jpeg_getWidthHeight(width, height) {
     return (width << 16) | height
   }
@@ -130945,10 +139741,13 @@
     "\x06\x00\x12\x00(\xc2\x99\x08\xc4\x0d\x8f\x08\x00\x00\xc0\xc0\xe0" +
     "\xe7\xff\x09\xf0\\\xbc\x096?\x1cA"
   var reg_root = null
-  var reg_overlay = {} // path: { name: value }, what the game wrote
+  // What the game wrote, path: { name: OverlayValue }. An OverlayValue is { type, str
+  // (of a STR, with its 0, or a BIN), intValue (the size of str), isDir }.
+  var reg_overlay = {}
+  var reg_openRegistryMode = 0
   var reg_openCount = 0
   var reg_handleGen = 0
-  var reg_openCategories = {} // handle: path
+  var reg_openCategories = {} // handle: { path, openMode }
 
   // The rest is zeros.
   function reg_bin(text, size) {
@@ -131356,6 +140155,7 @@
   function __RegInit() {
     reg_root = reg_makeRoot()
     reg_overlay = {}
+    reg_openRegistryMode = 0
     reg_openCount = 0
     reg_handleGen = 1337
     reg_openCategories = {}
@@ -131377,12 +140177,14 @@
     return value instanceof Uint8Array ? REG_BIN : REG_DIR
   }
 
-  function reg_sizeOf(value) {
+  // A key as LookupCategory gives it: [name, value, setting, size if it was written].
+  function reg_sizeOf(keyval) {
+    var value = keyval[1]
     switch (reg_typeOf(value)) {
       case REG_INT:
         return 4
       case REG_STR:
-        return value.length + 1
+        return keyval[3] === undefined ? value.length + 1 : keyval[3]
       case REG_BIN:
         return value.length
     }
@@ -131397,6 +140199,29 @@
       }
     }
     return -1
+  }
+
+  function reg_overlayKey(name, over) {
+    return [name, reg_overlayValue(over), undefined, over.intValue]
+  }
+
+  // An OverlayValue as those of reg_makeRoot.
+  function reg_overlayValue(over) {
+    var bytes
+    var str
+    if (over.type === REG_INT) {
+      return over.intValue
+    }
+    if (over.type === REG_DIR) {
+      return []
+    }
+    bytes = utf8Encode(over.str)
+    if (over.type === REG_BIN) {
+      return bytes
+    }
+    // The strings of the registry have a character for each byte.
+    str = String.fromCharCode.apply(null, bytes)
+    return str.charAt(str.length - 1) === "\0" ? str.slice(0, -1) : str
   }
 
   // The keys of a category: those of the dump, with the settings and what the
@@ -131430,9 +140255,9 @@
       for (k = 0; k < names.length; k++) {
         value = reg_find(keyvals, names[k])
         if (value < 0) {
-          keyvals.push([names[k], over[names[k]]])
+          keyvals.push(reg_overlayKey(names[k], over[names[k]]))
         } else if (!keyvals[value][2]) {
-          keyvals[value] = [names[k], over[names[k]]]
+          keyvals[value] = reg_overlayKey(names[k], over[names[k]])
         }
       }
       if (i === parts.length) {
@@ -131455,16 +140280,73 @@
       return 0
     }
     return (
-      LookupCategory(reg_openCategories[catHandle]) ||
+      LookupCategory(reg_openCategories[catHandle].path) ||
       SCE_REG_ERROR_CATEGORY_NOT_FOUND
     )
   }
 
-  function sceRegOpenRegistry(_regParamAddr, _mode, regHandleAddr) {
+  function reg_doOpenCategory(p, x) {
+    x = x || {}
+    x.path = Do_string(p, x.path)
+    x.openMode = Do_s32(p, x.openMode)
+    return x
+  }
+
+  function reg_doOverlayValue(p, x) {
+    x = x || {}
+    if (p.Section("RegOverlayValue", 1)) {
+      x.type = Do_s32(p, x.type)
+      x.str = Do_string(p, x.str)
+      x.intValue = Do_s32(p, x.intValue)
+      x.isDir = Do_bool(p, x.isDir)
+      p.EndSection()
+    }
+    return x
+  }
+
+  function reg_doOverlayCategory(p, x) {
+    x = x || {}
+    DoMap(p, x, Do_string, reg_doOverlayValue)
+    return x
+  }
+
+  function __RegDoState(p) {
+    var s
+    var handles
+    s = p.Section("sceReg", 4, 0)
+    if (!s) {
+      if (p.mode === MODE_READ) {
+        // Older states keep the values written this session.
+        handles = reg_overlay
+        __RegInit()
+        reg_overlay = handles
+      }
+      return
+    }
+    reg_openRegistryMode = Do_s32(p, reg_openRegistryMode)
+    DoMap(p, reg_openCategories, Do_s32, reg_doOpenCategory)
+    handles = Object.keys(reg_openCategories).map(Number)
+    // Anything with a category open had the registry open too.
+    reg_openCount = s >= 2 ? Do_s32(p, reg_openCount) : handles.length ? 1 : 0
+    if (s >= 3) {
+      reg_handleGen = Do_s32(p, reg_handleGen)
+    } else if (p.mode === MODE_READ) {
+      // Don't hand out a handle that's still open in the state.
+      reg_handleGen = Math.max(1337, Math.max.apply(null, handles.concat(0)) + 1)
+    }
+    // Values the game (or a plugin) wrote.
+    if (s >= 4) {
+      DoMap(p, reg_overlay, Do_string, reg_doOverlayCategory)
+    }
+    p.EndSection()
+  }
+
+  function sceRegOpenRegistry(_regParamAddr, mode, regHandleAddr) {
     // There is only one registry and its handle is 0.
     if (Memory_IsValid4AlignedAddress(regHandleAddr)) {
       Memory_Write_U32(0, regHandleAddr)
     }
+    reg_openRegistryMode = mode
     reg_openCount = reg_openCount + 1
     return 0
   }
@@ -131491,7 +140373,7 @@
     return 0
   }
 
-  function sceRegOpenCategory(regHandle, name, _mode, regHandleAddr) {
+  function sceRegOpenCategory(regHandle, name, mode, regHandleAddr) {
     var handle
     if (!Memory_IsValid4AlignedAddress(regHandleAddr)) {
       return -1
@@ -131512,7 +140394,7 @@
     }
     handle = reg_handleGen
     reg_handleGen = reg_handleGen + 1
-    reg_openCategories[handle] = name
+    reg_openCategories[handle] = { path: name, openMode: mode }
     Memory_Write_U32(handle, regHandleAddr)
     return 0
   }
@@ -131604,7 +140486,7 @@
       Memory_Write_U32(reg_typeOf(keyvals[index][1]), outTypeAddr)
     }
     if (Memory_IsValid4AlignedAddress(outSizeAddr)) {
-      Memory_Write_U32(reg_sizeOf(keyvals[index][1]), outSizeAddr)
+      Memory_Write_U32(reg_sizeOf(keyvals[index]), outSizeAddr)
     }
     return 0
   }
@@ -131613,7 +140495,8 @@
     return sceRegGetKeyInfo(catHandle, name, 0, typeAddr, sizeAddr)
   }
 
-  function reg_copyValue(value, bufAddr, size) {
+  function reg_copyValue(keyval, bufAddr, size) {
+    var value = keyval[1]
     var type = reg_typeOf(value)
     var n
     var i
@@ -131622,7 +140505,7 @@
         Memory_Write_U32(value, bufAddr)
       }
     } else if (type !== REG_DIR) {
-      n = Math.min(size, reg_sizeOf(value))
+      n = Math.min(size, reg_sizeOf(keyval))
       for (i = 0; i < n; i++) {
         Memory_Write_U8(
           type === REG_BIN ? value[i] : i < value.length ? value.charCodeAt(i) : 0,
@@ -131645,7 +140528,7 @@
     if (keyHandle < 0 || keyHandle >= keyvals.length) {
       return SCE_REG_ERROR_CATEGORY_NOT_FOUND
     }
-    return reg_copyValue(keyvals[keyHandle][1], bufAddr, size)
+    return reg_copyValue(keyvals[keyHandle], bufAddr, size)
   }
 
   function sceRegGetKeyValueByName(catHandle, name, bufAddr, size) {
@@ -131663,7 +140546,7 @@
       WARN_LOG("sceReg", "key with name '%s' not found", name)
       return -1
     }
-    return reg_copyValue(keyvals[index][1], bufAddr, size)
+    return reg_copyValue(keyvals[index], bufAddr, size)
   }
 
   // The INT keys of the font entries that chfont.prx (CLANNAD) writes with a
@@ -131673,12 +140556,17 @@
     " family_code style sub_style language_code region_code country_code" +
     " expire_date shadow_option num_fonts "
 
-  function reg_write(catHandle, name, value) {
-    var path = reg_openCategories[catHandle].replace(/^\//, "")
+  function reg_write(catHandle, name, type, str, intValue) {
+    var path = reg_openCategories[catHandle].path.replace(/^\//, "")
     if (!reg_overlay.hasOwnProperty(path)) {
       reg_overlay[path] = {}
     }
-    reg_overlay[path][name] = value
+    reg_overlay[path][name] = {
+      type: type,
+      str: str,
+      intValue: intValue,
+      isDir: type === REG_DIR,
+    }
   }
 
   function sceRegSetKeyValue(catHandle, name, bufAddr, size) {
@@ -131687,12 +140575,17 @@
     var type
     var value
     var setting
+    var str = ""
     if (name === null) {
       return -1
     }
     keyvals = reg_open(catHandle)
+    if (keyvals === 0) {
+      return 0
+    }
     if (typeof keyvals === "number") {
-      return keyvals
+      // It is made.
+      keyvals = []
     }
     // A value keeps the type of its key.
     index = reg_find(keyvals, name)
@@ -131713,21 +140606,19 @@
       if (!Memory_IsValidRange(bufAddr, size)) {
         return -1
       }
-      value = new Uint8Array(Memory_GetBytes(bufAddr, size))
-      if (type === REG_STR) {
-        value = String.fromCharCode.apply(null, value)
-        value = value.charAt(value.length - 1) === "\0" ? value.slice(0, -1) : value
+      value = size
+      str = utf8Decode(Memory_GetBytes(bufAddr, size), 0, size)
+      // The size of a STR includes its 0.
+      if (type === REG_STR && size > 0 && str.charAt(str.length - 1) !== "\0") {
+        str = str + "\0"
+        value = value + 1
       }
     }
+    reg_write(catHandle, name, type, str, value)
     if (setting) {
-      if (type === REG_STR) {
-        value = value.split("\0")[0]
-        value = utf8Decode(Memory_GetBytes(bufAddr, size), 0, value.length)
-      }
+      value = type === REG_STR ? str.split("\0")[0] : value
       g_Config[setting] =
         typeof g_Config[setting] === "boolean" ? value !== 0 : value
-    } else {
-      reg_write(catHandle, name, value)
     }
     return 0
   }
@@ -131748,17 +140639,7 @@
     if (typeof keyvals !== "number" && reg_find(keyvals, name) >= 0) {
       return SCE_REG_ERROR_KEY_ALREADY_EXISTS
     }
-    reg_write(
-      catHandle,
-      name,
-      type === REG_DIR
-        ? []
-        : type === REG_INT
-          ? 0
-          : type === REG_STR
-            ? ""
-            : reg_bin("", 0)
-    )
+    reg_write(catHandle, name, type, "", 0)
     return 0
   }
 
@@ -131838,14 +140719,41 @@
   var KERNEL_CALL_RET1 = 0x30
   var KERNEL_CALL_RET2 = 0x34
 
+  var actionKernelCallDone = -1
+
   // Copies v0 and v1 of the function to ret1 and ret2.
-  function KernelCallDone(argsAddr) {
-    this.argsAddr = argsAddr
+  function KernelCallDone() {
+    this.argsAddr = 0
   }
 
   KernelCallDone.prototype.run = function (_call) {
     Memory_Write_U32(R[2], this.argsAddr + KERNEL_CALL_RET1)
     Memory_Write_U32(R[3], this.argsAddr + KERNEL_CALL_RET2)
+  }
+
+  KernelCallDone.prototype.DoState = function (p) {
+    if (!p.Section("KernelCallDone", 1)) {
+      return
+    }
+    this.argsAddr = Do_u32(p, this.argsAddr)
+    p.EndSection()
+  }
+
+  function KernelCallDone_Create() {
+    return new KernelCallDone()
+  }
+
+  function __KUBridgeInit() {
+    actionKernelCallDone = __KernelRegisterActionType(KernelCallDone_Create)
+  }
+
+  function __KUBridgeDoState(p) {
+    if (!p.Section("KUBridge", 1, 0)) {
+      return
+    }
+    actionKernelCallDone = Do_s32(p, actionKernelCallDone)
+    __KernelRestoreActionType(actionKernelCallDone, KernelCallDone_Create)
+    p.EndSection()
   }
 
   function kuKernelLoadModule(path, flags, lmOptionAddr) {
@@ -131860,6 +140768,7 @@
   // the first eight arguments, those that go in registers.
   function kuKernelCall(func, argsAddr) {
     var args = []
+    var done
     var i
     if (
       !Memory_IsValidRange(argsAddr, KERNEL_CALL_RET2 + 4) ||
@@ -131876,7 +140785,9 @@
         WARN_LOG("sceKernel", "kuKernelCall: argument %d not passed", i + 1)
       }
     }
-    hleEnqueueCall(func, args, new KernelCallDone(argsAddr))
+    done = __KernelCreateAction(actionKernelCallDone)
+    done.argsAddr = argsAddr
+    hleEnqueueCall(func, args, done)
     return 0
   }
 
@@ -131952,15 +140863,85 @@
 
   // JS: the functions that only the menu of the custom firmware (vshctrl) needs
   // are left out: its settings, the UMD file, LZ4, the calls to guest functions...
+  // The variables that only they use keep what a state has.
   var sysctrl_userLevel = 0
+  var sysctrl_arkConfigAddr = 0
+  var sysctrl_seConfigAddr = 0
+  var sysctrl_umdFileAddr = 0
+  var sysctrl_bootConfIndex = 0
+  var sysctrl_discType = 0
+  var sysctrl_startModuleExtra = 0
+  var sysctrl_guestCallSlots = new Uint32Array(8)
+  // Major, minor and micro. ARK-4, as PPSSPP says without the files of ARK.
+  var sysctrl_arkVersion = new Int32Array([4, 0, 0])
+  var actionGuestCallDone = -1
 
-  // ARK-4, as PPSSPP says without the files of ARK.
+  // Returns the guest function's result as the syscall's.
+  function GuestCallDone() {}
+
+  GuestCallDone.prototype.run = function (call) {
+    call.savedV0 = R[MIPS_REG_V0]
+    call.savedV1 = R[MIPS_REG_V1]
+  }
+
+  GuestCallDone.prototype.DoState = function (p) {
+    if (p.Section("GuestCallDone", 1)) {
+      p.EndSection()
+    }
+  }
+
+  function GuestCallDone_Create() {
+    return new GuestCallDone()
+  }
+
+  function __SystemCtrlInit() {
+    sysctrl_arkConfigAddr = 0
+    sysctrl_seConfigAddr = 0
+    sysctrl_umdFileAddr = 0
+    sysctrl_bootConfIndex = 0
+    sysctrl_discType = 0
+    sysctrl_userLevel = 0
+    sysctrl_startModuleExtra = 0
+    kernelmemory_gameInfoAddr = 0
+    sysctrl_arkVersion[0] = 4
+    sysctrl_arkVersion[1] = 0
+    sysctrl_arkVersion[2] = 0
+    fillArray(sysctrl_guestCallSlots, 0)
+    actionGuestCallDone = __KernelRegisterActionType(GuestCallDone_Create)
+  }
+
+  function __SystemCtrlDoState(p) {
+    if (!p.Section("SystemCtrl", 1, 0)) {
+      if (p.mode === MODE_READ) {
+        __SystemCtrlInit()
+      }
+      return
+    }
+    sysctrl_arkConfigAddr = Do_u32(p, sysctrl_arkConfigAddr)
+    sysctrl_seConfigAddr = Do_u32(p, sysctrl_seConfigAddr)
+    sysctrl_umdFileAddr = Do_u32(p, sysctrl_umdFileAddr)
+    sysctrl_bootConfIndex = Do_s32(p, sysctrl_bootConfIndex)
+    sysctrl_discType = Do_s32(p, sysctrl_discType)
+    sysctrl_userLevel = Do_s32(p, sysctrl_userLevel)
+    DoArray(p, sysctrl_guestCallSlots, 8)
+    actionGuestCallDone = Do_s32(p, actionGuestCallDone)
+    __KernelRestoreActionType(actionGuestCallDone, GuestCallDone_Create)
+    sysctrl_startModuleExtra = Do_u32(p, sysctrl_startModuleExtra)
+    kernelmemory_gameInfoAddr = Do_u32(p, kernelmemory_gameInfoAddr)
+    DoArray(p, sysctrl_arkVersion, 3)
+    p.EndSection()
+  }
+
   function sctrlSEGetVersion() {
-    return 4
+    return sysctrl_arkVersion[0]
   }
 
   function sctrlHENGetVersion() {
-    return 0
+    return sysctrl_arkVersion[1]
+  }
+
+  function sctrlHENGetMinorVersion() {
+    return sysctrl_arkVersion[2]
   }
 
   // 1 for a TestTool, 2 for a DevTool, 0 for a retail PSP.
@@ -131998,9 +140979,10 @@
     return 0
   }
 
+  // JS: those that are null are there because a saved state has the places of the
+  // functions in the tables, and they have to be those of PPSSPP. See SystemCtrl.cpp.
   function Register_SystemCtrlForKernel() {
     var K = HLE_KERNEL_SYSCALL
-    sysctrl_userLevel = 0
     // prettier-ignore
     RegisterHLEModule("SystemCtrlForKernel", [
       [0x1c90becb, sctrlHENSetStartModuleHandler, "sctrlHENSetStartModuleHandler", "x", "x", K],
@@ -132008,15 +140990,35 @@
       [0x159af5cc, sctrlHENFindFunction, "sctrlHENFindFunction", "x", "ssx", K],
       [0x72f47790, sctrlHookImportByNID, "sctrlHookImportByNID", "i", "xsxx", K],
       [0xf988c1dc, sctrlHENPatchSyscall, "sctrlHENPatchSyscall", "v", "xx", K],
+      [0x56ceaf00, null, "sctrlKernelQuerySystemCall", "i", "x", K],
+      [0xb00b1e55, null, "sctrlArkGetConfig", "x", "x", K],
+      [0x16c3b7ee, null, "sctrlSEGetConfig", "x", "x", K],
+      [0xba21998e, null, "sctrlSEGetUmdFile", "x", "", K],
+      [0x5a35c948, null, "sctrlSESetUmdFile", "i", "s", K],
+      [0x70b92b45, null, "sctrlSEGetBootConfFileIndex", "i", "", K],
+      [0xbc939dc1, null, "sctrlSESetBootConfFileIndex", "i", "i", K],
+      [0x31c6160d, null, "sctrlSESetDiscType", "i", "i", K],
       [0xb47c9d77, sctrlSEGetVersion, "sctrlSEGetVersion", "i", "", K],
       [0x1090a2e1, sctrlHENGetVersion, "sctrlHENGetVersion", "i", "", K],
-      [0x5328b431, sctrlHENGetVersion, "sctrlHENGetMinorVersion", "i", "", K],
+      [0x5328b431, sctrlHENGetMinorVersion, "sctrlHENGetMinorVersion", "i", "", K],
       [0x22a45db7, sctrlHENIsToolKit, "sctrlHENIsToolKit", "i", "", K],
       [0xeb74fe45, sctrlKernelSetUserLevel, "sctrlKernelSetUserLevel", "i", "i", K],
+      [0x2d10fb28, null, "sctrlKernelLoadExecVSHWithApitype", "i", "isx", K],
+      [0xaba7f1b0, null, "sctrlKernelLoadExecVSHMs2", "i", "sx", K],
+      [0xaf22d576, null, "sctrlKernelLoadExecVSHEf2", "i", "sx", K],
+      [0x2794ccf4, null, "sctrlKernelExitVSH", "i", "x", K],
       [0xf9584cad, oe_malloc, "oe_malloc", "x", "x", K],
       [0xa65e8bc4, oe_free, "oe_free", "i", "x", K],
       [0x869f24e9, sctrlHookImportByNID, "hookImportByNID", "i", "xsxx", K],
+      [0x1dddad0c, null, "sctrlSESetConfig", "i", "x", K],
+      [0x16100529, null, "LZ4_decompress_fast", "i", "xxi", K],
+      [0x76c382ff, null, "lzo1x_decompress", "i", "xxxxx", K],
       [0x17691875, sctrlFlushCache, "sctrlFlushCache", "i", "", K],
+      [0x221400a6, null, "sctrlSetStartModuleExtra", "x", "x", K],
+      [0x23833651, null, "sctrlGetThreadUIDByName", "i", "s", K],
+      [0xd67e7551, null, "sctrlSEGetConfigInternal", "x", "", K],
+      [0xdb39a3ec, null, "sctrlHENHijackFunction", "i", "xxxx", K],
+      [0x18b687a6, null, "sctrlHENGetRebootexConfig", "x", "x", K],
     ])
   }
 
@@ -132024,13 +141026,79 @@
     // prettier-ignore
     RegisterHLEModule("SystemCtrlForUser", [
       [0x159af5cc, sctrlHENFindFunction, "sctrlHENFindFunction", "x", "ssx"],
-      [0x5328b431, sctrlHENGetVersion, "sctrlHENGetMinorVersion", "i", ""],
+      [0x2d10fb28, null, "sctrlKernelLoadExecVSHWithApitype", "i", "isx"],
+      [0x5328b431, sctrlHENGetMinorVersion, "sctrlHENGetMinorVersion", "i", ""],
+      [0x5a35c948, null, "sctrlSESetUmdFile", "i", "s"],
+      [0xbc939dc1, null, "sctrlSESetBootConfFileIndex", "i", "i"],
+      [0xb00b1e55, null, "sctrlArkGetConfig", "x", "x"],
+      [0x2794ccf4, null, "sctrlKernelExitVSH", "i", "x"],
       [0x1090a2e1, sctrlHENGetVersion, "sctrlHENGetVersion", "i", ""],
+      [0x16c3b7ee, null, "sctrlSEGetConfig", "x", "x"],
+      [0x1dddad0c, null, "sctrlSESetConfig", "i", "x"],
+      [0xba21998e, null, "sctrlSEGetUmdFile", "x", ""],
+      [0x70b92b45, null, "sctrlSEGetBootConfFileIndex", "i", ""],
       [0x17691875, sctrlFlushCache, "sctrlFlushCache", "i", ""],
       [0x1c90becb, sctrlHENSetStartModuleHandler, "sctrlHENSetStartModuleHandler", "x", "x"],
       [0x22a45db7, sctrlHENIsToolKit, "sctrlHENIsToolKit", "i", ""],
       [0x72f47790, sctrlHookImportByNID, "sctrlHookImportByNID", "i", "xsxx"],
       [0xb47c9d77, sctrlSEGetVersion, "sctrlSEGetVersion", "i", ""],
+      [0xdb39a3ec, null, "sctrlHENHijackFunction", "i", "xxxx"],
+    ])
+  }
+
+  function Register_PopsBootCalls() {
+    RegisterHLEModule("PopsBootCalls", [
+      [0x13370006, null, "__PopsDeflateDecompress", "i", "xxx"],
+      [0x13370007, null, "__PopsGetVersionKey", "i", "xxx"],
+      [0x13370008, null, "__PopsReadIcon0", "i", "xxxx"],
+      [0x13370009, null, "__PopsImageLoadRow", "v", ""],
+    ])
+  }
+
+  function Register_SystemCtrlGuestCalls() {
+    // prettier-ignore
+    RegisterHLEModule("SystemCtrlGuestCalls", [
+      [0x5c7c0000, null, "SystemCtrlGuestCall0", "i", ""],
+      [0x5c7c0001, null, "SystemCtrlGuestCall1", "i", ""],
+      [0x5c7c0002, null, "SystemCtrlGuestCall2", "i", ""],
+      [0x5c7c0003, null, "SystemCtrlGuestCall3", "i", ""],
+      [0x5c7c0004, null, "SystemCtrlGuestCall4", "i", ""],
+      [0x5c7c0005, null, "SystemCtrlGuestCall5", "i", ""],
+      [0x5c7c0006, null, "SystemCtrlGuestCall6", "i", ""],
+      [0x5c7c0007, null, "SystemCtrlGuestCall7", "i", ""],
+    ])
+  }
+
+  function Register_SysclibForUser() {
+    // prettier-ignore
+    RegisterHLEModule("SysclibForUser", [
+      [0x4c0fe24c, null, "user_malloc", "x", "x"],
+      [0xa65e8bc4, oe_free, "oe_free", "i", "x"],
+      [0x12bc667f, oe_free, "oe_free", "i", "x"],
+      [0xb19c939a, null, "user_memalign", "x", "xx"],
+      [0xbc7554df, null, "strcasecmp", "i", "ss"],
+      [0xac7554df, null, "strncasecmp", "i", "xxx"],
+      [0x7f8a6f23, null, "bcmp", "i", "xxx"],
+    ])
+  }
+
+  function Register_ArkCtrl() {
+    // prettier-ignore
+    RegisterHLEModule("ArkCtrl", [
+      [0xb00b1e55, null, "sctrlArkGetConfig", "x", "x"],
+      [0x6eafc03d, null, "sctrlArkSetConfig", "i", "x"],
+      [0x8476e2f1, null, "sctrlArkExitLauncher", "i", ""],
+      [0x65c8280f, null, "sctrlArkIsLauncher", "i", ""],
+    ])
+  }
+
+  function Register_SystemCtrlHardware() {
+    var K = HLE_KERNEL_SYSCALL
+    // prettier-ignore
+    RegisterHLEModule("SystemCtrlHardware", [
+      [0x7ec5a957, null, "sceSysconGetBaryonVersion", "i", "x", K],
+      [0xe2a5d1ee, null, "sceSysregGetTachyonVersion", "x", "", K],
+      [0x5b9acc97, null, "sceSysconCmdExec", "i", "xi", K],
     ])
   }
 
@@ -132474,6 +141542,7 @@
     if (typeof Register_InitForKernel === "function") {
       Register_InitForKernel()
     }
+    Register_PopsBootCalls()
     if (typeof Register_sceVaudio_driver === "function") {
       Register_sceVaudio_driver()
     }
@@ -132492,6 +141561,10 @@
     if (typeof Register_sceNetIfhandle_lib === "function") {
       Register_sceNetIfhandle_lib()
     }
+    Register_SystemCtrlGuestCalls()
+    Register_SysclibForUser()
+    Register_ArkCtrl()
+    Register_SystemCtrlHardware()
     if (typeof Register_sceSuspendForKernel === "function") {
       Register_sceSuspendForKernel()
     }
@@ -132506,9 +141579,11 @@
     RegisterHLEModule("SceBase64_Library", [])
     RegisterHLEModule("sceCert_Loader", [])
     RegisterHLEModule("SceFont_Library", [])
+    RegisterHLEModule("sceNetApctl", [])
     RegisterHLEModule("sceSIRCS_IrDA_Driver", [])
     RegisterHLEModule("Pspnet_Scan", [])
     RegisterHLEModule("Pspnet_Show_MacAddr", [])
+    RegisterHLEModule("pspeDebug", [[0xdeadbeaf, null, "pspeDebugWrite", "?", ""]])
   }
 
   function FakeSysCalls_table() {
@@ -132549,6 +141624,7 @@
         "",
       ],
       [NID_IDLE, __KernelIdle, "_sceKernelIdle", "x", ""],
+      [0x9e45bd95, null, "__KernelGPUReplay", "x", ""],
       [NID_HLECALLRETURN, HLEReturnFromMipsCall, "HLEReturnFromMipsCall", "x", ""],
     ]
   }
@@ -133021,7 +142097,6 @@
   ]
 
   var FRAME_MS = 1001 / 60 // 59.94 Hz
-  var SAVEGAME_NAME = "PlayStationPortable.zip"
 
   var embed_started = false // embedPlayStationPortable was called
   var embed_running = false // the game booted, and did not end
@@ -133032,6 +142107,10 @@
   var embed_callback = null
   var embed_lastTime = 0
   var embed_owed = 0 // real milliseconds not emulated yet
+  var embed_saving = false // a state was asked for
+  var embed_save = null // the one that is being compressed
+  var embed_loading = null // the state to load
+  var embed_notice = 0 // the timer of the message
 
   function embed_isWhole(v, min, max) {
     return typeof v === "number" && v >= min && v <= max && Math.floor(v) === v
@@ -133256,7 +142335,7 @@
         },
       })
       if (config.savegameFile) {
-        Memstick_Import(new Uint8Array(config.savegameFile))
+        embed_loading = new Uint8Array(config.savegameFile)
       }
     } catch (e) {
       embed_fail(e.message)
@@ -133298,7 +142377,8 @@
   // A message that goes away, while the game goes on.
   function embed_showNotice(text, ms) {
     embed_showMessage(text)
-    window.setTimeout(function () {
+    window.clearTimeout(embed_notice)
+    embed_notice = window.setTimeout(function () {
       if (embed_running && embed_messagebox.textContent === text) {
         embed_messagebox.style.display = "none"
       }
@@ -133312,6 +142392,7 @@
     WebAudio_SetEnabled(false)
     embed_showMessage(text)
     embed_notifyStarted()
+    embed_finishSave()
   }
 
   function embed_isStopped() {
@@ -133333,6 +142414,15 @@
       return
     }
     window.requestAnimationFrame(embed_frame)
+    if ((embed_saving || embed_loading) && SaveState_CanRun()) {
+      embed_runState()
+      if (!embed_running) {
+        return
+      }
+    }
+    if (embed_save) {
+      embed_writeSave()
+    }
     if (embed_isStopped()) {
       embed_lastTime = 0
       return
@@ -133365,6 +142455,9 @@
       embed_work = Date.now() - start
     } catch (e) {
       ERROR_LOG("CPU", "%s", e.stack || e)
+      hle_Abandon()
+      core_errorText = e.message
+      coreState = CORE_RUNTIME_ERROR
       embed_fail("The emulator stopped: " + e.message)
       return
     }
@@ -133376,6 +142469,7 @@
       embed_running = false
       WebAudio_SetEnabled(false)
       embed_showMessage("The game has ended.")
+      embed_finishSave()
     } else if (coreState === CORE_RUNTIME_ERROR) {
       embed_fail("The game crashed (" + core_errorText + ").")
     }
@@ -133398,6 +142492,9 @@
 
   function embed_onVisibility() {
     embed_updateSound()
+    if (document.hidden === true) {
+      embed_finishSave()
+    }
   }
 
   // Shows the element of the game on the whole screen. Browsers only allow it
@@ -133434,21 +142531,64 @@
     }
   }
 
-  // Downloads the saves of the memory stick, all in one ZIP file. With nothing
-  // saved yet it does nothing. Nothing is kept between visits: this file is the
-  // only copy, so it can also be had after the game ended or crashed.
-  function downloadSavegamePlayStationPortable() {
-    var url
-    var link
-    if (!embed_started || !Memstick_HasSaves()) {
-      return
+  // What was asked for, between two frames: SaveState::Process.
+  function embed_runState() {
+    var bytes = embed_loading
+    var save = embed_saving
+    var text = ""
+    embed_loading = null
+    embed_saving = false
+    embed_lastTime = 0
+    try {
+      // Asked for again while one is being written: it is that one, as in PPSSPP.
+      if (save && !embed_save) {
+        embed_save = SaveState_Save()
+        embed_save.name = SaveState_FileName()
+      }
+      if (bytes) {
+        embed_finishSave()
+        text = SaveState_Load(bytes)
+        embed_messagebox.style.display = "none"
+      }
+    } catch (e) {
+      text = e.message
     }
-    url = window.URL.createObjectURL(
-      new Blob([Memstick_Export()], { type: "application/zip" })
+    // The time that it took is not a delay of the game.
+    __DisplaySetWasPaused()
+    if (text && coreState === CORE_RUNTIME_ERROR) {
+      embed_fail(text)
+    } else if (text) {
+      embed_showNotice(text, 4000)
+    }
+  }
+
+  // Some milliseconds in each frame: all at once would leave the sound without samples.
+  function embed_writeSave() {
+    var start = Date.now()
+    var bytes = null
+    while (!bytes && Date.now() - start < 4) {
+      bytes = SaveState_Compress(embed_save)
+    }
+    if (bytes) {
+      embed_download(bytes, embed_save.name)
+      embed_save = null
+    }
+  }
+
+  // All that is left of it, at once: there may be no more frames.
+  function embed_finishSave() {
+    while (embed_save) {
+      embed_writeSave()
+    }
+  }
+
+  function embed_download(bytes, name) {
+    var url = window.URL.createObjectURL(
+      new Blob([bytes], { type: "application/octet-stream" })
     )
-    link = document.createElement("a")
+    var link = document.createElement("a")
     link.href = url
-    link.download = SAVEGAME_NAME
+    link.download = name
     link.style.display = "none"
     document.body.appendChild(link)
     link.click()
@@ -133458,17 +142598,25 @@
     }, 1000)
   }
 
-  // Asks the user for that ZIP file and puts its saves in the memory stick. The
-  // game sees them the next time it reads the memory stick. A file that is not
-  // one shows a message, and the game goes on.
+  // Downloads the state of the game: a .ppst file, as those of PPSSPP. Nothing is
+  // kept between visits: this file is the only copy.
+  function downloadSavegamePlayStationPortable() {
+    if (embed_running) {
+      embed_saving = true
+    }
+  }
+
+  // Asks the user for that file, and the game goes on from there. A file that is not
+  // one shows a message, and the game goes on where it was. It also takes the place of
+  // a game that crashed.
   function uploadSavegamePlayStationPortable() {
     var input
-    if (!embed_running) {
+    if (!core_booted || coreState === CORE_POWERDOWN) {
       return
     }
     input = document.createElement("input")
     input.type = "file"
-    input.accept = ".zip,application/zip"
+    input.accept = ".ppst"
     input.style.display = "none"
     input.addEventListener("change", function () {
       var reader = new FileReader()
@@ -133479,11 +142627,15 @@
         return
       }
       reader.addEventListener("load", function () {
-        try {
-          Memstick_Import(new Uint8Array(reader.result))
-        } catch (e) {
-          embed_showNotice(e.message, 4000)
+        embed_loading = new Uint8Array(reader.result)
+        if (!embed_running) {
+          embed_running = true
+          embed_updateSound()
+          window.requestAnimationFrame(embed_frame)
         }
+      })
+      reader.addEventListener("error", function () {
+        embed_showNotice("Failed to load state", 4000)
       })
       reader.readAsArrayBuffer(input.files[0])
     })

@@ -20,7 +20,7 @@ A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript:
 2. Style: two spaces, no semicolons, double quotes, `var` at the top of the function, `===`, braces always. The user's Prettier and ESLint (`tools/prettier.js`, `tools/eslint.js`) must find nothing: `x = x + 1` instead of `x++` (allowed alone in the update of a `for`), `x = x + y` instead of `x += y`, one variable per `var`, no name that hides another one, `_` before an argument that is not used, `err` for an unused `catch`. What PPSSPP has and nothing uses stays, with `// eslint-disable-next-line no-unused-vars`.
 3. Each section starts with a comment that names the C++ files it comes from. Keep the function names and the order of the C++ code. Short comments, only where the code needs them.
 4. **Performance matters**: this runs 60 frames per second. In hot code (CPU, vertices, textures, audio) allocate nothing, use typed arrays and `| 0`, no closures, no `arguments`, no `try` inside loops.
-5. Leave out: the interface, debugger, save states (`DoState`), reporting, replacements and cheats, texture packs, post-processing, VR, the software renderer and the depth raster on the CPU (compatibility flags `ForceSoftwareRenderer` and `SoftwareRasterDepth`), real network, PSX (POPS), plugins, VSH, gamepads and joysticks (the user wants the keyboard only; the analog stick of the PSP itself stays, moved with keys).
+5. Leave out: the interface, debugger, what surrounds the saved states (slots, rewind, undo), reporting, replacements and cheats, texture packs, post-processing, VR, the software renderer and the depth raster on the CPU (compatibility flags `ForceSoftwareRenderer` and `SoftwareRasterDepth`), real network, PSX (POPS), plugins, VSH, gamepads and joysticks (the user wants the keyboard only; the analog stick of the PSP itself stays, moved with keys).
 6. No stubs that pretend: a system function that is not done is `null` in the table (the emulator reports it), or does exactly what PPSSPP's own stub does.
 
 ## How the C++ is translated
@@ -82,6 +82,16 @@ All the GL state goes through `glc_*`, which skip what is already set: `glc_UseP
 ### Video
 
 The game videos (PSMF: H.264 Main and ATRAC3+) need no H.264 decoder of ours: checked with `Dragon Ball Z - Shin Budokai.iso`, Chrome decodes its 480x272 video a frame at a time through WebCodecs, in 0.4 ms, also from `file://`. `videodecoder.js` uses `window["VideoDecoder"]` when there is one, and otherwise an MP4 made in memory for a `<video>`. A game with `mpeg.prx` on its disc runs it, as in PPSSPP, and it calls our `sceVideocodec`; for the others `sceMpeg` is ours. The sound does need decoders: that of `ext/at3_standalone` for ATRAC3 and ATRAC3+, and those of `mp3.js` and `aac.js` (AAC-LC only).
+
+### Saved states
+
+`downloadSavegamePlayStationPortable` and `uploadSavegamePlayStationPortable` (Ctrl+1 and Ctrl+2) give and take the state of the whole game, a `.ppst` file. **It has the bytes of PPSSPP**: a state made by PPSSPP opens here, and one made here opens in PPSSPP. The files of the memory stick are not in it, as in PPSSPP.
+
+- `serializer.js` has the functions that write and read (`Do_u32`, `DoVector`...): its header comment tells how the `Do(p, x)` of the C++ is written here. `savestate.js` has the file (it writes Zstandard, and reads Snappy and Zstandard) and the order of the sections. Each section has its own `DoState` functions, with the C++ names.
+- Who adds a variable that PPSSPP saves adds it to its `DoState`. Who adds one that only the port has (a cache, a copy) makes it right when `p.mode === MODE_READ`: a state is loaded in the middle of a game that runs.
+- States of older versions of PPSSPP are read too, but for the first versions of eight sections (the comment of `state_failureMessage` lists them): `p.Section(name, version, oldest)` gives the version that the state has, and the code has the branches of the C++ for the old ones. When a section grows in `../ppsspp`, its number and its fields change here too.
+- A state is made and loaded between two frames, when `SaveState_CanRun()`.
+- To test: load a state made by PPSSPP, save it again and compare the bytes; and save, load in a new copy of the emulator and run both: they must go on being equal.
 
 ## What is easy to get wrong
 

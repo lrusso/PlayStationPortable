@@ -87,9 +87,6 @@ var PAGE =
   "<!doctype html><html><body style='margin:0;background:#000'>" +
   "<div id='game' style='width:960px;height:544px'></div>" +
   "<script>window.PSP_TEST_HOOK=function(r){window.emu=r}</script>" +
-  (opts.webgl1
-    ? "<script>var g=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(t){return t==='webgl2'?null:g.apply(this,arguments)}</script>"
-    : "") +
   "<script src='emu.js'></script></body></html>"
 
 function locate(text) {
@@ -257,6 +254,14 @@ async function main() {
     if (opts.es5) {
       await send("Page.addScriptToEvaluateOnNewDocument", {
         source: require("./es5only.js").source,
+      })
+    }
+    if (opts.webgl1) {
+      await send("Page.addScriptToEvaluateOnNewDocument", {
+        source:
+          "var g=HTMLCanvasElement.prototype.getContext;" +
+          "HTMLCanvasElement.prototype.getContext=function(t){" +
+          "return t==='webgl2'?null:g.apply(this,arguments)}",
       })
     }
     // What the page downloads goes to --out
