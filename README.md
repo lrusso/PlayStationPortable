@@ -8,7 +8,7 @@ A PlayStation Portable emulator designed for running in pure JavaScript pre-ECMA
 
 ## How to use it:
 
-An example of loading a local file can be found [here](https://github.com/lrusso/PlayStationPortable/blob/main/PlayStationPortable.htm#L163-L210).
+An example of loading a local file can be found [here](https://github.com/lrusso/PlayStationPortable/blob/main/PlayStationPortable.htm#L163-L211).
 
 ```js
 embedPlayStationPortable({
@@ -40,6 +40,7 @@ embedPlayStationPortable({
   analogDown: "KeyK",
   analogLeft: "KeyJ",
   analogRight: "KeyL",
+  analogLimiter: "ShiftRight",
   cbStarted: function cbStarted() {
     console.log("Game started.")
   },
@@ -93,6 +94,7 @@ embedPlayStationPortable({
 | analogDown           |   string    |    no    |       K       | Analog stick down.                                                                                                                                                                                                                      |
 | analogLeft           |   string    |    no    |       J       | Analog stick left.                                                                                                                                                                                                                      |
 | analogRight          |   string    |    no    |       L       | Analog stick right.                                                                                                                                                                                                                     |
+| analogLimiter        |   string    |    no    |  Right Shift  | Held, the analog stick goes only 60% of the way (to walk and not run).                                                                                                                                                                  |
 | cbStarted            |  function   |    no    |       –       | Called when the first picture is ready, or when the game can not start.                                                                                                                                                                 |
 
 ## Special keys:
