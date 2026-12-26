@@ -349,6 +349,8 @@
     iDisplayFilter: 1, // 1 linear, 2 nearest
     bDisplayStretch: true,
     iAnisotropyLevel: 4,
+    // JS: not in PPSSPP, see swt_KeepInside. False gives its pictures above 1x too.
+    bKeepSpritesInside: true,
     iFrameSkip: 0,
     bAutoFrameSkip: false,
     bSkipBufferEffects: false,
@@ -99920,6 +99922,438 @@
     )
   }
 
+  // JS: PPSSPP has no such thing: the user asked for it. The PSP samples a sprite at
+  // the centers of its pixels. Above 1x there are pixels nearer to the edges, where the
+  // linear filter blends what is next to the picture in the texture: thin lines around
+  // the sprites. Here no pixel samples further out than those of the PSP: each sprite is
+  // cut half a pixel from its edges, and that border repeats what is sampled at the cut.
+  // The inside stays as it was. It is also done for two triangles that make a sprite.
+  // The corners are TL, TR, BL, BR, each the offset of a vertex.
+  var swt_sprite = new Int32Array(4)
+  var swt_spriteBefore = new Int32Array(4)
+  var swt_spriteAfter = new Int32Array(4)
+  var swt_spriteReversed = false
+  var swt_cutX = new Float64Array(4)
+  var swt_cutU = new Float64Array(4)
+  var swt_cutY = new Float64Array(4)
+  var swt_cutV = new Float64Array(4)
+
+  // Whether the texture will be magnified with the linear filter: the rules are those of
+  // textureCache_GetSamplingParams.
+  function swt_IsSmoothed(pixelMapped) {
+    var setting = GetTextureFilteringSetting()
+    if (setting === TEX_FILTER_FORCE_NEAREST) {
+      return false
+    }
+    if (setting === TEX_FILTER_FORCE_LINEAR) {
+      if (CanForceBilinear()) {
+        return true
+      }
+    } else if (pixelMapped || HasUglyColorTest()) {
+      return false
+    }
+    return gstate_isMagnifyFilteringEnabled() || gstate_c.textureIsVideo
+  }
+
+  function swt_NeedsKeepInside(prim, throughmode, pixelMapped) {
+    var vfb = fbm_currentRenderVfb
+    return (
+      g_Config.bKeepSpritesInside &&
+      (vfb ? vfb.renderScaleFactor : fbm_renderScaleFactor) > 1 &&
+      (prim === GE_PRIM_RECTANGLES || (prim === GE_PRIM_TRIANGLES && throughmode)) &&
+      gstate_isTextureMapEnabled() &&
+      !gstate_isModeClear() &&
+      // A framebuffer has as many pixels as the screen: nothing is blended.
+      !gstate_c.textureIsFramebuffer &&
+      swt_IsSmoothed(pixelMapped)
+    )
+  }
+
+  // Whether a color changes evenly over the sprite, so that it can be cut.
+  function swt_EvenColor(c0, c1, c2, c3) {
+    var shift
+    if (c0 === c1 && c0 === c2 && c0 === c3) {
+      return true
+    }
+    for (shift = 0; shift < 32; shift = shift + 8) {
+      if (
+        Math.abs(
+          ((c0 >>> shift) & 0xff) +
+            ((c3 >>> shift) & 0xff) -
+            ((c1 >>> shift) & 0xff) -
+            ((c2 >>> shift) & 0xff)
+        ) > 1
+      ) {
+        return false
+      }
+    }
+    return true
+  }
+
+  // Whether the two triangles at inds[o] make a sprite: leaves its corners in quad.
+  function swt_FindSprite(T, C, inds, o, end, numVerts, flat, quad) {
+    var x1
+    var y1
+    var x2
+    var y2
+    var tl
+    var tr
+    var bl
+    var br
+    var a
+    var b
+    var c
+    var i
+    var v
+    var corner
+    var mask = 0
+    var firstMask = 0
+    if (o + 6 > end) {
+      return false
+    }
+    a = inds[o] * TV_WORDS
+    x1 = x2 = T[a]
+    y1 = y2 = T[a + 1]
+    for (i = 0; i < 6; i++) {
+      v = inds[o + i]
+      if (v >= numVerts) {
+        return false
+      }
+      v *= TV_WORDS
+      x1 = Math.min(x1, T[v])
+      x2 = Math.max(x2, T[v])
+      y1 = Math.min(y1, T[v + 1])
+      y2 = Math.max(y2, T[v + 1])
+      quad[i & 3] = -1
+    }
+    if (!(x1 < x2 && y1 < y2)) {
+      return false
+    }
+    for (i = 0; i < 6; i++) {
+      v = inds[o + i] * TV_WORDS
+      corner = (T[v] === x1 ? 0 : 1) + (T[v + 1] === y1 ? 0 : 2)
+      if (
+        (corner & 1 && T[v] !== x2) ||
+        (corner & 2 && T[v + 1] !== y2) ||
+        T[v + 2] !== T[a + 2] ||
+        T[v + 3] !== T[a + 3] ||
+        T[v + 6] !== T[a + 6] ||
+        T[v + 7] !== T[a + 7]
+      ) {
+        return false
+      }
+      if (i === 3) {
+        firstMask = mask
+        mask = 0
+      }
+      mask |= 1 << corner
+      c = quad[corner]
+      if (c === -1) {
+        quad[corner] = v
+      } else if (
+        T[v + 4] !== T[c + 4] ||
+        T[v + 5] !== T[c + 5] ||
+        (!flat && (C[v + 8] !== C[c + 8] || C[v + 9] !== C[c + 9]))
+      ) {
+        return false
+      }
+    }
+    // Each one leaves out a corner, and the two are opposite.
+    if ((15 - firstMask) * (15 - mask) !== 8) {
+      return false
+    }
+    tl = quad[0]
+    tr = quad[1]
+    bl = quad[2]
+    br = quad[3]
+    // The picture is not turned, except by right angles, nor bent.
+    if (
+      (T[tl + 4] !== T[tr + 4] && T[tl + 5] !== T[tr + 5]) ||
+      (T[tl + 4] !== T[bl + 4] && T[tl + 5] !== T[bl + 5]) ||
+      Math.abs(T[tl + 4] + T[br + 4] - T[tr + 4] - T[bl + 4]) *
+        gstate_c.curTextureWidth >
+        0.015625 ||
+      Math.abs(T[tl + 5] + T[br + 5] - T[tr + 5] - T[bl + 5]) *
+        gstate_c.curTextureHeight >
+        0.015625
+    ) {
+      return false
+    }
+    // The side that the triangles show.
+    for (i = 0; i < 6; i = i + 3) {
+      a = inds[o + i] * TV_WORDS
+      b = inds[o + i + 1] * TV_WORDS
+      c = inds[o + i + 2] * TV_WORDS
+      v =
+        (T[b] - T[a]) * (T[c + 1] - T[a + 1]) < (T[b + 1] - T[a + 1]) * (T[c] - T[a])
+      if (i === 3 && v !== swt_spriteReversed) {
+        return false
+      }
+      swt_spriteReversed = v
+    }
+    if (flat) {
+      // The last vertex of each triangle gives the color.
+      a = inds[o + 2] * TV_WORDS
+      return C[a + 8] === C[c + 8] && C[a + 9] === C[c + 9]
+    }
+    return (
+      swt_EvenColor(C[tl + 8], C[tr + 8], C[bl + 8], C[br + 8]) &&
+      swt_EvenColor(C[tl + 9], C[tr + 9], C[bl + 9], C[br + 9])
+    )
+  }
+
+  // Whether the picture goes on from one sprite to the next, as in a background made of
+  // strips: a to b is an edge of one and c to d the same edge of the other, and "from"
+  // and "to" the vertices before a and after c.
+  function swt_GoesOn(T, from, a, b, c, d, to) {
+    return (
+      T[a] === T[c] &&
+      T[a + 1] === T[c + 1] &&
+      T[b] === T[d] &&
+      T[b + 1] === T[d + 1] &&
+      T[a + 4] === T[c + 4] &&
+      T[a + 5] === T[c + 5] &&
+      T[b + 4] === T[d + 4] &&
+      T[b + 5] === T[d + 5] &&
+      (T[a + 4] - T[from + 4]) * (T[to + 4] - T[c + 4]) +
+        (T[a + 5] - T[from + 5]) * (T[to + 5] - T[c + 5]) >
+        0
+    )
+  }
+
+  // The edges of a sprite where the picture goes on in another one: 1 left, 2 right,
+  // 4 top, 8 bottom.
+  function swt_SharedEdges(T, quad, other) {
+    var tl = quad[0]
+    var tr = quad[1]
+    var bl = quad[2]
+    var br = quad[3]
+    if (swt_GoesOn(T, other[0], other[1], other[3], tl, bl, tr)) {
+      return 1
+    }
+    if (swt_GoesOn(T, tl, tr, br, other[0], other[2], other[1])) {
+      return 2
+    }
+    if (swt_GoesOn(T, other[0], other[2], other[3], tl, tr, bl)) {
+      return 4
+    }
+    if (swt_GoesOn(T, tl, bl, br, other[0], other[1], other[2])) {
+      return 8
+    }
+    return 0
+  }
+
+  // How far from the edge at the vertex a, towards b, the sprite has to be cut: from 0
+  // to 0.5, half of it. size: the pixels from a to b.
+  function swt_CutAt(T, a, b, size) {
+    var limit = Math.min(0.5, 0.5 / size)
+    var edge = T[a + 4] * gstate_c.curTextureWidth
+    var length = T[b + 4] * gstate_c.curTextureWidth - edge
+    var cut
+    if (length === 0) {
+      edge = T[a + 5] * gstate_c.curTextureHeight
+      length = T[b + 5] * gstate_c.curTextureHeight - edge
+      if (length === 0) {
+        return 0
+      }
+    }
+    // The center of the first texel is far enough. The 1/16 is for an edge that was
+    // rounded to the texel before.
+    cut =
+      length > 0
+        ? Math.floor(edge + 0.0625) + 0.5 - edge
+        : edge - Math.ceil(edge - 0.0625) + 0.5
+    return cut <= 0 ? 0 : Math.min(limit, cut / Math.abs(length))
+  }
+
+  // Leaves the places of the cuts, from 0 to 1, in pos, and what they sample in tex.
+  // Returns how many there are.
+  function swt_MakeCuts(pos, tex, first, last) {
+    var n = 1
+    pos[0] = 0
+    tex[0] = first
+    if (first > 0) {
+      pos[1] = first
+      tex[1] = first
+      n = 2
+    }
+    if (last > 0) {
+      pos[n] = 1 - last
+      tex[n] = 1 - last
+      n = n + 1
+    }
+    pos[n] = 1
+    tex[n] = 1 - last
+    return n + 1
+  }
+
+  function swt_MixColor(c0, c1, c2, c3, s, t) {
+    var out = 0
+    var shift
+    var a
+    var b
+    if (c0 === c1 && c0 === c2 && c0 === c3) {
+      return c0
+    }
+    for (shift = 0; shift < 32; shift = shift + 8) {
+      a = (c0 >>> shift) & 0xff
+      a = a + (((c1 >>> shift) & 0xff) - a) * s
+      b = (c2 >>> shift) & 0xff
+      b = b + (((c3 >>> shift) & 0xff) - b) * s
+      out |= Math.floor(a + (b - a) * t + 0.5) << shift
+    }
+    return out
+  }
+
+  // Reads the triangles at result.indsStart and writes the new ones after them. Returns
+  // how many indices there are now. end: where the indices have to stop.
+  function swt_KeepInside(result, inds, count, end, vertsSize) {
+    var T = result.drawBuffer.F32
+    var C = result.drawBuffer.S32
+    var flat = gstate_getShadeMode() === GE_SHADE_FLAT
+    var start = result.indsStart
+    var stop = start + count
+    var numVerts = swt_numVerts
+    var next = numVerts
+    var out = stop
+    var cuts = 0
+    var quad = swt_sprite
+    var before = swt_spriteBefore
+    var after = swt_spriteAfter
+    var hasBefore = false
+    var hasAfter
+    var found
+    var reversed
+    var edges
+    var i
+    var tl
+    var tr
+    var bl
+    var br
+    var w
+    var h
+    var left
+    var right
+    var top
+    var bottom
+    var cols
+    var rows
+    var r
+    var c
+    var s
+    var t
+    var d
+    var c0
+    var c1
+
+    found = swt_FindSprite(T, C, inds, start, stop, numVerts, flat, quad)
+    reversed = swt_spriteReversed
+    for (i = start; i + 2 < stop; i = i + 3) {
+      if (out + 54 > end || next + 16 > vertsSize) {
+        // No room: they are drawn as they came.
+        return count
+      }
+      if (!found) {
+        // One past the last vertex draws nothing, and must not find the new ones.
+        if (inds[i] < numVerts && inds[i + 1] < numVerts && inds[i + 2] < numVerts) {
+          inds[out] = inds[i]
+          inds[out + 1] = inds[i + 1]
+          inds[out + 2] = inds[i + 2]
+          out = out + 3
+        }
+        hasBefore = false
+        found = swt_FindSprite(T, C, inds, i + 3, stop, numVerts, flat, quad)
+        reversed = swt_spriteReversed
+        continue
+      }
+
+      hasAfter = swt_FindSprite(T, C, inds, i + 6, stop, numVerts, flat, after)
+      edges = 0
+      if (hasBefore) {
+        edges |= swt_SharedEdges(T, quad, before)
+      }
+      if (hasAfter) {
+        edges |= swt_SharedEdges(T, quad, after)
+      }
+      tl = quad[0]
+      tr = quad[1]
+      bl = quad[2]
+      br = quad[3]
+      w = T[tr] - T[tl]
+      h = T[bl + 1] - T[tl + 1]
+      left = edges & 1 ? 0 : swt_CutAt(T, tl, tr, w)
+      right = edges & 2 ? 0 : swt_CutAt(T, tr, tl, w)
+      top = edges & 4 ? 0 : swt_CutAt(T, tl, bl, h)
+      bottom = edges & 8 ? 0 : swt_CutAt(T, bl, tl, h)
+
+      if (left + right + top + bottom === 0) {
+        for (c = 0; c < 6; c++) {
+          inds[out + c] = inds[i + c]
+        }
+        out = out + 6
+      } else {
+        cuts = cuts + 1
+        cols = swt_MakeCuts(swt_cutX, swt_cutU, left, right)
+        rows = swt_MakeCuts(swt_cutY, swt_cutV, top, bottom)
+        c0 = C[inds[i + 2] * TV_WORDS + 8]
+        c1 = C[inds[i + 2] * TV_WORDS + 9]
+        d = next * TV_WORDS
+        for (r = 0; r < rows; r++) {
+          for (c = 0; c < cols; c++) {
+            s = swt_cutX[c]
+            t = swt_cutY[r]
+            T[d] = c === cols - 1 ? T[tr] : T[tl] + w * s
+            T[d + 1] = r === rows - 1 ? T[bl + 1] : T[tl + 1] + h * t
+            T[d + 2] = T[tl + 2]
+            T[d + 3] = T[tl + 3]
+            T[d + 6] = T[tl + 6]
+            T[d + 7] = T[tl + 7]
+            C[d + 8] = flat
+              ? c0
+              : swt_MixColor(C[tl + 8], C[tr + 8], C[bl + 8], C[br + 8], s, t)
+            C[d + 9] = flat
+              ? c1
+              : swt_MixColor(C[tl + 9], C[tr + 9], C[bl + 9], C[br + 9], s, t)
+            s = swt_cutU[c]
+            t = swt_cutV[r]
+            T[d + 4] =
+              T[tl + 4] + (T[tr + 4] - T[tl + 4]) * s + (T[bl + 4] - T[tl + 4]) * t
+            T[d + 5] =
+              T[tl + 5] + (T[tr + 5] - T[tl + 5]) * s + (T[bl + 5] - T[tl + 5]) * t
+            d = d + TV_WORDS
+            if (r > 0 && c > 0) {
+              // This vertex is the bottom right of a piece.
+              s = next + r * cols + c
+              inds[out] = s - cols - 1
+              inds[out + 1] = reversed ? s : s - cols
+              inds[out + 2] = reversed ? s - cols : s
+              inds[out + 3] = s - cols - 1
+              inds[out + 4] = reversed ? s - 1 : s
+              inds[out + 5] = reversed ? s : s - 1
+              out = out + 6
+            }
+          }
+        }
+        next = next + rows * cols
+      }
+
+      tl = before
+      before = quad
+      quad = after
+      after = tl
+      hasBefore = true
+      found = hasAfter
+      reversed = swt_spriteReversed
+      i = i + 3
+    }
+    if (cuts === 0) {
+      return count
+    }
+    swt_numVerts = next
+    result.indsStart = stop
+    return out - stop
+  }
+
   function swt_Culled(result) {
     result.drawVertexCount = 0
     result.drawIndexCount = 0
@@ -100128,6 +100562,16 @@
         result.indsStart = out
         ProjectVertices(T, swt_numVerts)
       }
+    }
+
+    if (swt_NeedsKeepInside(prim, throughmode, result.pixelMapped)) {
+      drawIndexCount = swt_KeepInside(
+        result,
+        inds,
+        drawIndexCount,
+        indsStart + indsSize,
+        vertsSize
+      )
     }
 
     if (gstate_isModeClear()) {
