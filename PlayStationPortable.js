@@ -51,8 +51,8 @@
 //  Screen and sound:
 //      display.js audio.js webaudio.js sas.js sasreverb.js
 //  Music and videos:
-//      at3.js at3plus.js atrac.js audiocodec.js mp3.js psmfdemux.js videodecoder.js
-//      mpeg.js psmf.js
+//      at3.js at3plus.js atrac.js audiocodec.js mp3.js aac.js psmfdemux.js
+//      videodecoder.js mpeg.js psmf.js
 //  Graphics:
 //      gestate.js gpucommon.js ge.js vertexdecoder.js softwaretransform.js spline.js
 //      texturedecoder.js texturecache.js shaderid.js vertexshader.js
@@ -216,18 +216,24 @@
       function (_all, flags, width, prec, conv) {
         var v
         var s
+        var sign = ""
         if (conv === "%") {
           return "%"
         }
         v = args[n]
         n = n + 1
         if (conv === "d" || conv === "i") {
-          s = String(Math.floor(Number(v)))
+          v = Math.floor(Number(v))
+          s = String(Math.abs(v))
+          sign = v < 0 ? "-" : (/[+ ]/.exec(flags) || [""])[0]
         } else if (conv === "u") {
           s = String(v < 0 ? v >>> 0 : v)
         } else if (conv === "x" || conv === "X" || conv === "p") {
           s = (v < 0 ? v >>> 0 : Number(v)).toString(16)
           s = conv === "X" ? s.toUpperCase() : s
+          if (conv === "p" || (flags.indexOf("#") >= 0 && Number(v) !== 0)) {
+            sign = conv === "X" ? "0X" : "0x"
+          }
         } else if (conv === "f" || conv === "g") {
           s = Number(v).toFixed(prec === undefined ? 6 : Number(prec))
         } else if (conv === "c") {
@@ -235,12 +241,20 @@
         } else {
           s = String(v)
         }
-        while (s.length < Number(width || 0)) {
-          if (flags.indexOf("-") >= 0) {
-            s = s + " "
-          } else {
-            s = (flags.indexOf("0") >= 0 ? "0" : " ") + s
+        if (prec !== undefined && /[diuxX]/.test(conv)) {
+          while (s.length < Number(prec)) {
+            s = "0" + s
           }
+          flags = flags.replace("0", "")
+        }
+        if (/^[^-]*0[^-]*$/.test(flags)) {
+          while (s.length + sign.length < Number(width || 0)) {
+            s = "0" + s
+          }
+        }
+        s = sign + s
+        while (s.length < Number(width || 0)) {
+          s = flags.indexOf("-") >= 0 ? s + " " : " " + s
         }
         return s
       }
@@ -293,6 +307,8 @@
   // Core/Config.cpp: the settings, with the defaults of PPSSPP. There is no
   // settings screen and nothing is stored: embedPlayStationPortable (embed.js)
   // changes them before the start.
+  // JS: four defaults are others: bDisplayStretch (false there), iInternalResolution
+  // (0, that of the window), iLanguage (that of the system) and sMACAddress (random).
   // eslint-disable-next-line no-unused-vars
   var CPU_CORE_INTERPRETER = 0
   var CPU_CORE_JIT = 1
@@ -366,6 +382,8 @@
   // address is an index: HEAP32[(addr & MEM_MASK) >> 2]. The mask drops the
   // kernel and uncached mirrors. An address past the end reads undefined (| 0
   // makes it 0) and a write there is lost, so a stray access is harmless.
+  // JS: an address that is not aligned goes down to one that is, and the registers of
+  // the hardware read 0 (0x1337beef in PPSSPP).
   var MEM_MASK = 0x0fffffff
   var MEM_SIZE = 0x0c000000
   var SCRATCHPAD_START = 0x00010000
@@ -447,9 +465,9 @@
     return a >= RAM_START && a < RAM_START + g_MemorySize
   }
 
+  // VRAM has no mirror for the kernel, 0x84000000, as in PPSSPP.
   function Memory_IsVRAMAddress(a) {
-    a = a & 0x3fffffff
-    return a >= VRAM_START && a < VRAM_START + 0x00800000
+    return (a & 0xbf800000) === VRAM_START
   }
 
   function Memory_IsScratchpadAddress(a) {
@@ -472,8 +490,6 @@
   // How many bytes from a on are valid, up to size.
   function Memory_ValidSize(a, size) {
     var end
-    a = a & 0x3fffffff
-    size = size >>> 0
     if (Memory_IsRAMAddress(a)) {
       end = RAM_START + g_MemorySize
     } else if (Memory_IsVRAMAddress(a)) {
@@ -483,7 +499,7 @@
     } else {
       return 0
     }
-    return Math.min(size, end - a)
+    return Math.min(size >>> 0, end - (a & 0x3fffffff))
   }
 
   function Memory_IsValidRange(a, size) {
@@ -559,9 +575,10 @@
     return HEAPU8.subarray(a, Math.min(a + size, MEM_SIZE))
   }
 
+  // A range that is not whole inside a memory is not copied or filled.
   function Memory_Memcpy(dst, src, size) {
     var s
-    if (size <= 0) {
+    if (!Memory_IsValidRange(dst, size) || !Memory_IsValidRange(src, size)) {
       return
     }
     s = Memory_Offset(src)
@@ -570,55 +587,72 @@
 
   // From a Uint8Array to the PSP.
   function Memory_MemcpyFrom(dst, bytes) {
-    HEAPU8.set(bytes, Memory_Offset(dst))
+    if (Memory_IsValidRange(dst, bytes.length)) {
+      HEAPU8.set(bytes, Memory_Offset(dst))
+    }
   }
 
   function Memory_Memset(a, v, size) {
-    fillArray(HEAPU8, v, Memory_Offset(a), Memory_Offset(a) + size)
+    if (Memory_IsValidRange(a, size)) {
+      fillArray(HEAPU8, v, Memory_Offset(a), Memory_Offset(a) + (size >>> 0))
+    }
   }
 
-  // Strings are UTF-8 in the PSP.
+  // Strings are UTF-8 in the PSP. A byte that is not UTF-8 (names in Shift-JIS) is
+  // kept as half a surrogate pair, 0xdc00 + byte: utf8Encode gives it back.
   function utf8Decode(bytes, start, end) {
     var s = ""
     var i = start
     var c
+    var n
+    var k
+    var v
     while (i < end) {
       c = bytes[i]
       i = i + 1
-      if (c >= 0xf0 && i + 2 < end) {
-        c =
-          ((c & 7) << 18) |
-          ((bytes[i] & 63) << 12) |
-          ((bytes[i + 1] & 63) << 6) |
-          (bytes[i + 2] & 63)
-        i = i + 3
-        c -= 0x10000
-        s = s + String.fromCharCode(0xd800 | (c >> 10), 0xdc00 | (c & 0x3ff))
+      if (c < 0x80) {
+        s = s + String.fromCharCode(c)
         continue
       }
-      if (c >= 0xe0 && i + 1 < end) {
-        c = ((c & 15) << 12) | ((bytes[i] & 63) << 6) | (bytes[i + 1] & 63)
-        i = i + 2
-      } else if (c >= 0xc0 && i < end) {
-        c = ((c & 31) << 6) | (bytes[i] & 63)
-        i = i + 1
+      n = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : 1
+      v = c & (0x3f >> n)
+      for (k = 0; k < n && i + k < end && (bytes[i + k] & 0xc0) === 0x80; k++) {
+        v = (v << 6) | (bytes[i + k] & 63)
       }
-      s = s + String.fromCharCode(c)
+      if (
+        c < 0xc2 ||
+        c > 0xf4 ||
+        k < n ||
+        (n === 2 && (v < 0x800 || (v >= 0xd800 && v < 0xe000))) ||
+        (n === 3 && (v < 0x10000 || v > 0x10ffff))
+      ) {
+        s = s + String.fromCharCode(0xdc00 | c)
+        continue
+      }
+      i = i + n
+      if (n === 3) {
+        v = v - 0x10000
+        s = s + String.fromCharCode(0xd800 | (v >> 10), 0xdc00 | (v & 0x3ff))
+      } else {
+        s = s + String.fromCharCode(v)
+      }
     }
     return s
   }
 
-  // Half a surrogate pair (names that are not UTF-8 have them) is a "?".
+  // Any other half of a surrogate pair is a "?".
   function utf8Encode(s) {
-    var text = unescape(
-      encodeURIComponent(
-        s.replace(
-          /[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g,
-          function (pair) {
-            return pair.length === 2 ? pair : "?"
-          }
-        )
-      )
+    var text = s.replace(
+      /[\ud800-\udbff][\udc00-\udfff]|[^\u0000-\u007f]/g,
+      function (c) {
+        var code = c.charCodeAt(0)
+        if (c.length === 1 && code >= 0xd800 && code < 0xe000) {
+          return code >= 0xdc80 && code < 0xdd00
+            ? String.fromCharCode(code & 0xff)
+            : "?"
+        }
+        return unescape(encodeURIComponent(c))
+      }
     )
     var out = new Uint8Array(text.length)
     var i
@@ -1604,6 +1638,8 @@
     fillArray(R, 0)
     fillArray(FI, 0)
     fillArray(VI, 0)
+    fillArray(COP0, 0)
+    fillArray(COP0_CTRL, 0)
     VFPU_CTRL[VFPU_CTRL_SPREFIX] = 0xe4
     VFPU_CTRL[VFPU_CTRL_TPREFIX] = 0xe4
     VFPU_CTRL[VFPU_CTRL_DPREFIX] = 0
@@ -1872,6 +1908,8 @@
       thread = __KernelGetCurThread()
       hle_delayed[thread] = result
       CoreTiming_ScheduleEvent(usToCycles(us), hle_delayedResultEvent, thread)
+      // The finish writes a result of 64 bits.
+      R[MIPS_REG_V1] = 0
       __KernelWaitCurThread(WAITTYPE_HLEDELAY, 1, result | 0, 0, false, reason)
     }
     return result
@@ -2220,6 +2258,8 @@
 
   // A printf of the emulated program. firstVarArg is the place of the first
   // variable argument, counting a0 as 0. Returns the text, or null.
+  // JS: all of printf. That of PPSSPP does not know the *, nor that a double takes
+  // two arguments, and it ignores the width of a %s.
   function HLEFormatPrintf(fmtAddr, firstVarArg) {
     var fmt = Memory_IsValidAddress(fmtAddr) ? Memory_GetString(fmtAddr) : null
     var index = firstVarArg
@@ -2284,7 +2324,11 @@
         if (conv === "o") {
           return formatString("%" + flags + width + "s", [v.toString(8)], 0)
         }
-        return formatString("%" + flags + width + conv, [v], 0)
+        return formatString(
+          "%" + flags + width + (prec === undefined ? "" : "." + prec) + conv,
+          [v],
+          0
+        )
       }
     )
     return bad ? null : text
@@ -2397,7 +2441,8 @@
   // one, and the browser may change it when it passes through a Number), so the
   // functions here take and return the bits of the floats, as int32: these are
   // the vfpu_X_bits. The ones without _bits, on Numbers, are for callers that
-  // do not care about the bits of a NaN.
+  // do not care about the bits of a NaN. The interpreter treats denormals and NaNs as
+  // the PSP does, and the JIT as those of PPSSPP.
   var V_Single = 1
   var V_Pair = 2
   var V_Triple = 3
@@ -3908,18 +3953,18 @@
 
   // The place in the heap of an address, or -1 if there is no memory there.
   function int_offset(addr) {
-    addr = addr & 0x3fffffff
-    if (addr >= RAM_START) {
-      return addr < RAM_START + g_MemorySize ? addr : -1
+    var a = addr & 0x3fffffff
+    if (a >= RAM_START) {
+      return a < RAM_START + g_MemorySize ? a : -1
     }
-    if (addr >= VRAM_START) {
-      return addr < VRAM_START + 0x00800000
-        ? VRAM_START | (addr & (VRAM_SIZE - 1))
-        : -1
+    if (a >= VRAM_START) {
+      return Memory_IsVRAMAddress(addr) ? VRAM_START | (a & (VRAM_SIZE - 1)) : -1
     }
-    return addr >= SCRATCHPAD_START && addr < SCRATCHPAD_START + SCRATCHPAD_SIZE
-      ? addr
-      : -1
+    if (a < SCRATCHPAD_START) {
+      // The null page, memory for the games that need it.
+      return g_CompatFlags.NullPageValid ? a : -1
+    }
+    return a < SCRATCHPAD_START + SCRATCHPAD_SIZE ? a : -1
   }
 
   function int_readOp(addr) {
@@ -9321,6 +9366,10 @@
     }
   }
 
+  function jit_plus(text, imm) {
+    return imm === 0 ? text : imm < 0 ? text + imm : text + "+" + imm
+  }
+
   // The place in the heap of rs + imm: a number, or an expression. The address
   // loses the bits of the mirrors, and the mirrors of VRAM are folded, once for
   // each value that a register has in a block.
@@ -9331,15 +9380,17 @@
     }
     b = jit_state.b[rs]
     if (b === null) {
-      b = jit_temp("b")
+      // With the first offset in it: rs may be the end of a mirror, and the offset
+      // negative.
+      b = { name: jit_temp("b"), offset: imm }
       jit_state.b[rs] = b
-      jit_emit(b + "=r" + rs + "&268435455;")
+      jit_emit(b.name + "=" + jit_plus("r" + rs, imm) + "&1073741823;")
       if (rs !== MIPS_REG_SP) {
         // 0x04200000 to 0x047fffff. The stack is never there.
-        jit_emit("if(" + b + "-69206016>>>0<6291456)" + b + "&=69206015;")
+        jit_emit("if(" + b.name + "-69206016>>>0<6291456)" + b.name + "&=69206015;")
       }
     }
-    return imm === 0 ? b : imm < 0 ? b + imm : b + "+" + imm
+    return jit_plus(b.name, imm - b.offset)
   }
 
   function jit_index(rs, imm, shift) {
@@ -12612,7 +12663,7 @@
     }
     // The ID names folders of the memory stick.
     discID = this.GetValueString("DISC_ID").replace(/^\s+|\s+$/g, "")
-    if (discID && (/[\/\\:]/.test(discID) || /^\.+$/.test(discID))) {
+    if (/[\u0000-\u001f\u007f\/\\:]|\.$/.test(discID)) {
       delete this.values.$DISC_ID
     }
     return true
@@ -13399,6 +13450,10 @@
       "NPJH50140,ULJS00080,UCKS45032,UCES00422,UCAS40273,NPJH50366," +
       "ULUS10236,ULES00750,ULJM05242,ULJM05371,NPJH50304,ULES00703," +
       "ULAS42095",
+    NullPageValid:
+      "UCUS98737,UCAS40323,NPHG00092,NPEG00044,NPEG00045,NPJG00120," +
+      "NPUG80508,UCJS10114,UCES01401,UCES01473,NPJG90095,NPEG90035," +
+      "NPUG70125",
     PersistentFramebuffers: "NPUZ00062,NPEZ00194,NPEZ00003,NPUZ00006",
     PixelDepthRounding:
       "NPJH50558,ULJS00456,ULJS00454,ULJS00079,ULJS19016,UCAS40110," +
@@ -13949,7 +14004,8 @@
   }
 
   // JS: a bad access reads 0 (memmap.js) as with "ignore bad memory accesses",
-  // the default of PPSSPP. For the parts that notice one.
+  // the default of PPSSPP. For the parts that notice one. PPSSPP stops after 1000 of
+  // them in a frame: the CPU does not count them here.
   function Core_MemoryException(address, accessSize, pc) {
     WARN_LOG(
       "MemMap",
@@ -17396,7 +17452,7 @@
       return SCE_KERNEL_ERROR_UNKNOWN_THID
     }
     if (!Memory_IsValid4AlignedAddress(statusPtr)) {
-      Core_HLEError("sceKernelReferThreadStatus: bad address " + hex8(statusPtr))
+      Core_MemoryException(statusPtr, 4, R[REG_PC])
       return 0
     }
     wantedSize = Memory_Read_U32(statusPtr) >>> 0
@@ -18233,15 +18289,16 @@
     var maxPrio
     var fillCycles
     var handled
+    var bytes
     var id
     var i
     if (threadName === null || threadName === undefined) {
       ERROR_LOG("sceKernel", "__KernelCreateThread: NULL thread name")
       return SCE_KERNEL_ERROR_ERROR
     }
-    for (i = 0; i < 4 && i < threadName.length; i++) {
-      // JS: the surrogates come from a byte >= 0xf0, which is what it looks for.
-      if (threadName.charCodeAt(i) >= 0xd800 && threadName.charCodeAt(i) < 0xe000) {
+    bytes = utf8Encode(threadName.slice(0, 4))
+    for (i = 0; i < 4 && i < bytes.length; i++) {
+      if (bytes[i] >= 0xf0) {
         // Smash Court Tennis gives us an unprintable thread name.
         threadName = "badThreadName"
         break
@@ -19325,7 +19382,7 @@
     }
     end = thread.currentStack.end
     if (!Memory_IsValidRange(end - 12, 12)) {
-      Core_HLEError("Bad extended stack " + hex8(end))
+      Core_MemoryException(end, 12, R[REG_PC])
       return
     }
 
@@ -19739,7 +19796,7 @@
     sp = R[MIPS_REG_SP]
     if (!Memory_IsValidRange(sp, 32 * 4)) {
       // We're really screwed.
-      Core_HLEError("Bad stack returning from a call: " + hex8(sp))
+      Core_MemoryException(sp, 4, R[REG_PC])
       return
     }
 
@@ -21197,7 +21254,7 @@
     var i
     for (i = 0; i < size; i++) {
       if (HEAPU8[oa + i] !== HEAPU8[ob + i]) {
-        return HEAPU8[oa + i] < HEAPU8[ob + i] ? -1 : 1
+        return HEAPU8[oa + i] - HEAPU8[ob + i]
       }
       if (strings && HEAPU8[oa + i] === 0) {
         return 0
@@ -21343,6 +21400,7 @@
     var start
     var negative = false
     var value = 0
+    var low = 0
     var c
     var digit
     if (len < 0) {
@@ -21369,6 +21427,9 @@
     } else if (base === 0) {
       base = HEAPU8[o + pos] === 48 ? 8 : 10
     }
+    if (base < 2 || base > 36) {
+      base = 0 // no digit is good
+    }
     start = pos
     for (;;) {
       c = HEAPU8[o + pos]
@@ -21377,20 +21438,23 @@
         break
       }
       value = value * base + digit
+      low = (imul(low, base) + digit) | 0
       pos = pos + 1
     }
     if (pos === start) {
       pos = 0
-      value = 0
     }
     // JS: PPSSPP uses the strtol of the host, with 64 bits, and keeps the low
-    // half of the result.
-    value = Math.min(value, negative ? 9223372036854775808 : 9223372036854775807)
-    value = negative ? -value : value
+    // half of the result. value only tells if it fits.
+    if (value >= 9223372036854775808) {
+      low = negative ? 0 : -1
+    } else if (negative) {
+      low = -low | 0
+    }
     if (Memory_IsValidRange(endPtrPtr, 4)) {
       Memory_Write_U32(strPtr + pos, endPtrPtr)
     }
-    return lo32(value)
+    return low
   }
 
   // The value of a digit in any base up to 36, 99 if it is not one.
@@ -27797,6 +27861,10 @@
         schedule = 250
       }
       goalUs = vt.base + schedule - vt.current
+      // It is an s64: a schedule of 0x7fffffffffffffff is in the past.
+      if (goalUs >= 9223372036854775808) {
+        goalUs = goalUs - 18446744073709551616
+      }
       now = CoreTiming_GetGlobalTimeUs()
       CoreTiming_ScheduleEvent(
         usToCycles(goalUs < now + 250 ? 250 : goalUs - now),
@@ -28164,17 +28232,16 @@
   // The modules that games load from the disc, by their name (not that of the
   // library), and the library for which there is HLE in their place.
   //
-  // JS: PPSSPP runs the module of the game for some of them, when there is one.
-  // So do we for those with "true", plain code without dependencies; with no
-  // module loaded, their functions go to the HLE if there is one. mpeg.prx,
-  // which PPSSPP also runs by default, stays with the HLE: the decoder of the
-  // videos is that of the browser. The two of PSMF call our sceMpeg.
+  // As in PPSSPP, the module of the game runs for those with "true", when there is
+  // one. JS: with no module loaded, their functions go to the HLE if there is one.
+  // The sceFont of the game never runs, not even for the two games with the flag
+  // DisableHLESceFont: it needs all the fonts of the firmware.
   var g_moduleMeta = [
     ["sceATRAC3plus_Library", "sceAtrac3plus", false],
     ["sceFont_Library", "sceLibFont", false],
     ["SceFont_Library", "sceLibFttt", false],
     ["SceHttp_Library", "sceHttp", false],
-    ["sceMpeg_library", "sceMpeg", false],
+    ["sceMpeg_library", "sceMpeg", true],
     ["sceMp3_Library", "sceMp3", false],
     ["sceAac_Library", "sceAac", false],
     ["sceNetAdhocctl_Library", null, false],
@@ -28218,8 +28285,49 @@
     ["sceJpeg_library", "sceJpeg", false],
   ]
 
+  // Whether the disc has mpeg.prx: see HLECheckModuleAvailability.
+  var module_realMpeg = false
+
   function module_runsReal(row) {
-    return row[2] && !(g_CompatFlags.ForceHLEPsmf && /^scePsmf/.test(row[1]))
+    if (row[1] === "sceMpeg") {
+      return module_realMpeg
+    }
+    // Our PSMF plays with our sceMpeg: the two have to be on the same side.
+    if (g_CompatFlags.ForceHLEPsmf && !module_realMpeg && /^scePsmf/.test(row[1])) {
+      return false
+    }
+    return row[2]
+  }
+
+  // Whether there is a file with that name anywhere on the disc. budget[0] bounds
+  // how many names it looks at.
+  function DiscHasModule(wanted, dir, depth, budget) {
+    var entries
+    var name
+    var i
+    if (depth > 8 || budget[0] <= 0) {
+      return false
+    }
+    entries = pspFileSystem_GetDirListing(dir)
+    budget[0] = budget[0] - entries.length
+    for (i = 0; i < entries.length; i++) {
+      name = entries[i].name
+      if (name === "." || name === "..") {
+        continue
+      }
+      if (entries[i].type === FILETYPE_DIRECTORY) {
+        if (DiscHasModule(wanted, dir + name + "/", depth + 1, budget)) {
+          return true
+        }
+      } else if (name.toLowerCase() === wanted) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function HLECheckModuleAvailability() {
+    module_realMpeg = DiscHasModule("mpeg.prx", "disc0:/", 0, [10000])
   }
 
   // Whether the module with that name is not run, because there is HLE for it.
@@ -29146,6 +29254,7 @@
     var reader
     var devkitVersion = 0
     var headBssSize = 0
+    var header
     var modInfoName
     var modinfo
     var section
@@ -29180,13 +29289,14 @@
     result.magic = module_read32(ptr, 0)
     if (result.magic === PSP_MAGIC && ptr.length > PSPHEADER_SIZE) {
       devkitVersion = module_read32(ptr, 0x78)
-      // JS: it is not decrypted, since nothing reads it then.
-      if (ShouldHLEModule(module_name(ptr, 0x0a))) {
-        INFO_LOG("sceModule", "HLE of module %s", module_name(ptr, 0x0a))
-        return module_loadFake(module, ptr, fromTop, result, fileData)
-      }
       headBssSize = module_read32(ptr, 0x38)
+      header = ptr
       ptr = pspDecryptPRX(ptr, null, 0, prxSeed)
+      // Of a module that is replaced nothing else is read, but it has to be good.
+      if (ptr && ShouldHLEModule(module_name(header, 0x0a))) {
+        INFO_LOG("sceModule", "HLE of module %s", module_name(header, 0x0a))
+        return module_loadFake(module, header, fromTop, result, fileData)
+      }
       if (!ptr) {
         return module_loadFailed(
           module,
@@ -29591,6 +29701,7 @@
       __KernelShutdown()
       HLEInit()
     }
+    HLECheckModuleAvailability()
     __KernelModuleInit()
     __KernelInit()
   }
@@ -34701,6 +34812,7 @@
   // 0; inflate_end tells where the input ended.
   function inflate(windowBits, src, sp, send, dst, dp, dend) {
     var n
+    var start
     var flags
     if (windowBits < 0) {
       return inflate_raw(src, sp, send, dst, dp, dend)
@@ -34740,6 +34852,7 @@
       return INFLATE_DATA_ERROR
     }
     flags = src[sp + 3]
+    start = sp
     sp = sp + 10
     if (flags & 4) {
       sp = sp + (2 + (src[sp] | (src[sp + 1] << 8)))
@@ -34757,6 +34870,10 @@
       sp = sp + 1
     }
     if (flags & 2) {
+      n = crc32(0, src.subarray(start, sp), sp - start) & 0xffff
+      if (n !== (src[sp] | (src[sp + 1] << 8))) {
+        return INFLATE_DATA_ERROR
+      }
       sp = sp + 2
     }
     n = inflate_raw(src, sp, send, dst, dp, dend)
@@ -34845,8 +34962,8 @@
 
   // adler32(1, bytes, length) starts one.
   function adler32(adler, buf, len) {
-    var a = adler & 0xffff
-    var b = (adler >>> 16) & 0xffff
+    var a = (adler & 0xffff) % 65521
+    var b = ((adler >>> 16) & 0xffff) % 65521
     var i = 0
     var end
     while (i < len) {
@@ -35915,11 +36032,14 @@
       (kirk_rd32(ptr, PSP_HEADER_SIZE) === ELF_MAGIC ||
         (isCompressed && ptr[0x150] === 0x1f && ptr[0x151] === 0x8b))
     ) {
-      isCompressed = kirk_rd32(ptr, PSP_HEADER_SIZE) !== ELF_MAGIC
       decryptedSize = psp_size - PSP_HEADER_SIZE
       data.set(ptr.subarray(PSP_HEADER_SIZE, psp_size))
     }
-    if (decryptedSize < 0 || decryptedSize > 24 * 1024 * 1024) {
+    if (
+      decryptedSize < 0 ||
+      decryptedSize > maxElfSize ||
+      decryptedSize > 24 * 1024 * 1024
+    ) {
       ERROR_LOG(
         "sceModule",
         pspLooksSignChecked(ptr)
@@ -35929,16 +36049,12 @@
       )
       return null
     }
-    data = data.subarray(0, decryptedSize)
-    if (!isCompressed && decryptedSize >= elf_size) {
+    // With zeros after the ELF, up to the size that the header gives.
+    if (!isCompressed) {
       return data
     }
-    // Zeros after the data, up to the size the header gives.
+    data = data.subarray(0, decryptedSize)
     out = new Uint8Array(maxElfSize)
-    if (!isCompressed) {
-      out.set(data)
-      return out.subarray(0, elf_size)
-    }
     // Which compression it is, is decided by the magic of the data.
     magic = IsKL4EMagic(data)
     decryptedSize = magic
@@ -35952,7 +36068,7 @@
       )
       return null
     }
-    return out.subarray(0, Math.max(decryptedSize, elf_size))
+    return out
   }
 
   //### amctrl.js ###########################################################
@@ -36929,7 +37045,7 @@
     } else if (mode === 5 || mode === 6) {
       amctrl_xor(data2, 0, chnnlsv_hash19BC, 16)
     }
-    if (mode === 2 || mode === 4 || mode === 6) {
+    if (mode < 0 || mode === 2 || mode === 4 || mode === 6) {
       dataBuf2.set(data2)
       res =
         kirkSendFuseCmd(g_kirk, dataBuf, 16, true) ||
@@ -37179,6 +37295,20 @@
     var input = Memory_IsValidRange(inAddr, inSize)
       ? HEAPU8.subarray(Memory_Offset(inAddr))
       : null
+    // The sizes go before the buffers.
+    if (
+      ((cmd === KIRK_CMD_DECRYPT_PRIVATE || cmd === KIRK_CMD_3) && inSize < 0x90) ||
+      (cmd === KIRK_CMD_ECDSA_GEN_KEYS && outSize !== 0x3c) ||
+      (cmd === KIRK_CMD_ECDSA_MULTIPLY_POINT &&
+        (outSize !== 0x28 || inSize !== 0x3c)) ||
+      (cmd === KIRK_CMD_ECDSA_SIGN && (outSize !== 0x28 || inSize !== 0x34)) ||
+      (cmd === KIRK_CMD_ECDSA_VERIFY && inSize !== 0x64)
+    ) {
+      return KIRK_INVALID_SIZE
+    }
+    if (cmd === KIRK_CMD_PRNG && outSize <= 0) {
+      return KIRK_OPERATION_SUCCESS
+    }
     // JS: the C++ crashes without the buffers that the command uses.
     if (
       (!input && cmd !== KIRK_CMD_PRNG && cmd !== KIRK_CMD_ECDSA_GEN_KEYS) ||
@@ -37742,7 +37872,7 @@
   var SFMT_N32 = 624
   var SFMT_N64 = 312
   var SFMT_POS1 = 122
-  var SFMT_SIZE = SFMT_N32 * 4 + 4
+  var SFMT_SIZE = SFMT_N32 * 4 + 8 // sizeof(sfmt_t), where int64_t is aligned
 
   // The 128 bits at r from those at a, b, c and d (word positions).
   function sfmt_do_recursion(r, a, b, c, d) {
@@ -37902,6 +38032,7 @@
       i = (i + 1) % N
     }
     M[p + N] = N
+    M[p + N + 1] = 0x8b8b8b8b // the padding
     sfmt_period_certification(p)
   }
 
@@ -38229,6 +38360,12 @@
   }
 
   // The short names of a listing, one per entry and in the same order.
+  function fs_nameBytes(name) {
+    return /^[\u0000-\u007f]*$/.test(name)
+      ? name
+      : String.fromCharCode.apply(null, utf8Encode(name))
+  }
+
   function GenerateFatShortNames(listing) {
     var shortNames = []
     var taken = {}
@@ -38243,7 +38380,7 @@
     var attempt
     var candidate
     for (i = 0; i < listing.length; i++) {
-      name = listing[i].name
+      name = fs_nameBytes(listing[i].name)
       // "." and ".." are their own short names and don't take part in numbering.
       if (name === "." || name === "..") {
         shortNames.push(name)
@@ -39746,13 +39883,27 @@
     },
     ReadBytes: function (position, size, pointer, offset) {
       var bytes = this.fileLoader.View(position, size)
+      var end = position + size
+      var next = position + bytes.length
+      var part
       fs_put(pointer, offset, bytes)
-      if (bytes.length < size) {
-        DEBUG_LOG("FileSystem", "Could not read %d bytes", size)
-        iso_putZeros(pointer, offset + bytes.length, size - bytes.length)
-        return false
+      if (bytes.length === size) {
+        return true
       }
-      return true
+      DEBUG_LOG("FileSystem", "Could not read %d bytes", size)
+      // Only the first and the last sector, if they are not whole, are read into a
+      // buffer that was cleared. The others that are not there stay as they were.
+      part = position % ISO_SECTOR ? alignUp(position, ISO_SECTOR) : position
+      part = Math.min(end, part)
+      if (next < part) {
+        iso_putZeros(pointer, offset + bytes.length, part - next)
+        next = part
+      }
+      part = Math.max(end - (end % ISO_SECTOR), next)
+      if (part < end) {
+        iso_putZeros(pointer, offset + part - position, end - part)
+      }
+      return false
     },
   })
 
@@ -39827,6 +39978,8 @@
     this.frameLength = 0
   }
 
+  // JS: PPSSPP reads zeros, and not what there is, in the last sector when the size is
+  // not a multiple of 2048, and in a frame shorter than it should be.
   iso_extend(CISOFileBlockDevice, {
     framePos: function (indexPos) {
       return indexPos * Math.pow(2, this.indexShift)
@@ -40911,10 +41064,9 @@
     }
   }
 
-  // The saves of another game may count now.
-  function MemoryStick_NotifyGameName() {
-    memstickWriteGeneration = memstickWriteGeneration + 1
-  }
+  // JS: it is only for the flag MemstickFixedFree, whose games measure the saves
+  // of the last session: here the stick is empty at boot.
+  function MemoryStick_NotifyGameName() {}
 
   function MemoryStick_Init() {
     if (g_Config.bMemStickInserted) {
@@ -40954,7 +41106,7 @@
   }
 
   // flash0:, with the fonts of the system. They are decompressed when something
-  // looks inside of the folder.
+  // looks inside of the folder. JS: in PPSSPP it is empty without a firmware.
   function Flash0_CreateFileSystem() {
     var fs = new MemoryFileSystem(FileSystemFlags_FLASH)
     var folder = fs.createFullPath("font")
@@ -45995,9 +46147,10 @@
 
   // JS: it writes v0 and v1 itself, since a Number has not all the bits.
   function sceRtcGetAccumulativeTime() {
-    var t = rtc_currentTick()
+    var t
     hleEatCycles(300)
     hleReSchedule("rtc accumulative time")
+    t = rtc_currentTick()
     R[MIPS_REG_V0] = t.lo
     R[MIPS_REG_V1] = t.hi
   }
@@ -46063,11 +46216,13 @@
       // Month 0 works as August.
       month = 8
     }
-    if (month > 12) {
+    if (month >>> 0 > 12) {
       // After month 12, the months have 31/31/30/31/30 days and repeat.
-      restMonth = month - 12
-      day = day + Math.floor(restMonth / 5) * (31 * 3 + 30 * 2)
-      day = day + [0, 31, 31 * 2, 31 * 2 + 30, 31 * 3 + 30][restMonth % 5]
+      restMonth = (month - 12) | 0
+      day = day + ((restMonth / 5) | 0) * (31 * 3 + 30 * 2)
+      if (restMonth % 5 > 0) {
+        day = day + [0, 31, 31 * 2, 31 * 2 + 30, 31 * 3 + 30][restMonth % 5]
+      }
       month = 12
     }
     return ((rtc_daysFromCivil(year, month, day >>> 0) % 7) + 11) % 7
@@ -47967,8 +48122,12 @@
     usbgps_status = GPS_STATE_OFF
   }
 
+  // Closing it does not take the data away.
+  var usbgps_opened = false
+
   function __UsbGpsShutdown() {
     usbgps_status = GPS_STATE_OFF
+    usbgps_opened = false
   }
 
   function sceUsbGpsGetState(stateAddr) {
@@ -47980,6 +48139,7 @@
 
   function sceUsbGpsOpen() {
     usbgps_status = GPS_STATE_ON
+    usbgps_opened = true
     return 0
   }
 
@@ -47989,6 +48149,8 @@
   }
 
   function sceUsbGpsGetData(gpsDataAddr, satDataAddr) {
+    // Until it is opened there is only the time.
+    var on = usbgps_opened ? 1 : 0
     var now = new Date()
     var i
     var a
@@ -48000,19 +48162,19 @@
       Memory_Write_U16(now.getUTCMinutes(), gpsDataAddr + 8)
       Memory_Write_U16(now.getUTCSeconds(), gpsDataAddr + 10)
       Memory_Write_Float(0, gpsDataAddr + 12)
-      Memory_Write_Float(1, gpsDataAddr + 16) // hdop
-      Memory_Write_U32(513, gpsDataAddr + 20)
-      Memory_Write_Float(51.510357, gpsDataAddr + 24) // latitude
-      Memory_Write_Float(-0.116773, gpsDataAddr + 28) // longitude
-      Memory_Write_Float(19, gpsDataAddr + 32) // altitude, m
+      Memory_Write_Float(on, gpsDataAddr + 16) // hdop
+      Memory_Write_U32(on * 513, gpsDataAddr + 20)
+      Memory_Write_Float(on * 51.510357, gpsDataAddr + 24) // latitude
+      Memory_Write_Float(on ? -0.116773 : 0, gpsDataAddr + 28) // longitude
+      Memory_Write_Float(on * 19, gpsDataAddr + 32) // altitude, m
       Memory_Write_Float(0, gpsDataAddr + 36)
-      Memory_Write_Float(3, gpsDataAddr + 40) // speed, km/h
-      Memory_Write_Float(35, gpsDataAddr + 44) // bearing
+      Memory_Write_Float(on * 3, gpsDataAddr + 40) // speed, km/h
+      Memory_Write_Float(on * 35, gpsDataAddr + 44) // bearing
     }
     if (Memory_IsValidRange(satDataAddr, 196)) {
       Memory_Memset(satDataAddr, 0, 196)
-      Memory_Write_U16(GPS_SATELLITES, satDataAddr)
-      for (i = 0; i < GPS_SATELLITES; i++) {
+      Memory_Write_U16(on * GPS_SATELLITES, satDataAddr)
+      for (i = 0; i < on * GPS_SATELLITES; i++) {
         a = satDataAddr + 4 + i * 8
         Memory_Write_U8(i + 1, a) // id
         Memory_Write_U8(20, a + 1) // elevation
@@ -50825,7 +50987,7 @@
   // The times of an entry with what a FAT volume keeps of them, as
   // RoundToFATDateTimes does (pspautotests utility/savedata/listtimes): no
   // microseconds, the modification to two seconds, and the access as a date.
-  function savedata_WriteTimes(ctimeAddr, atimeAddr, mtimeAddr, info) {
+  function savedata_WriteTimes(ctimeAddr, atimeAddr, mtimeAddr, info, useHack) {
     var noTime = {
       tm_year: 0,
       tm_mon: 0,
@@ -50836,7 +50998,7 @@
     }
     savedata_WriteDateTime(
       ctimeAddr,
-      g_CompatFlags.FileCreatedTimeHack ? noTime : info.ctime
+      useHack && g_CompatFlags.FileCreatedTimeHack ? noTime : info.ctime
     )
     savedata_WriteDateTime(atimeAddr, info.atime)
     Memory_Write_U16(0, atimeAddr + 6)
@@ -52143,7 +52305,8 @@
           entry + 4,
           entry + 20,
           entry + 36,
-          sfoFile.exists ? sfoFile : validDir[i]
+          sfoFile.exists ? sfoFile : validDir[i],
+          sfoFile.exists
         )
 
         // folder name without gamename (max 20 u8)
@@ -52320,7 +52483,7 @@
       // st_atime, st_mtime, name[16]
       Memory_Write_U32(0x21ff, entry)
       Memory_Write_U64(file.size + sizeOffset, entry + 8)
-      savedata_WriteTimes(entry + 16, entry + 32, entry + 48, file)
+      savedata_WriteTimes(entry + 16, entry + 32, entry + 48, file, true)
 
       // TODO: Probably actually 13 + 3 pad...
       savedata_StrNCpyTo(entry + 64, file.name, 16)
@@ -53343,7 +53506,8 @@
   }
 
   // The icon of a save, fitted to h and centered in w: { x, w } of the image.
-  function savedata_DrawIcon(dialog, texture, x, y, w, h, imageStyle) {
+  // whole: the margin at its sides is an integer, as the list has it.
+  function savedata_DrawIcon(dialog, texture, x, y, w, h, imageStyle, whole) {
     var tw
     var th
     var scaledW
@@ -53352,7 +53516,8 @@
     tw = texture.Width()
     th = texture.Height()
     scaledW = Math.floor(tw * (h / th))
-    left = x + (w - scaledW) / 2
+    left = (w - scaledW) / 2
+    left = x + (whole ? left | 0 : left)
 
     // The PSP draws save icons over black, so their transparent parts come out
     // black (#22280).
@@ -53406,7 +53571,16 @@
       }
 
       if (hasIcon) {
-        drawn = savedata_DrawIcon(this, fileInfo.texture, x, y, w, h, imageStyle)
+        drawn = savedata_DrawIcon(
+          this,
+          fileInfo.texture,
+          x,
+          y,
+          w,
+          h,
+          imageStyle,
+          true
+        )
         x = drawn.x
         w = drawn.w
       } else {
@@ -53546,7 +53720,7 @@
     }
 
     PPGeDrawText(
-      save_title +
+      PPGeSanitizeText(save_title) +
         "\n" +
         FormatSaveDate(modif_time) +
         "  " +
@@ -54280,6 +54454,14 @@
   // Italian and Portuguese. The other languages of a PSP are left out: they get
   // English.
   var dialog_texts = {
+    Auto: [
+      "Auto",
+      "Automatique",
+      "Autom\u00e1tico",
+      "Autom.",
+      "Automatico",
+      "Autom\u00e1tico",
+    ],
     Back: ["Back", "Retour", "Atr\u00e1s", "Zur\u00fcck", "Indietro", "Voltar"],
     Cancel: ["Cancel", "Annuler", "Cancelar", "Abbrechen", "Annulla", "Cancelar"],
     "Confirm Save": [
@@ -55939,7 +56121,7 @@
     return (
       osk_keys[this.currentKeyboard][Math.floor(this.selectedChar / cols)].charAt(
         this.selectedChar % cols
-      ) || " "
+      ) || "\0" // the last key of the capital letters, which is empty
     )
   }
 
@@ -56557,8 +56739,8 @@
     return 0
   }
 
-  // What the hexagon of the banner, the circle that turns and the logo of DNAS
-  // are in PPSSPP: a square.
+  // What the hexagon of the banner and the circle that turns are in PPSSPP: a
+  // square.
   // JS: it takes it from a part of its atlas that is of one color.
   function dialog_DrawSquare(dialog, x, y, w, h) {
     PPGeDrawRect(x, y, x + w, y + h, dialog.CalcFadedColor(0x5cffffff))
@@ -56692,13 +56874,13 @@
 
     if (timedout) {
       this.DisplayMessage2(
-        dialog_T("InternalError") + "\n(" + hex8(this.connResult) + ")"
+        dialog_T("InternalError") + "\n(" + hex8(this.connResult).toUpperCase() + ")"
       )
       this.DisplayButtons(DS_BUTTON_CANCEL, dialog_T("Back"))
     } else {
       this.DisplayMessage2(
         dialog_T("ConnectingPleaseWait"),
-        dialog_T("Channel:") + " Auto"
+        dialog_T("Channel:") + " " + dialog_T("Auto")
       )
 
       // Only Join mode is showing Cancel button on KHBBS and the button will
@@ -57411,7 +57593,8 @@
       // DNAS dialog
       if (this.step >= 2 && elapsed > NP_RUNNING_DELAY_US) {
         // TODO: Draw OpenDNAS logo
-        dialog_DrawSquare(this, 416, 22, 64, 64)
+        // Another point of the atlas than that of dialog_DrawSquare.
+        PPGeDrawRect(416, 22, 480, 86, this.CalcFadedColor(0x3bffffff))
         this.DisplayMessage2(dialog_T("PleaseWait"))
         this.step = this.step + 1
       } else {
@@ -58464,6 +58647,13 @@
 
   // Get the metrics of the bounding box of the text without changing the buffer
   // or state. JS: returns { w, h }.
+  // Utf8.cpp, SanitizeUTF8: a text ends at the first byte that is not UTF-8, which
+  // utf8Decode leaves as half a surrogate pair.
+  function PPGeSanitizeText(text) {
+    var m = /^(?:[^\ud800-\udfff]|[\ud800-\udbff][\udc00-\udfff])*/.exec(text)
+    return m[0].length === text.length ? text : m[0]
+  }
+
   function PPGeMeasureText(text, scale, WrapType, wrapWidth) {
     var flags = 0
     var size
@@ -58478,7 +58668,7 @@
     }
     size = ppge_MeasureStringRect(
       scale,
-      text,
+      PPGeSanitizeText(text),
       wrapWidth > 0 ? wrapWidth : 480,
       flags
     )
@@ -58581,7 +58771,7 @@
 
   // Common/Data/Color/RGBAUtil.cpp
   function alphaMul(color, alpha) {
-    var a = Math.floor((color >>> 24) * alpha)
+    var a = Math.floor(fround((color >>> 24) * fround(alpha)))
     a = Math.max(0, Math.min(255, a))
     return ((a << 24) | (color & 0xffffff)) >>> 0
   }
@@ -58740,14 +58930,16 @@
   }
 
   function PPGeDrawText(text, x, y, style) {
+    text = PPGeSanitizeText(text)
     if (!text || !ppge_dlPtr || !ppge_HasTextDrawer()) {
       return
     }
     ppge_DrawTextImage(ppge_GetTextImage(text, style, 480 - x, false), x, y, style)
   }
 
+  // A text of only blanks stays.
   function ppge_StripTrailingWhite(s) {
-    return s.replace(/[ \t\r\n]+$/, "")
+    return s.replace(/([^ \t\r\n])[ \t\r\n]+$/, "$1")
   }
 
   function ppge_CropLinesToCount(s, numLines) {
@@ -58755,7 +58947,7 @@
   }
 
   function PPGeDrawTextWrapped(text, x, y, wrapWidth, wrapHeight, style) {
-    var s = text
+    var s = PPGeSanitizeText(text)
     var maxScaleDown = g_Config.iInternalResolution === 1 ? 1.3 : 2
     var width = wrapWidth <= 0 ? 480 - x : wrapWidth
     var adjustedStyle = style
@@ -62550,9 +62742,29 @@
   function Volume100ToMultiplier(volume) {
     // Switch to linear above the 1.0 point.
     if (volume > 100) {
-      return volume / 100
+      return fround(volume / 100)
     }
     return fround(Math.pow(fround(volume * fround(0.01)), 1.75))
+  }
+
+  // The samples at an address: their index in audio_source. The buffer of a game
+  // may be at an odd address, and then they are copied (AUDIO_HW_BLOCK_SIZE
+  // pairs at most, or those of a prefetch).
+  var audio_source = null
+  var audio_unaligned = new Int16Array(256)
+
+  function audio_openSource(address, count) {
+    var o = Memory_Offset(address)
+    var i
+    if ((o & 1) === 0) {
+      audio_source = HEAP16
+      return o >> 1
+    }
+    audio_source = audio_unaligned
+    for (i = 0; i < count; i++) {
+      audio_unaligned[i] = HEAPU8[o + i * 2] | (HEAPU8[o + i * 2 + 1] << 8)
+    }
+    return 0
   }
 
   // The start of the buffer a channel is playing, read out of memory when it
@@ -62571,10 +62783,10 @@
     if (address === 0 || !Memory_IsValidRange(address, n * (mono ? 2 : 4))) {
       return
     }
-    src = Memory_Offset(address) >> 1
+    src = audio_openSource(address, n * (mono ? 1 : 2))
     for (s = 0; s < n; s++) {
-      this.samples[s * 2] = HEAP16[mono ? src + s : src + s * 2]
-      this.samples[s * 2 + 1] = HEAP16[mono ? src + s : src + s * 2 + 1]
+      this.samples[s * 2] = audio_source[mono ? src + s : src + s * 2]
+      this.samples[s * 2 + 1] = audio_source[mono ? src + s : src + s * 2 + 1]
     }
     this.count = n
   }
@@ -62942,9 +63154,9 @@
     if (base === 0 || !Memory_IsValidRange(addr, mono ? 2 : 4)) {
       return false
     }
-    addr = Memory_Offset(addr) >> 1
-    audio_sampleL = HEAP16[addr]
-    audio_sampleR = mono ? audio_sampleL : HEAP16[addr + 1]
+    addr = audio_openSource(addr, 2)
+    audio_sampleL = audio_source[addr]
+    audio_sampleR = mono ? audio_sampleL : audio_source[addr + 1]
     return true
   }
 
@@ -63079,7 +63291,7 @@
     count = Math.min(chan.remainingSamples, AUDIO_HW_BLOCK_SIZE)
     stride = chan.format === PSP_AUDIO_FORMAT_MONO ? 2 : 4
     if (Memory_IsValidRange(chan.sampleAddress, count * stride)) {
-      src = Memory_Offset(chan.sampleAddress) >> 1
+      src = audio_openSource(chan.sampleAddress, count * (stride >> 1))
       s = 0
       if (prefetch.count) {
         // The start of the buffer was read when it became current.
@@ -63094,16 +63306,17 @@
       }
       if (stride === 2) {
         for (; s < count; s++) {
-          mixBuffer[s * 2] = mixBuffer[s * 2] + ((HEAP16[src + s] * leftVol) >> 15)
+          mixBuffer[s * 2] =
+            mixBuffer[s * 2] + ((audio_source[src + s] * leftVol) >> 15)
           mixBuffer[s * 2 + 1] =
-            mixBuffer[s * 2 + 1] + ((HEAP16[src + s] * rightVol) >> 15)
+            mixBuffer[s * 2 + 1] + ((audio_source[src + s] * rightVol) >> 15)
         }
       } else {
         for (; s < count; s++) {
           mixBuffer[s * 2] =
-            mixBuffer[s * 2] + ((HEAP16[src + s * 2] * leftVol) >> 15)
+            mixBuffer[s * 2] + ((audio_source[src + s * 2] * leftVol) >> 15)
           mixBuffer[s * 2 + 1] =
-            mixBuffer[s * 2 + 1] + ((HEAP16[src + s * 2 + 1] * rightVol) >> 15)
+            mixBuffer[s * 2 + 1] + ((audio_source[src + s * 2 + 1] * rightVol) >> 15)
         }
       }
     }
@@ -63192,13 +63405,13 @@
     var i
     if (g_Config.iGameVolume !== audio_volume) {
       audio_volume = g_Config.iGameVolume
-      audio_multiplier = Volume100ToMultiplier(
-        Math.max(0, Math.min(100, audio_volume))
-      )
+      // In 1/4096, as StereoResampler::PushSamples.
+      audio_multiplier =
+        (Volume100ToMultiplier(Math.max(0, Math.min(100, audio_volume))) * 4096) | 0
     }
     multiplier = audio_multiplier
     for (i = 0; i < AUDIO_HW_BLOCK_SIZE * 2; i++) {
-      v = audio_mixBuffer[i] * multiplier
+      v = Math.floor((audio_mixBuffer[i] * multiplier) / 4096)
       out[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v
     }
     WebAudio_Push(out, AUDIO_HW_BLOCK_SIZE)
@@ -66280,8 +66493,9 @@
       }
       return
     }
-    volLeft = (volLeft * multiplier) | 0
-    volRight = (volRight * multiplier) | 0
+    multiplier = fround(multiplier)
+    volLeft = fround(volLeft * multiplier) | 0
+    volRight = fround(volRight * multiplier) | 0
 
     for (i = 0; i < inputSize; i++) {
       // The ME feeds the reverb at a quarter of the mix level.
@@ -66362,10 +66576,12 @@
   //### at3.js ##############################################################
 
   // ext/at3_standalone/atrac.cpp, atrac3.cpp, atrac3data.h, fft.cpp and
-  // get_bits.cpp: the ATRAC3 decoder, and what ATRAC3+ (at3plus.js) and MP3
-  // (mp3.js) share with it: the bit reader, the Huffman tables and the MDCT.
+  // get_bits.cpp: the ATRAC3 decoder, and what ATRAC3+ (at3plus.js), MP3
+  // (mp3.js) and AAC (aac.js) share with it: the bit reader, the Huffman tables
+  // and the MDCT.
   //
-  // This section, at3plus.js and the decoder of mp3.js are derived from FFmpeg:
+  // This section, at3plus.js, aac.js and the decoder of mp3.js are derived from
+  // FFmpeg:
   //
   // Copyright (c) 2006-2013 Maxim Poliakovski
   // Copyright (c) 2006-2009 Benjamin Larsson
@@ -68922,7 +69138,7 @@
       pos = ch_num
         ? chan.num_coded_vals + chan.split_point
         : ctx.num_quant_units - chan.split_point
-      pos = Math.min(pos, 32)
+      pos = pos < 0 || pos > 32 ? 32 : pos // unsigned in the C++
       for (i = chan.num_coded_vals; i < pos; i++) {
         wl[i] = 1
       }
@@ -71714,9 +71930,9 @@
     loopStartFileOffset,
     loopEndFileOffset
   ) {
-    var writeOffset = info.curFileOff + info.streamDataByte
+    var writeOffset = (info.curFileOff + info.streamDataByte) >>> 0
     var loopLength
-    if (writeOffset >= loopEndFileOffset) {
+    if (writeOffset >= loopEndFileOffset >>> 0) {
       loopLength = loopEndFileOffset - loopStartFileOffset
       return loopLength - ((writeOffset - loopEndFileOffset) % loopLength)
     }
@@ -72117,8 +72333,8 @@
     secondBufferSize = secondBufferSize | 0
     if (
       info.sampleSize * 3 > secondBufferSize &&
-      info.fileDataEnd - atrac_ComputeLoopEndFileOffset(info, info.loopEnd) >
-        secondBufferSize
+      (info.fileDataEnd - atrac_ComputeLoopEndFileOffset(info, info.loopEnd)) >>> 0 >
+        secondBufferSize >>> 0
     ) {
       return SCE_ERROR_ATRAC_SIZE_TOO_SMALL
     }
@@ -72523,6 +72739,8 @@
     ) {
       return SCE_ERROR_ATRAC_SIZE_TOO_SMALL
     }
+    // JS: when there is no data after a frame that is skipped, PPSSPP leaves that
+    // frame in the buffer of the game.
     if (outAddr !== 0) {
       pending = g_pendingOutputFree.pop() || {
         id: 0,
@@ -73361,7 +73579,7 @@
     if (f <= -1) {
       return -32767
     }
-    return (f * 32767) | 0
+    return fround(f * 32767) | 0
   }
 
   // Atrac3Standalone.cpp. ATRAC3 and ATRAC3+. jointStereo is all that counts in
@@ -73516,40 +73734,10 @@
     return new Atrac3Audio(PSP_CODEC_AT3PLUS, channels, blockAlign, false)
   }
 
-  // SimpleAudioDec.cpp. AAC is what PPSSPP does in a build without FFmpeg: every
-  // frame is right, and has no samples.
-  function NullAudioDecoder(audioType) {
-    this.audioType = audioType
-    this.inbytesConsumed = 0
-    this.outSamples = 0
-  }
-
-  NullAudioDecoder.prototype.IsOK = function () {
-    return false
-  }
-
-  NullAudioDecoder.prototype.LastError = function () {
-    return 0
-  }
-
-  NullAudioDecoder.prototype.FlushBuffers = function () {}
-
-  NullAudioDecoder.prototype.SetChannels = function () {}
-
-  NullAudioDecoder.prototype.GetAudioType = function () {
-    return this.audioType
-  }
-
-  NullAudioDecoder.prototype.Decode = function () {
-    this.inbytesConsumed = 0
-    this.outSamples = 0
-    return true
-  }
-
   // JS: jointStereo, a boolean, stands for the extra data of ATRAC3.
   function CreateAudioDecoder(
     audioType,
-    _sampleRateHz,
+    sampleRateHz,
     channels,
     blockAlign,
     jointStereo
@@ -73563,7 +73751,7 @@
       case PSP_CODEC_MP3:
         return new Mp3Audio()
       default:
-        return new NullAudioDecoder(audioType)
+        return new FFmpegAudioDecoder(audioType, sampleRateHz, channels)
     }
   }
 
@@ -74731,6 +74919,18 @@
 
   var mp3_freq_tab = [44100, 48000, 32000]
   // In kbps, of layer 3: MPEG 1, and MPEG 2 and 2.5.
+  // Of layers 1 and 2: [lsf][layer - 1].
+  var mp3_layerBitrates = [
+    [
+      [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+      [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    ],
+    [
+      [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+      [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    ],
+  ]
+
   var mp3_bitrate_tab = [
     [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
     [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
@@ -75774,6 +75974,7 @@
   function mp3_decode_header(s, header) {
     var mpeg25
     var index
+    var padding
     var bitrate_index
     if (
       (header & 0xffe00000) !== (0xffe00000 | 0) ||
@@ -75790,10 +75991,7 @@
       s.lsf = 1
       mpeg25 = 1
     }
-    // JS: layers 1 and 2 are not decoded, FFmpeg's decoder knows them.
-    if (4 - ((header >> 17) & 3) !== 3) {
-      return -1
-    }
+    s.layer = 4 - ((header >> 17) & 3)
     index = (header >> 10) & 3
     s.sample_rate = mp3_freq_tab[index] >> (s.lsf + mpeg25)
     s.sample_rate_index = index + 3 * (s.lsf + mpeg25)
@@ -75805,11 +76003,19 @@
     if (bitrate_index === 0) {
       return 1
     }
+    padding = (header >> 9) & 1
+    if (s.layer !== 3) {
+      s.frame_size = mp3_layerBitrates[s.lsf][s.layer - 1][bitrate_index]
+      s.frame_size =
+        s.layer === 1
+          ? (Math.floor((s.frame_size * 12000) / s.sample_rate) + padding) * 4
+          : Math.floor((s.frame_size * 144000) / s.sample_rate) + padding
+      return 0
+    }
     s.frame_size =
       Math.floor(
         (mp3_bitrate_tab[s.lsf][bitrate_index] * 144000) / (s.sample_rate << s.lsf)
-      ) +
-      ((header >> 9) & 1)
+      ) + padding
     return 0
   }
 
@@ -76555,6 +76761,16 @@
       return false
     }
     i = Math.min(end, start + this.frame_size)
+    if (this.layer !== 3) {
+      // JS: layers 1 and 2, which FFmpeg decodes, are silence. In an MP3 it is only
+      // something that looks like their header, after a seek.
+      this.inbytesConsumed = i - inPos
+      this.outSamples = this.layer === 1 ? 384 : 1152
+      if (outbuf) {
+        fillArray(outbuf, 0, outPos, outPos + this.outSamples * 2)
+      }
+      return true
+    }
     nb_frames = mp3_decode_layer3(this, inbuf, start + 4, i)
     mp3_keep_last_buf(this, inbuf, start + 4, i, nb_frames < 0)
     if (nb_frames < 0) {
@@ -77063,6 +77279,1749 @@
     ])
   }
 
+  //### aac.js ##############################################################
+
+  // The AAC decoder that Core/HW/SimpleAudioDec.cpp uses, that of FFmpeg:
+  // ext/ffmpeg/libavcodec/aacdec_template.c, aacdec.c, aacadtsdec.c, aactab.c,
+  // aacdectab.h, kbdwin.c, sinewin_tablegen.h and cbrt_tablegen.h. The bit reader
+  // and the MDCT are those of at3.js.
+  //
+  // It is derived from FFmpeg, see the notice in at3.js:
+  //
+  // Copyright (c) 2005-2006 Oded Shimon
+  // Copyright (c) 2006-2007 Maxim Gavrilov
+  // Copyright (c) 2008-2013 Alex Converse
+  // Copyright (c) 2008-2010 Paul Kendall
+  // Copyright (c) 2010 Janne Grunau
+  //
+  // JS: only what the PSP plays, AAC-LC of one or two channels, with ADTS headers
+  // or without them. FFmpeg also decodes the other profiles (Main and LTP
+  // prediction, SBR, parametric stereo, the error resilient ones), coupling
+  // channels and more than two channels. Of a stream with SBR, the lower half of
+  // the spectrum is heard.
+  var AAC_SCE = 0 // enum RawDataBlockType
+  var AAC_CPE = 1 // 2 is a coupling channel, 3 is an LFE
+  var AAC_DSE = 4
+  var AAC_PCE = 5
+  var AAC_FIL = 6
+  var AAC_END = 7
+
+  var AAC_EXT_FILL = 0
+  var AAC_EXT_DYNAMIC_RANGE = 0xb
+
+  var ONLY_LONG_SEQUENCE = 0
+  var LONG_START_SEQUENCE = 1
+  var EIGHT_SHORT_SEQUENCE = 2
+  var LONG_STOP_SEQUENCE = 3
+
+  var AAC_ZERO_BT = 0 // enum BandType
+  var AAC_NOISE_BT = 13
+  var AAC_INTENSITY_BT2 = 14
+  var AAC_INTENSITY_BT = 15
+
+  var AAC_OC_NONE = 0 // enum OCStatus
+  var AAC_OC_TRIAL_PCE = 1
+  var AAC_OC_TRIAL_FRAME = 2
+  var AAC_OC_GLOBAL_HDR = 3
+  var AAC_OC_LOCKED = 4
+
+  var AAC_MAX_ELEM_ID = 16
+  var AAC_TNS_MAX_ORDER = 20
+
+  var aac_sample_rates = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025,
+    8000, 7350,
+  ]
+  // [codes, lengths] of the spectral codebooks 1 to 11 (aactab.c).
+  var ff_aac_spectral_codes = [
+    [
+      [
+        0x7f8, 0x1f1, 0x7fd, 0x3f5, 0x68, 0x3f0, 0x7f7, 0x1ec, 0x7f5, 0x3f1, 0x72,
+        0x3f4, 0x74, 0x11, 0x76, 0x1eb, 0x6c, 0x3f6, 0x7fc, 0x1e1, 0x7f1, 0x1f0,
+        0x61, 0x1f6, 0x7f2, 0x1ea, 0x7fb, 0x1f2, 0x69, 0x1ed, 0x77, 0x17, 0x6f,
+        0x1e6, 0x64, 0x1e5, 0x67, 0x15, 0x62, 0x12, 0x0, 0x14, 0x65, 0x16, 0x6d,
+        0x1e9, 0x63, 0x1e4, 0x6b, 0x13, 0x71, 0x1e3, 0x70, 0x1f3, 0x7fe, 0x1e7,
+        0x7f3, 0x1ef, 0x60, 0x1ee, 0x7f0, 0x1e2, 0x7fa, 0x3f3, 0x6a, 0x1e8, 0x75,
+        0x10, 0x73, 0x1f4, 0x6e, 0x3f7, 0x7f6, 0x1e0, 0x7f9, 0x3f2, 0x66, 0x1f5,
+        0x7ff, 0x1f7, 0x7f4,
+      ],
+      [
+        11, 9, 11, 10, 7, 10, 11, 9, 11, 10, 7, 10, 7, 5, 7, 9, 7, 10, 11, 9, 11, 9,
+        7, 9, 11, 9, 11, 9, 7, 9, 7, 5, 7, 9, 7, 9, 7, 5, 7, 5, 1, 5, 7, 5, 7, 9, 7,
+        9, 7, 5, 7, 9, 7, 9, 11, 9, 11, 9, 7, 9, 11, 9, 11, 10, 7, 9, 7, 5, 7, 9, 7,
+        10, 11, 9, 11, 10, 7, 9, 11, 9, 11,
+      ],
+    ],
+    [
+      [
+        0x1f3, 0x6f, 0x1fd, 0xeb, 0x23, 0xea, 0x1f7, 0xe8, 0x1fa, 0xf2, 0x2d, 0x70,
+        0x20, 0x6, 0x2b, 0x6e, 0x28, 0xe9, 0x1f9, 0x66, 0xf8, 0xe7, 0x1b, 0xf1,
+        0x1f4, 0x6b, 0x1f5, 0xec, 0x2a, 0x6c, 0x2c, 0xa, 0x27, 0x67, 0x1a, 0xf5,
+        0x24, 0x8, 0x1f, 0x9, 0x0, 0x7, 0x1d, 0xb, 0x30, 0xef, 0x1c, 0x64, 0x1e, 0xc,
+        0x29, 0xf3, 0x2f, 0xf0, 0x1fc, 0x71, 0x1f2, 0xf4, 0x21, 0xe6, 0xf7, 0x68,
+        0x1f8, 0xee, 0x22, 0x65, 0x31, 0x2, 0x26, 0xed, 0x25, 0x6a, 0x1fb, 0x72,
+        0x1fe, 0x69, 0x2e, 0xf6, 0x1ff, 0x6d, 0x1f6,
+      ],
+      [
+        9, 7, 9, 8, 6, 8, 9, 8, 9, 8, 6, 7, 6, 5, 6, 7, 6, 8, 9, 7, 8, 8, 6, 8, 9, 7,
+        9, 8, 6, 7, 6, 5, 6, 7, 6, 8, 6, 5, 6, 5, 3, 5, 6, 5, 6, 8, 6, 7, 6, 5, 6, 8,
+        6, 8, 9, 7, 9, 8, 6, 8, 8, 7, 9, 8, 6, 7, 6, 4, 6, 8, 6, 7, 9, 7, 9, 7, 6, 8,
+        9, 7, 9,
+      ],
+    ],
+    [
+      [
+        0x0, 0x9, 0xef, 0xb, 0x19, 0xf0, 0x1eb, 0x1e6, 0x3f2, 0xa, 0x35, 0x1ef, 0x34,
+        0x37, 0x1e9, 0x1ed, 0x1e7, 0x3f3, 0x1ee, 0x3ed, 0x1ffa, 0x1ec, 0x1f2, 0x7f9,
+        0x7f8, 0x3f8, 0xff8, 0x8, 0x38, 0x3f6, 0x36, 0x75, 0x3f1, 0x3eb, 0x3ec,
+        0xff4, 0x18, 0x76, 0x7f4, 0x39, 0x74, 0x3ef, 0x1f3, 0x1f4, 0x7f6, 0x1e8,
+        0x3ea, 0x1ffc, 0xf2, 0x1f1, 0xffb, 0x3f5, 0x7f3, 0xffc, 0xee, 0x3f7, 0x7ffe,
+        0x1f0, 0x7f5, 0x7ffd, 0x1ffb, 0x3ffa, 0xffff, 0xf1, 0x3f0, 0x3ffc, 0x1ea,
+        0x3ee, 0x3ffb, 0xff6, 0xffa, 0x7ffc, 0x7f2, 0xff5, 0xfffe, 0x3f4, 0x7f7,
+        0x7ffb, 0xff7, 0xff9, 0x7ffa,
+      ],
+      [
+        1, 4, 8, 4, 5, 8, 9, 9, 10, 4, 6, 9, 6, 6, 9, 9, 9, 10, 9, 10, 13, 9, 9, 11,
+        11, 10, 12, 4, 6, 10, 6, 7, 10, 10, 10, 12, 5, 7, 11, 6, 7, 10, 9, 9, 11, 9,
+        10, 13, 8, 9, 12, 10, 11, 12, 8, 10, 15, 9, 11, 15, 13, 14, 16, 8, 10, 14, 9,
+        10, 14, 12, 12, 15, 11, 12, 16, 10, 11, 15, 12, 12, 15,
+      ],
+    ],
+    [
+      [
+        0x7, 0x16, 0xf6, 0x18, 0x8, 0xef, 0x1ef, 0xf3, 0x7f8, 0x19, 0x17, 0xed, 0x15,
+        0x1, 0xe2, 0xf0, 0x70, 0x3f0, 0x1ee, 0xf1, 0x7fa, 0xee, 0xe4, 0x3f2, 0x7f6,
+        0x3ef, 0x7fd, 0x5, 0x14, 0xf2, 0x9, 0x4, 0xe5, 0xf4, 0xe8, 0x3f4, 0x6, 0x2,
+        0xe7, 0x3, 0x0, 0x6b, 0xe3, 0x69, 0x1f3, 0xeb, 0xe6, 0x3f6, 0x6e, 0x6a,
+        0x1f4, 0x3ec, 0x1f0, 0x3f9, 0xf5, 0xec, 0x7fb, 0xea, 0x6f, 0x3f7, 0x7f9,
+        0x3f3, 0xfff, 0xe9, 0x6d, 0x3f8, 0x6c, 0x68, 0x1f5, 0x3ee, 0x1f2, 0x7f4,
+        0x7f7, 0x3f1, 0xffe, 0x3ed, 0x1f1, 0x7f5, 0x7fe, 0x3f5, 0x7fc,
+      ],
+      [
+        4, 5, 8, 5, 4, 8, 9, 8, 11, 5, 5, 8, 5, 4, 8, 8, 7, 10, 9, 8, 11, 8, 8, 10,
+        11, 10, 11, 4, 5, 8, 4, 4, 8, 8, 8, 10, 4, 4, 8, 4, 4, 7, 8, 7, 9, 8, 8, 10,
+        7, 7, 9, 10, 9, 10, 8, 8, 11, 8, 7, 10, 11, 10, 12, 8, 7, 10, 7, 7, 9, 10, 9,
+        11, 11, 10, 12, 10, 9, 11, 11, 10, 11,
+      ],
+    ],
+    [
+      [
+        0x1fff, 0xff7, 0x7f4, 0x7e8, 0x3f1, 0x7ee, 0x7f9, 0xff8, 0x1ffd, 0xffd,
+        0x7f1, 0x3e8, 0x1e8, 0xf0, 0x1ec, 0x3ee, 0x7f2, 0xffa, 0xff4, 0x3ef, 0x1f2,
+        0xe8, 0x70, 0xec, 0x1f0, 0x3ea, 0x7f3, 0x7eb, 0x1eb, 0xea, 0x1a, 0x8, 0x19,
+        0xee, 0x1ef, 0x7ed, 0x3f0, 0xf2, 0x73, 0xb, 0x0, 0xa, 0x71, 0xf3, 0x7e9,
+        0x7ef, 0x1ee, 0xef, 0x18, 0x9, 0x1b, 0xeb, 0x1e9, 0x7ec, 0x7f6, 0x3eb, 0x1f3,
+        0xed, 0x72, 0xe9, 0x1f1, 0x3ed, 0x7f7, 0xff6, 0x7f0, 0x3e9, 0x1ed, 0xf1,
+        0x1ea, 0x3ec, 0x7f8, 0xff9, 0x1ffc, 0xffc, 0xff5, 0x7ea, 0x3f3, 0x3f2, 0x7f5,
+        0xffb, 0x1ffe,
+      ],
+      [
+        13, 12, 11, 11, 10, 11, 11, 12, 13, 12, 11, 10, 9, 8, 9, 10, 11, 12, 12, 10,
+        9, 8, 7, 8, 9, 10, 11, 11, 9, 8, 5, 4, 5, 8, 9, 11, 10, 8, 7, 4, 1, 4, 7, 8,
+        11, 11, 9, 8, 5, 4, 5, 8, 9, 11, 11, 10, 9, 8, 7, 8, 9, 10, 11, 12, 11, 10,
+        9, 8, 9, 10, 11, 12, 13, 12, 12, 11, 10, 10, 11, 12, 13,
+      ],
+    ],
+    [
+      [
+        0x7fe, 0x3fd, 0x1f1, 0x1eb, 0x1f4, 0x1ea, 0x1f0, 0x3fc, 0x7fd, 0x3f6, 0x1e5,
+        0xea, 0x6c, 0x71, 0x68, 0xf0, 0x1e6, 0x3f7, 0x1f3, 0xef, 0x32, 0x27, 0x28,
+        0x26, 0x31, 0xeb, 0x1f7, 0x1e8, 0x6f, 0x2e, 0x8, 0x4, 0x6, 0x29, 0x6b, 0x1ee,
+        0x1ef, 0x72, 0x2d, 0x2, 0x0, 0x3, 0x2f, 0x73, 0x1fa, 0x1e7, 0x6e, 0x2b, 0x7,
+        0x1, 0x5, 0x2c, 0x6d, 0x1ec, 0x1f9, 0xee, 0x30, 0x24, 0x2a, 0x25, 0x33, 0xec,
+        0x1f2, 0x3f8, 0x1e4, 0xed, 0x6a, 0x70, 0x69, 0x74, 0xf1, 0x3fa, 0x7ff, 0x3f9,
+        0x1f6, 0x1ed, 0x1f8, 0x1e9, 0x1f5, 0x3fb, 0x7fc,
+      ],
+      [
+        11, 10, 9, 9, 9, 9, 9, 10, 11, 10, 9, 8, 7, 7, 7, 8, 9, 10, 9, 8, 6, 6, 6, 6,
+        6, 8, 9, 9, 7, 6, 4, 4, 4, 6, 7, 9, 9, 7, 6, 4, 4, 4, 6, 7, 9, 9, 7, 6, 4, 4,
+        4, 6, 7, 9, 9, 8, 6, 6, 6, 6, 6, 8, 9, 10, 9, 8, 7, 7, 7, 7, 8, 10, 11, 10,
+        9, 9, 9, 9, 9, 10, 11,
+      ],
+    ],
+    [
+      [
+        0x0, 0x5, 0x37, 0x74, 0xf2, 0x1eb, 0x3ed, 0x7f7, 0x4, 0xc, 0x35, 0x71, 0xec,
+        0xee, 0x1ee, 0x1f5, 0x36, 0x34, 0x72, 0xea, 0xf1, 0x1e9, 0x1f3, 0x3f5, 0x73,
+        0x70, 0xeb, 0xf0, 0x1f1, 0x1f0, 0x3ec, 0x3fa, 0xf3, 0xed, 0x1e8, 0x1ef,
+        0x3ef, 0x3f1, 0x3f9, 0x7fb, 0x1ed, 0xef, 0x1ea, 0x1f2, 0x3f3, 0x3f8, 0x7f9,
+        0x7fc, 0x3ee, 0x1ec, 0x1f4, 0x3f4, 0x3f7, 0x7f8, 0xffd, 0xffe, 0x7f6, 0x3f0,
+        0x3f2, 0x3f6, 0x7fa, 0x7fd, 0xffc, 0xfff,
+      ],
+      [
+        1, 3, 6, 7, 8, 9, 10, 11, 3, 4, 6, 7, 8, 8, 9, 9, 6, 6, 7, 8, 8, 9, 9, 10, 7,
+        7, 8, 8, 9, 9, 10, 10, 8, 8, 9, 9, 10, 10, 10, 11, 9, 8, 9, 9, 10, 10, 11,
+        11, 10, 9, 9, 10, 10, 11, 12, 12, 11, 10, 10, 10, 11, 11, 12, 12,
+      ],
+    ],
+    [
+      [
+        0xe, 0x5, 0x10, 0x30, 0x6f, 0xf1, 0x1fa, 0x3fe, 0x3, 0x0, 0x4, 0x12, 0x2c,
+        0x6a, 0x75, 0xf8, 0xf, 0x2, 0x6, 0x14, 0x2e, 0x69, 0x72, 0xf5, 0x2f, 0x11,
+        0x13, 0x2a, 0x32, 0x6c, 0xec, 0xfa, 0x71, 0x2b, 0x2d, 0x31, 0x6d, 0x70, 0xf2,
+        0x1f9, 0xef, 0x68, 0x33, 0x6b, 0x6e, 0xee, 0xf9, 0x3fc, 0x1f8, 0x74, 0x73,
+        0xed, 0xf0, 0xf6, 0x1f6, 0x1fd, 0x3fd, 0xf3, 0xf4, 0xf7, 0x1f7, 0x1fb, 0x1fc,
+        0x3ff,
+      ],
+      [
+        5, 4, 5, 6, 7, 8, 9, 10, 4, 3, 4, 5, 6, 7, 7, 8, 5, 4, 4, 5, 6, 7, 7, 8, 6,
+        5, 5, 6, 6, 7, 8, 8, 7, 6, 6, 6, 7, 7, 8, 9, 8, 7, 6, 7, 7, 8, 8, 10, 9, 7,
+        7, 8, 8, 8, 9, 9, 10, 8, 8, 8, 9, 9, 9, 10,
+      ],
+    ],
+    [
+      [
+        0x0, 0x5, 0x37, 0xe7, 0x1de, 0x3ce, 0x3d9, 0x7c8, 0x7cd, 0xfc8, 0xfdd,
+        0x1fe4, 0x1fec, 0x4, 0xc, 0x35, 0x72, 0xea, 0xed, 0x1e2, 0x3d1, 0x3d3, 0x3e0,
+        0x7d8, 0xfcf, 0xfd5, 0x36, 0x34, 0x71, 0xe8, 0xec, 0x1e1, 0x3cf, 0x3dd,
+        0x3db, 0x7d0, 0xfc7, 0xfd4, 0xfe4, 0xe6, 0x70, 0xe9, 0x1dd, 0x1e3, 0x3d2,
+        0x3dc, 0x7cc, 0x7ca, 0x7de, 0xfd8, 0xfea, 0x1fdb, 0x1df, 0xeb, 0x1dc, 0x1e6,
+        0x3d5, 0x3de, 0x7cb, 0x7dd, 0x7dc, 0xfcd, 0xfe2, 0xfe7, 0x1fe1, 0x3d0, 0x1e0,
+        0x1e4, 0x3d6, 0x7c5, 0x7d1, 0x7db, 0xfd2, 0x7e0, 0xfd9, 0xfeb, 0x1fe3,
+        0x1fe9, 0x7c4, 0x1e5, 0x3d7, 0x7c6, 0x7cf, 0x7da, 0xfcb, 0xfda, 0xfe3, 0xfe9,
+        0x1fe6, 0x1ff3, 0x1ff7, 0x7d3, 0x3d8, 0x3e1, 0x7d4, 0x7d9, 0xfd3, 0xfde,
+        0x1fdd, 0x1fd9, 0x1fe2, 0x1fea, 0x1ff1, 0x1ff6, 0x7d2, 0x3d4, 0x3da, 0x7c7,
+        0x7d7, 0x7e2, 0xfce, 0xfdb, 0x1fd8, 0x1fee, 0x3ff0, 0x1ff4, 0x3ff2, 0x7e1,
+        0x3df, 0x7c9, 0x7d6, 0xfca, 0xfd0, 0xfe5, 0xfe6, 0x1feb, 0x1fef, 0x3ff3,
+        0x3ff4, 0x3ff5, 0xfe0, 0x7ce, 0x7d5, 0xfc6, 0xfd1, 0xfe1, 0x1fe0, 0x1fe8,
+        0x1ff0, 0x3ff1, 0x3ff8, 0x3ff6, 0x7ffc, 0xfe8, 0x7df, 0xfc9, 0xfd7, 0xfdc,
+        0x1fdc, 0x1fdf, 0x1fed, 0x1ff5, 0x3ff9, 0x3ffb, 0x7ffd, 0x7ffe, 0x1fe7,
+        0xfcc, 0xfd6, 0xfdf, 0x1fde, 0x1fda, 0x1fe5, 0x1ff2, 0x3ffa, 0x3ff7, 0x3ffc,
+        0x3ffd, 0x7fff,
+      ],
+      [
+        1, 3, 6, 8, 9, 10, 10, 11, 11, 12, 12, 13, 13, 3, 4, 6, 7, 8, 8, 9, 10, 10,
+        10, 11, 12, 12, 6, 6, 7, 8, 8, 9, 10, 10, 10, 11, 12, 12, 12, 8, 7, 8, 9, 9,
+        10, 10, 11, 11, 11, 12, 12, 13, 9, 8, 9, 9, 10, 10, 11, 11, 11, 12, 12, 12,
+        13, 10, 9, 9, 10, 11, 11, 11, 12, 11, 12, 12, 13, 13, 11, 9, 10, 11, 11, 11,
+        12, 12, 12, 12, 13, 13, 13, 11, 10, 10, 11, 11, 12, 12, 13, 13, 13, 13, 13,
+        13, 11, 10, 10, 11, 11, 11, 12, 12, 13, 13, 14, 13, 14, 11, 10, 11, 11, 12,
+        12, 12, 12, 13, 13, 14, 14, 14, 12, 11, 11, 12, 12, 12, 13, 13, 13, 14, 14,
+        14, 15, 12, 11, 12, 12, 12, 13, 13, 13, 13, 14, 14, 15, 15, 13, 12, 12, 12,
+        13, 13, 13, 13, 14, 14, 14, 14, 15,
+      ],
+    ],
+    [
+      [
+        0x22, 0x8, 0x1d, 0x26, 0x5f, 0xd3, 0x1cf, 0x3d0, 0x3d7, 0x3ed, 0x7f0, 0x7f6,
+        0xffd, 0x7, 0x0, 0x1, 0x9, 0x20, 0x54, 0x60, 0xd5, 0xdc, 0x1d4, 0x3cd, 0x3de,
+        0x7e7, 0x1c, 0x2, 0x6, 0xc, 0x1e, 0x28, 0x5b, 0xcd, 0xd9, 0x1ce, 0x1dc,
+        0x3d9, 0x3f1, 0x25, 0xb, 0xa, 0xd, 0x24, 0x57, 0x61, 0xcc, 0xdd, 0x1cc,
+        0x1de, 0x3d3, 0x3e7, 0x5d, 0x21, 0x1f, 0x23, 0x27, 0x59, 0x64, 0xd8, 0xdf,
+        0x1d2, 0x1e2, 0x3dd, 0x3ee, 0xd1, 0x55, 0x29, 0x56, 0x58, 0x62, 0xce, 0xe0,
+        0xe2, 0x1da, 0x3d4, 0x3e3, 0x7eb, 0x1c9, 0x5e, 0x5a, 0x5c, 0x63, 0xca, 0xda,
+        0x1c7, 0x1ca, 0x1e0, 0x3db, 0x3e8, 0x7ec, 0x1e3, 0xd2, 0xcb, 0xd0, 0xd7,
+        0xdb, 0x1c6, 0x1d5, 0x1d8, 0x3ca, 0x3da, 0x7ea, 0x7f1, 0x1e1, 0xd4, 0xcf,
+        0xd6, 0xde, 0xe1, 0x1d0, 0x1d6, 0x3d1, 0x3d5, 0x3f2, 0x7ee, 0x7fb, 0x3e9,
+        0x1cd, 0x1c8, 0x1cb, 0x1d1, 0x1d7, 0x1df, 0x3cf, 0x3e0, 0x3ef, 0x7e6, 0x7f8,
+        0xffa, 0x3eb, 0x1dd, 0x1d3, 0x1d9, 0x1db, 0x3d2, 0x3cc, 0x3dc, 0x3ea, 0x7ed,
+        0x7f3, 0x7f9, 0xff9, 0x7f2, 0x3ce, 0x1e4, 0x3cb, 0x3d8, 0x3d6, 0x3e2, 0x3e5,
+        0x7e8, 0x7f4, 0x7f5, 0x7f7, 0xffb, 0x7fa, 0x3ec, 0x3df, 0x3e1, 0x3e4, 0x3e6,
+        0x3f0, 0x7e9, 0x7ef, 0xff8, 0xffe, 0xffc, 0xfff,
+      ],
+      [
+        6, 5, 6, 6, 7, 8, 9, 10, 10, 10, 11, 11, 12, 5, 4, 4, 5, 6, 7, 7, 8, 8, 9,
+        10, 10, 11, 6, 4, 5, 5, 6, 6, 7, 8, 8, 9, 9, 10, 10, 6, 5, 5, 5, 6, 7, 7, 8,
+        8, 9, 9, 10, 10, 7, 6, 6, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 8, 7, 6, 7, 7, 7,
+        8, 8, 8, 9, 10, 10, 11, 9, 7, 7, 7, 7, 8, 8, 9, 9, 9, 10, 10, 11, 9, 8, 8, 8,
+        8, 8, 9, 9, 9, 10, 10, 11, 11, 9, 8, 8, 8, 8, 8, 9, 9, 10, 10, 10, 11, 11,
+        10, 9, 9, 9, 9, 9, 9, 10, 10, 10, 11, 11, 12, 10, 9, 9, 9, 9, 10, 10, 10, 10,
+        11, 11, 11, 12, 11, 10, 9, 10, 10, 10, 10, 10, 11, 11, 11, 11, 12, 11, 10,
+        10, 10, 10, 10, 10, 11, 11, 12, 12, 12, 12,
+      ],
+    ],
+    [
+      [
+        0x0, 0x6, 0x19, 0x3d, 0x9c, 0xc6, 0x1a7, 0x390, 0x3c2, 0x3df, 0x7e6, 0x7f3,
+        0xffb, 0x7ec, 0xffa, 0xffe, 0x38e, 0x5, 0x1, 0x8, 0x14, 0x37, 0x42, 0x92,
+        0xaf, 0x191, 0x1a5, 0x1b5, 0x39e, 0x3c0, 0x3a2, 0x3cd, 0x7d6, 0xae, 0x17,
+        0x7, 0x9, 0x18, 0x39, 0x40, 0x8e, 0xa3, 0xb8, 0x199, 0x1ac, 0x1c1, 0x3b1,
+        0x396, 0x3be, 0x3ca, 0x9d, 0x3c, 0x15, 0x16, 0x1a, 0x3b, 0x44, 0x91, 0xa5,
+        0xbe, 0x196, 0x1ae, 0x1b9, 0x3a1, 0x391, 0x3a5, 0x3d5, 0x94, 0x9a, 0x36,
+        0x38, 0x3a, 0x41, 0x8c, 0x9b, 0xb0, 0xc3, 0x19e, 0x1ab, 0x1bc, 0x39f, 0x38f,
+        0x3a9, 0x3cf, 0x93, 0xbf, 0x3e, 0x3f, 0x43, 0x45, 0x9e, 0xa7, 0xb9, 0x194,
+        0x1a2, 0x1ba, 0x1c3, 0x3a6, 0x3a7, 0x3bb, 0x3d4, 0x9f, 0x1a0, 0x8f, 0x8d,
+        0x90, 0x98, 0xa6, 0xb6, 0xc4, 0x19f, 0x1af, 0x1bf, 0x399, 0x3bf, 0x3b4,
+        0x3c9, 0x3e7, 0xa8, 0x1b6, 0xab, 0xa4, 0xaa, 0xb2, 0xc2, 0xc5, 0x198, 0x1a4,
+        0x1b8, 0x38c, 0x3a4, 0x3c4, 0x3c6, 0x3dd, 0x3e8, 0xad, 0x3af, 0x192, 0xbd,
+        0xbc, 0x18e, 0x197, 0x19a, 0x1a3, 0x1b1, 0x38d, 0x398, 0x3b7, 0x3d3, 0x3d1,
+        0x3db, 0x7dd, 0xb4, 0x3de, 0x1a9, 0x19b, 0x19c, 0x1a1, 0x1aa, 0x1ad, 0x1b3,
+        0x38b, 0x3b2, 0x3b8, 0x3ce, 0x3e1, 0x3e0, 0x7d2, 0x7e5, 0xb7, 0x7e3, 0x1bb,
+        0x1a8, 0x1a6, 0x1b0, 0x1b2, 0x1b7, 0x39b, 0x39a, 0x3ba, 0x3b5, 0x3d6, 0x7d7,
+        0x3e4, 0x7d8, 0x7ea, 0xba, 0x7e8, 0x3a0, 0x1bd, 0x1b4, 0x38a, 0x1c4, 0x392,
+        0x3aa, 0x3b0, 0x3bc, 0x3d7, 0x7d4, 0x7dc, 0x7db, 0x7d5, 0x7f0, 0xc1, 0x7fb,
+        0x3c8, 0x3a3, 0x395, 0x39d, 0x3ac, 0x3ae, 0x3c5, 0x3d8, 0x3e2, 0x3e6, 0x7e4,
+        0x7e7, 0x7e0, 0x7e9, 0x7f7, 0x190, 0x7f2, 0x393, 0x1be, 0x1c0, 0x394, 0x397,
+        0x3ad, 0x3c3, 0x3c1, 0x3d2, 0x7da, 0x7d9, 0x7df, 0x7eb, 0x7f4, 0x7fa, 0x195,
+        0x7f8, 0x3bd, 0x39c, 0x3ab, 0x3a8, 0x3b3, 0x3b9, 0x3d0, 0x3e3, 0x3e5, 0x7e2,
+        0x7de, 0x7ed, 0x7f1, 0x7f9, 0x7fc, 0x193, 0xffd, 0x3dc, 0x3b6, 0x3c7, 0x3cc,
+        0x3cb, 0x3d9, 0x3da, 0x7d3, 0x7e1, 0x7ee, 0x7ef, 0x7f5, 0x7f6, 0xffc, 0xfff,
+        0x19d, 0x1c2, 0xb5, 0xa1, 0x96, 0x97, 0x95, 0x99, 0xa0, 0xa2, 0xac, 0xa9,
+        0xb1, 0xb3, 0xbb, 0xc0, 0x18f, 0x4,
+      ],
+      [
+        4, 5, 6, 7, 8, 8, 9, 10, 10, 10, 11, 11, 12, 11, 12, 12, 10, 5, 4, 5, 6, 7,
+        7, 8, 8, 9, 9, 9, 10, 10, 10, 10, 11, 8, 6, 5, 5, 6, 7, 7, 8, 8, 8, 9, 9, 9,
+        10, 10, 10, 10, 8, 7, 6, 6, 6, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 10, 10, 8, 8,
+        7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 10, 8, 8, 7, 7, 7, 7, 8, 8, 8,
+        9, 9, 9, 9, 10, 10, 10, 10, 8, 9, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10,
+        10, 10, 8, 9, 8, 8, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 10, 10, 10, 8, 10, 9, 8,
+        8, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 11, 8, 10, 9, 9, 9, 9, 9, 9, 9, 10,
+        10, 10, 10, 10, 10, 11, 11, 8, 11, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 11,
+        10, 11, 11, 8, 11, 10, 9, 9, 10, 9, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11,
+        8, 11, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 9, 11, 10,
+        9, 9, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 9, 11, 10, 10, 10, 10,
+        10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 9, 12, 10, 10, 10, 10, 10, 10,
+        10, 11, 11, 11, 11, 11, 11, 12, 12, 9, 9, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+        8, 8, 9, 5,
+      ],
+    ],
+  ]
+  var ff_aac_scalefactor_code = [
+    [
+      0x3ffe8, 0x3ffe6, 0x3ffe7, 0x3ffe5, 0x7fff5, 0x7fff1, 0x7ffed, 0x7fff6,
+      0x7ffee, 0x7ffef, 0x7fff0, 0x7fffc, 0x7fffd, 0x7ffff, 0x7fffe, 0x7fff7,
+      0x7fff8, 0x7fffb, 0x7fff9, 0x3ffe4, 0x7fffa, 0x3ffe3, 0x1ffef, 0x1fff0, 0xfff5,
+      0x1ffee, 0xfff2, 0xfff3, 0xfff4, 0xfff1, 0x7ff6, 0x7ff7, 0x3ff9, 0x3ff5,
+      0x3ff7, 0x3ff3, 0x3ff6, 0x3ff2, 0x1ff7, 0x1ff5, 0xff9, 0xff7, 0xff6, 0x7f9,
+      0xff4, 0x7f8, 0x3f9, 0x3f7, 0x3f5, 0x1f8, 0x1f7, 0xfa, 0xf8, 0xf6, 0x79, 0x3a,
+      0x38, 0x1a, 0xb, 0x4, 0x0, 0xa, 0xc, 0x1b, 0x39, 0x3b, 0x78, 0x7a, 0xf7, 0xf9,
+      0x1f6, 0x1f9, 0x3f4, 0x3f6, 0x3f8, 0x7f5, 0x7f4, 0x7f6, 0x7f7, 0xff5, 0xff8,
+      0x1ff4, 0x1ff6, 0x1ff8, 0x3ff8, 0x3ff4, 0xfff0, 0x7ff4, 0xfff6, 0x7ff5,
+      0x3ffe2, 0x7ffd9, 0x7ffda, 0x7ffdb, 0x7ffdc, 0x7ffdd, 0x7ffde, 0x7ffd8,
+      0x7ffd2, 0x7ffd3, 0x7ffd4, 0x7ffd5, 0x7ffd6, 0x7fff2, 0x7ffdf, 0x7ffe7,
+      0x7ffe8, 0x7ffe9, 0x7ffea, 0x7ffeb, 0x7ffe6, 0x7ffe0, 0x7ffe1, 0x7ffe2,
+      0x7ffe3, 0x7ffe4, 0x7ffe5, 0x7ffd7, 0x7ffec, 0x7fff4, 0x7fff3,
+    ],
+    [
+      18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 18,
+      19, 18, 17, 17, 16, 17, 16, 16, 16, 16, 15, 15, 14, 14, 14, 14, 14, 14, 13, 13,
+      12, 12, 12, 11, 12, 11, 10, 10, 10, 9, 9, 8, 8, 8, 7, 6, 6, 5, 4, 3, 1, 4, 4,
+      5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 10, 11, 11, 11, 11, 12, 12, 13, 13, 13, 14,
+      14, 16, 15, 16, 15, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+      19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+    ],
+  ]
+  // The first line of each scale factor band, long windows.
+  var swb_offset_1024_96 = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108,
+    120, 132, 144, 156, 172, 188, 212, 240, 276, 320, 384, 448, 512, 576, 640, 704,
+    768, 832, 896, 960, 1024,
+  ]
+  var swb_offset_1024_64 = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 100,
+    112, 124, 140, 156, 172, 192, 216, 240, 268, 304, 344, 384, 424, 464, 504, 544,
+    584, 624, 664, 704, 744, 784, 824, 864, 904, 944, 984, 1024,
+  ]
+  var swb_offset_1024_48 = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 88, 96, 108, 120,
+    132, 144, 160, 176, 196, 216, 240, 264, 292, 320, 352, 384, 416, 448, 480, 512,
+    544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928, 1024,
+  ]
+  var swb_offset_1024_32 = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 88, 96, 108, 120,
+    132, 144, 160, 176, 196, 216, 240, 264, 292, 320, 352, 384, 416, 448, 480, 512,
+    544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928, 960, 992, 1024,
+  ]
+  var swb_offset_1024_24 = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 52, 60, 68, 76, 84, 92, 100, 108,
+    116, 124, 136, 148, 160, 172, 188, 204, 220, 240, 260, 284, 308, 336, 364, 396,
+    432, 468, 508, 552, 600, 652, 704, 768, 832, 896, 960, 1024,
+  ]
+  var swb_offset_1024_16 = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 100, 112, 124, 136, 148, 160, 172,
+    184, 196, 212, 228, 244, 260, 280, 300, 320, 344, 368, 396, 424, 456, 492, 532,
+    572, 616, 664, 716, 772, 832, 896, 960, 1024,
+  ]
+  var swb_offset_1024_8 = [
+    0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 120, 132, 144, 156, 172, 188, 204, 220,
+    236, 252, 268, 288, 308, 328, 348, 372, 396, 420, 448, 476, 508, 544, 580, 620,
+    664, 712, 764, 820, 880, 944, 1024,
+  ]
+  // The first line of each scale factor band, short windows.
+  var swb_offset_128_96 = [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128]
+  var swb_offset_128_48 = [0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128]
+  var swb_offset_128_24 = [
+    0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 64, 76, 92, 108, 128,
+  ]
+  var swb_offset_128_16 = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60, 72, 88, 108, 128,
+  ]
+  var swb_offset_128_8 = [
+    0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60, 72, 88, 108, 128,
+  ]
+
+  // By sampling index.
+  var ff_swb_offset_1024 = [
+    swb_offset_1024_96,
+    swb_offset_1024_96,
+    swb_offset_1024_64,
+    swb_offset_1024_48,
+    swb_offset_1024_48,
+    swb_offset_1024_32,
+    swb_offset_1024_24,
+    swb_offset_1024_24,
+    swb_offset_1024_16,
+    swb_offset_1024_16,
+    swb_offset_1024_16,
+    swb_offset_1024_8,
+    swb_offset_1024_8,
+  ]
+  var ff_swb_offset_128 = [
+    swb_offset_128_96,
+    swb_offset_128_96,
+    swb_offset_128_96,
+    swb_offset_128_48,
+    swb_offset_128_48,
+    swb_offset_128_48,
+    swb_offset_128_24,
+    swb_offset_128_24,
+    swb_offset_128_16,
+    swb_offset_128_16,
+    swb_offset_128_16,
+    swb_offset_128_8,
+    swb_offset_128_8,
+  ]
+  var ff_tns_max_bands_1024 = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39, 39]
+  var ff_tns_max_bands_128 = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+
+  // [2 * coef_compress + coef_res]
+  var tns_tmp2_map = [
+    [
+      0, -0.43388373, -0.7818315, -0.9749279, 0.98480773, 0.86602539, 0.64278758,
+      0.34202015,
+    ],
+    [
+      0, -0.2079117, -0.40673664, -0.58778524, -0.74314481, -0.86602539, -0.95105654,
+      -0.99452192, 0.99573416, 0.96182561, 0.8951633, 0.7980172, 0.67369562,
+      0.52643216, 0.36124167, 0.18374951,
+    ],
+    [0, -0.43388373, 0.64278758, 0.34202015],
+    [
+      0, -0.2079117, -0.40673664, -0.58778524, 0.67369562, 0.52643216, 0.36124167,
+      0.18374951,
+    ],
+  ]
+
+  var aac_initialized = false
+  var aac_vlc_spectral = []
+  var aac_vlc_scalefactors = null
+  var ff_aac_pow2sf_tab = new Float32Array(428)
+  var aac_pow43_tab = new Float32Array(1 << 13) // i^(4/3)
+  var ff_aac_kbd_long_1024 = new Float32Array(1024)
+  var ff_aac_kbd_short_128 = new Float32Array(128)
+  var aac_sine_1024 = new Float32Array(1024)
+  var aac_sine_128 = new Float32Array(128)
+  var aac_mdct = null
+  var aac_mdct_small = null
+
+  // The scratch buffers of a frame.
+  var aac_buf_mdct = new Float32Array(1024)
+  var aac_temp = new Float32Array(128)
+  var aac_lpc = new Float32Array(AAC_TNS_MAX_ORDER)
+  var aac_ms_mask = new Uint8Array(128)
+  var aac_pulse_num = 0
+  var aac_pulse_pos = new Int32Array(4)
+  var aac_pulse_amp = new Int32Array(4)
+
+  // A Huffman table of two levels. An entry is symbol << 5 | length, or for a code
+  // of more than AAC_VLC_BITS bits, -1 - the place of the table of the bits that
+  // follow. All the codes of AAC exist.
+  var AAC_VLC_BITS = 9
+
+  function aac_init_vlc(def) {
+    var codes = def[0]
+    var bits = def[1]
+    var maxBits = Math.max.apply(null, bits)
+    var extra = Math.max(0, maxBits - AAC_VLC_BITS)
+    var tables = [new Int32Array(1 << AAC_VLC_BITS)]
+    var table
+    var first
+    var size
+    var i
+    var j
+    for (i = 0; i < codes.length; i++) {
+      if (bits[i] <= AAC_VLC_BITS) {
+        table = tables[0]
+        size = AAC_VLC_BITS - bits[i]
+        first = codes[i] << size
+      } else {
+        j = codes[i] >> (bits[i] - AAC_VLC_BITS)
+        if (tables[0][j] === 0) {
+          tables.push(new Int32Array(1 << extra))
+          tables[0][j] = 1 - tables.length
+        }
+        table = tables[-tables[0][j]]
+        size = maxBits - bits[i]
+        first = (codes[i] << size) & ((1 << extra) - 1)
+      }
+      for (j = 0; j < 1 << size; j++) {
+        table[first + j] = (i << 5) | bits[i]
+      }
+    }
+    return { tables: tables, extra: extra }
+  }
+
+  function aac_get_vlc(vlc) {
+    var b = at3_gbBuffer
+    var i = at3_gbIndex
+    var p = at3_gbBase + (i >> 3)
+    var w = ((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]) << (i & 7)
+    var v = vlc.tables[0][w >>> (32 - AAC_VLC_BITS)]
+    if (v < 0) {
+      v = vlc.tables[-v][(w << AAC_VLC_BITS) >>> (32 - vlc.extra)]
+    }
+    at3_gbIndex = i + (v & 31)
+    return v >> 5
+  }
+
+  function aac_get_bits_left() {
+    return at3_gbSize - at3_gbIndex
+  }
+
+  function ff_kbd_window_init(win, alpha, n) {
+    var alpha2 = ((alpha * Math.PI) / n) * ((alpha * Math.PI) / n)
+    var local = []
+    var sum = 0
+    var tmp
+    var bessel
+    var i
+    var j
+    for (i = 0; i < n; i++) {
+      tmp = i * (n - i) * alpha2
+      bessel = 1.0
+      for (j = 50; j > 0; j--) {
+        bessel = (bessel * tmp) / (j * j) + 1
+      }
+      sum = sum + bessel
+      local.push(sum)
+    }
+    sum = sum + 1
+    for (i = 0; i < n; i++) {
+      win[i] = Math.sqrt(local[i] / sum)
+    }
+  }
+
+  function aac_static_table_init() {
+    var i
+    if (aac_initialized) {
+      return
+    }
+    aac_initialized = true
+    for (i = 0; i < 11; i++) {
+      aac_vlc_spectral.push(aac_init_vlc(ff_aac_spectral_codes[i]))
+    }
+    aac_vlc_scalefactors = aac_init_vlc(ff_aac_scalefactor_code)
+    for (i = 0; i < 428; i++) {
+      ff_aac_pow2sf_tab[i] = Math.pow(2, (i - 200) / 4)
+    }
+    for (i = 0; i < 1 << 13; i++) {
+      aac_pow43_tab[i] = Math.pow(i, 4 / 3)
+    }
+    ff_kbd_window_init(ff_aac_kbd_long_1024, 4.0, 1024)
+    ff_kbd_window_init(ff_aac_kbd_short_128, 6.0, 128)
+    for (i = 0; i < 1024; i++) {
+      aac_sine_1024[i] = Math.sin((i + 0.5) * (Math.PI / 2048))
+    }
+    for (i = 0; i < 128; i++) {
+      aac_sine_128[i] = Math.sin((i + 0.5) * (Math.PI / 256))
+    }
+    aac_mdct = at3_mdct_init(11, 1.0 / (32768.0 * 1024.0))
+    aac_mdct_small = at3_mdct_init(8, 1.0 / (32768.0 * 128.0))
+  }
+
+  // SingleChannelElement, with its IndividualChannelStream (ics) and its
+  // TemporalNoiseShaping (tns).
+  function AacChannel() {
+    this.max_sfb = 0
+    this.window_sequence = new Uint8Array(2) // this frame, the one before
+    this.use_kb_window = new Uint8Array(2)
+    this.num_window_groups = 1
+    this.group_len = new Uint8Array(8)
+    this.num_windows = 1
+    this.swb_offset = swb_offset_1024_96
+    this.num_swb = 0
+    this.tns_max_bands = 0
+
+    this.tns_present = 0
+    this.tns_n_filt = new Uint8Array(8)
+    this.tns_length = new Uint8Array(8 * 4)
+    this.tns_direction = new Uint8Array(8 * 4)
+    this.tns_order = new Uint8Array(8 * 4)
+    this.tns_coef = new Float32Array(8 * 4 * AAC_TNS_MAX_ORDER)
+
+    this.band_type = new Uint8Array(128)
+    this.band_type_run_end = new Uint8Array(128)
+    this.sf = new Float32Array(128)
+    this.coeffs = new Float32Array(1024)
+    this.saved = new Float32Array(512)
+    this.ret = new Float32Array(1024)
+  }
+
+  // The ics of the first channel of a pair, for the second one.
+  AacChannel.prototype.CopyIcs = function (from) {
+    this.max_sfb = from.max_sfb
+    this.window_sequence.set(from.window_sequence)
+    this.use_kb_window[1] = this.use_kb_window[0]
+    this.use_kb_window[0] = from.use_kb_window[0]
+    this.num_window_groups = from.num_window_groups
+    this.group_len.set(from.group_len)
+    this.num_windows = from.num_windows
+    this.swb_offset = from.swb_offset
+    this.num_swb = from.num_swb
+    this.tns_max_bands = from.tns_max_bands
+  }
+
+  // OutputConfiguration. layout: the elements, [type, id], in their order.
+  function AacConfig() {
+    this.status = AAC_OC_NONE
+    this.object_type = 0
+    this.sampling_index = 0
+    this.sample_rate = 0
+    this.chan_config = 0
+    this.layout = []
+    this.channels = 0
+  }
+
+  AacConfig.prototype.Copy = function (from) {
+    this.status = from.status
+    this.object_type = from.object_type
+    this.sampling_index = from.sampling_index
+    this.sample_rate = from.sample_rate
+    this.chan_config = from.chan_config
+    this.layout = from.layout
+    this.channels = from.channels
+  }
+
+  var AAC_LAYOUT_MONO = [[AAC_SCE, 0]]
+  var AAC_LAYOUT_STEREO = [[AAC_CPE, 0]]
+
+  // AACContext
+  function AacContext(sample_rate, channels) {
+    var i
+    aac_static_table_init()
+    this.saved_oc = new AacConfig() // oc[0]
+    this.oc = new AacConfig() // oc[1]
+    this.channels = channels // of the AVCodecContext
+    this.nb_samples = 0
+    this.skip_samples = 0
+    this.random_state = 0x1f2e3d4c
+    this.tags_mapped = 0
+    this.output_element = [null, null]
+    // [type][id]: the channels of each element, and which one a tag means.
+    this.che = [[], []]
+    this.tag_che_map = [[], []]
+    for (i = 0; i < AAC_MAX_ELEM_ID; i++) {
+      this.che[AAC_SCE].push(null)
+      this.che[AAC_CPE].push(null)
+      this.tag_che_map[AAC_SCE].push(null)
+      this.tag_che_map[AAC_CPE].push(null)
+    }
+    this.present = [] // the elements to turn into samples
+
+    this.oc.sample_rate = sample_rate
+    this.oc.sampling_index = aac_sample_rate_idx(sample_rate)
+    this.oc.chan_config = channels
+    aac_output_configure(
+      this,
+      channels === 1 ? AAC_LAYOUT_MONO : AAC_LAYOUT_STEREO,
+      AAC_OC_GLOBAL_HDR
+    )
+  }
+
+  function aac_sample_rate_idx(rate) {
+    var limits = [
+      92017, 75132, 55426, 46009, 37566, 27713, 23004, 18783, 13856, 11502, 9391,
+    ]
+    var i
+    for (i = 0; i < limits.length; i++) {
+      if (limits[i] <= rate) {
+        return i
+      }
+    }
+    return 11
+  }
+
+  // Saves the output configuration if it has been locked.
+  function aac_push_output_configuration(ac) {
+    if (ac.oc.status === AAC_OC_LOCKED || ac.saved_oc.status === AAC_OC_NONE) {
+      ac.saved_oc.Copy(ac.oc)
+    }
+    ac.oc.status = AAC_OC_NONE
+  }
+
+  // Goes back to the one before, if this one has not been locked.
+  function aac_pop_output_configuration(ac) {
+    if (ac.oc.status !== AAC_OC_LOCKED && ac.saved_oc.status !== AAC_OC_NONE) {
+      ac.oc.Copy(ac.saved_oc)
+      aac_output_configure(ac, ac.oc.layout, ac.oc.status)
+    }
+  }
+
+  // The layout has one or two channels (aac_decode_pce).
+  function aac_output_configure(ac, layout, status) {
+    var channels = 0
+    var counts = [0, 0]
+    var type
+    var che
+    var iid
+    var i
+    for (i = 0; i < layout.length; i++) {
+      type = layout[i][0]
+      iid = counts[type]
+      counts[type] = iid + 1
+      che = ac.che[type][iid]
+      if (!che) {
+        che =
+          type === AAC_CPE
+            ? [new AacChannel(), new AacChannel()]
+            : [new AacChannel()]
+        ac.che[type][iid] = che
+      }
+      ac.tag_che_map[type][layout[i][1]] = che
+      ac.output_element[channels] = che[0]
+      channels = channels + 1
+      if (type === AAC_CPE) {
+        ac.output_element[channels] = che[1]
+        channels = channels + 1
+      }
+    }
+    ac.oc.layout = layout
+    ac.oc.channels = channels
+    ac.oc.status = status
+    ac.channels = channels
+  }
+
+  function aac_get_che(ac, type, elem_id) {
+    if (type > AAC_CPE) {
+      return null
+    }
+    // With a program config element, only the tags count.
+    if (!ac.oc.chan_config) {
+      return ac.tag_che_map[type][elem_id]
+    }
+    if (ac.tags_mapped) {
+      return null
+    }
+    // A stereo element in a stream that says mono, and the other way round.
+    if (type === AAC_CPE && ac.oc.chan_config === 1) {
+      aac_push_output_configuration(ac)
+      aac_output_configure(ac, AAC_LAYOUT_STEREO, AAC_OC_TRIAL_FRAME)
+      ac.oc.chan_config = 2
+    } else if (type === AAC_SCE && ac.oc.chan_config === 2) {
+      aac_push_output_configuration(ac)
+      aac_output_configure(ac, AAC_LAYOUT_MONO, AAC_OC_TRIAL_FRAME)
+      ac.oc.chan_config = 1
+    }
+    ac.tags_mapped = 1
+    ac.tag_che_map[type][elem_id] = ac.che[type][0]
+    return ac.che[type][0]
+  }
+
+  // A program config element: the layout, or null.
+  function aac_decode_pce() {
+    var layout = []
+    var channels = 0
+    var num_main
+    var num_lfe
+    var num_assoc_data
+    var num_cc
+    var is_cpe
+    var comment_len
+    var i
+    at3_get_bits(2) // object_type
+    at3_get_bits(4) // sampling_index
+    num_main = at3_get_bits(4) // front
+    num_main = num_main + at3_get_bits(4) // side
+    num_main = num_main + at3_get_bits(4) // back
+    num_lfe = at3_get_bits(2)
+    num_assoc_data = at3_get_bits(3)
+    num_cc = at3_get_bits(4)
+    if (at3_get_bits1()) {
+      at3_get_bits(4) // mono_mixdown_tag
+    }
+    if (at3_get_bits1()) {
+      at3_get_bits(4) // stereo_mixdown_tag
+    }
+    if (at3_get_bits1()) {
+      at3_get_bits(3) // mixdown_coeff_index and pseudo_surround
+    }
+    if (aac_get_bits_left() < 4 * (num_main + num_lfe + num_assoc_data + num_cc)) {
+      return null
+    }
+    for (i = 0; i < num_main; i++) {
+      is_cpe = at3_get_bits1()
+      layout.push([is_cpe ? AAC_CPE : AAC_SCE, at3_get_bits(4)])
+      channels = channels + 1 + is_cpe
+    }
+    at3_gbIndex = at3_gbIndex + 4 * num_lfe + 4 * num_assoc_data + 5 * num_cc
+    at3_gbIndex = (at3_gbIndex + 7) & ~7
+    comment_len = at3_get_bits(8) * 8
+    if (aac_get_bits_left() < comment_len) {
+      return null
+    }
+    at3_gbIndex = at3_gbIndex + comment_len
+    if (num_lfe || num_cc || channels < 1 || channels > 2) {
+      WARN_LOG("ME", "AAC: %d channels, %d lfe, %d cc", channels, num_lfe, num_cc)
+      return null
+    }
+    return layout
+  }
+
+  function aac_skip_data_stream_element() {
+    var byte_align = at3_get_bits1()
+    var count = at3_get_bits(8)
+    if (count === 255) {
+      count = count + at3_get_bits(8)
+    }
+    if (byte_align) {
+      at3_gbIndex = (at3_gbIndex + 7) & ~7
+    }
+    if (aac_get_bits_left() < 8 * count) {
+      return AVERROR_INVALIDDATA
+    }
+    at3_gbIndex = at3_gbIndex + 8 * count
+    return 0
+  }
+
+  function aac_decode_ics_info(ac, ics) {
+    var sampling_index = ac.oc.sampling_index
+    var i
+    at3_get_bits1() // reserved
+    ics.window_sequence[1] = ics.window_sequence[0]
+    ics.window_sequence[0] = at3_get_bits(2)
+    ics.use_kb_window[1] = ics.use_kb_window[0]
+    ics.use_kb_window[0] = at3_get_bits1()
+    ics.num_window_groups = 1
+    ics.group_len[0] = 1
+    if (ics.window_sequence[0] === EIGHT_SHORT_SEQUENCE) {
+      ics.max_sfb = at3_get_bits(4)
+      for (i = 0; i < 7; i++) {
+        if (at3_get_bits1()) {
+          ics.group_len[ics.num_window_groups - 1] =
+            ics.group_len[ics.num_window_groups - 1] + 1
+        } else {
+          ics.group_len[ics.num_window_groups] = 1
+          ics.num_window_groups = ics.num_window_groups + 1
+        }
+      }
+      ics.num_windows = 8
+      ics.swb_offset = ff_swb_offset_128[sampling_index]
+      ics.tns_max_bands = ff_tns_max_bands_128[sampling_index]
+    } else {
+      ics.max_sfb = at3_get_bits(6)
+      ics.num_windows = 1
+      ics.swb_offset = ff_swb_offset_1024[sampling_index]
+      ics.tns_max_bands = ff_tns_max_bands_1024[sampling_index]
+      if (at3_get_bits1()) {
+        // Prediction is not allowed in AAC-LC.
+        ics.max_sfb = 0
+        return AVERROR_INVALIDDATA
+      }
+    }
+    ics.num_swb = ics.swb_offset.length - 1
+    if (ics.max_sfb > ics.num_swb) {
+      ics.max_sfb = 0
+      return AVERROR_INVALIDDATA
+    }
+    return 0
+  }
+
+  // The codebook of each band, and where its run ends.
+  function aac_decode_band_types(sce) {
+    var bits = sce.window_sequence[0] === EIGHT_SHORT_SEQUENCE ? 3 : 5
+    var idx = 0
+    var g
+    var k
+    var sect_end
+    var sect_len_incr
+    var sect_band_type
+    for (g = 0; g < sce.num_window_groups; g++) {
+      k = 0
+      while (k < sce.max_sfb) {
+        sect_end = k
+        sect_band_type = at3_get_bits(4)
+        if (sect_band_type === 12) {
+          return AVERROR_INVALIDDATA
+        }
+        do {
+          sect_len_incr = at3_get_bits(bits)
+          sect_end = sect_end + sect_len_incr
+          if (aac_get_bits_left() < 0 || sect_end > sce.max_sfb) {
+            return AVERROR_INVALIDDATA
+          }
+        } while (sect_len_incr === (1 << bits) - 1)
+        for (; k < sect_end; k++) {
+          sce.band_type[idx] = sect_band_type
+          sce.band_type_run_end[idx] = sect_end
+          idx = idx + 1
+        }
+      }
+    }
+    return 0
+  }
+
+  function aac_decode_scalefactors(sce, global_gain) {
+    var sf = sce.sf
+    var gain = global_gain
+    var noise = global_gain - 90 // NOISE_OFFSET
+    var position = 0
+    var noise_flag = true
+    var idx = 0
+    var type
+    var g
+    var i
+    for (g = 0; g < sce.num_window_groups; g++) {
+      for (i = 0; i < sce.max_sfb; i++) {
+        type = sce.band_type[idx]
+        if (type === AAC_ZERO_BT) {
+          sf[idx] = 0
+        } else if (type === AAC_INTENSITY_BT || type === AAC_INTENSITY_BT2) {
+          position = position + aac_get_vlc(aac_vlc_scalefactors) - 60
+          sf[idx] = ff_aac_pow2sf_tab[200 - Math.max(-155, Math.min(100, position))]
+        } else if (type === AAC_NOISE_BT) {
+          if (noise_flag) {
+            noise = noise + at3_get_bits(9) - 256
+            noise_flag = false
+          } else {
+            noise = noise + aac_get_vlc(aac_vlc_scalefactors) - 60
+          }
+          sf[idx] = -ff_aac_pow2sf_tab[200 + Math.max(-100, Math.min(155, noise))]
+        } else {
+          gain = gain + aac_get_vlc(aac_vlc_scalefactors) - 60
+          if (gain < 0 || gain > 255) {
+            return AVERROR_INVALIDDATA
+          }
+          sf[idx] = -ff_aac_pow2sf_tab[gain + 100]
+        }
+        idx = idx + 1
+      }
+    }
+    return 0
+  }
+
+  function aac_decode_pulses(sce) {
+    var num_pulse = at3_get_bits(2) + 1
+    var pulse_swb = at3_get_bits(6)
+    var pos
+    var i
+    if (pulse_swb >= sce.num_swb) {
+      return AVERROR_INVALIDDATA
+    }
+    pos = sce.swb_offset[pulse_swb]
+    for (i = 0; i < num_pulse; i++) {
+      pos = pos + at3_get_bits(5)
+      if (pos >= sce.swb_offset[sce.num_swb]) {
+        return AVERROR_INVALIDDATA
+      }
+      aac_pulse_pos[i] = pos
+      aac_pulse_amp[i] = at3_get_bits(4)
+    }
+    aac_pulse_num = num_pulse
+    return 0
+  }
+
+  function aac_decode_tns(ac, sce) {
+    var is8 = sce.window_sequence[0] === EIGHT_SHORT_SEQUENCE ? 1 : 0
+    var max_order = is8 ? 7 : ac.oc.object_type === 1 ? 20 : 12
+    var w
+    var f
+    var i
+    var last
+    var order
+    var coef_res
+    var coef_compress
+    var map
+    for (w = 0; w < sce.num_windows; w++) {
+      sce.tns_n_filt[w] = at3_get_bits(2 - is8)
+      if (sce.tns_n_filt[w]) {
+        coef_res = at3_get_bits1()
+        last = w * 4 + sce.tns_n_filt[w]
+        for (f = w * 4; f < last; f++) {
+          sce.tns_length[f] = at3_get_bits(6 - 2 * is8)
+          order = at3_get_bits(5 - 2 * is8)
+          if (order > max_order) {
+            sce.tns_order[f] = 0
+            return AVERROR_INVALIDDATA
+          }
+          sce.tns_order[f] = order
+          if (order) {
+            sce.tns_direction[f] = at3_get_bits1()
+            coef_compress = at3_get_bits1()
+            map = tns_tmp2_map[2 * coef_compress + coef_res]
+            for (i = 0; i < order; i++) {
+              sce.tns_coef[f * AAC_TNS_MAX_ORDER + i] =
+                map[at3_get_bits(coef_res + 3 - coef_compress)]
+            }
+          }
+        }
+      }
+    }
+    return 0
+  }
+
+  // The rest of a value over 15, after its code and its signs: its power 4/3, or
+  // -1.
+  function aac_get_escape() {
+    var b = 4
+    while (at3_get_bits1()) {
+      b = b + 1
+      if (b > 12) {
+        return -1
+      }
+    }
+    return aac_pow43_tab[(1 << b) + at3_get_bits(b)]
+  }
+
+  // The lines of a band in one window, from coef[p] to coef[end].
+  function aac_decode_band(cb, coef, p, end, sf) {
+    var vlc = aac_vlc_spectral[cb - 1]
+    var code
+    var a
+    var b
+    var c
+    var d
+    var sign
+    if (cb <= 4) {
+      // Four values from 0 to 2, signed (minus 1) or followed by their signs.
+      for (; p < end; p = p + 4) {
+        code = aac_get_vlc(vlc)
+        a = (code / 27) | 0
+        b = ((code / 9) | 0) % 3
+        c = ((code / 3) | 0) % 3
+        d = code % 3
+        if (cb <= 2) {
+          coef[p] = (a - 1) * sf
+          coef[p + 1] = (b - 1) * sf
+          coef[p + 2] = (c - 1) * sf
+          coef[p + 3] = (d - 1) * sf
+        } else {
+          coef[p] = a ? aac_pow43_tab[a] * (at3_get_bits1() ? -sf : sf) : 0
+          coef[p + 1] = b ? aac_pow43_tab[b] * (at3_get_bits1() ? -sf : sf) : 0
+          coef[p + 2] = c ? aac_pow43_tab[c] * (at3_get_bits1() ? -sf : sf) : 0
+          coef[p + 3] = d ? aac_pow43_tab[d] * (at3_get_bits1() ? -sf : sf) : 0
+        }
+      }
+    } else if (cb <= 6) {
+      // Two signed values, from -4 to 4.
+      for (; p < end; p = p + 2) {
+        code = aac_get_vlc(vlc)
+        a = ((code / 9) | 0) - 4
+        b = (code % 9) - 4
+        coef[p] = a < 0 ? -aac_pow43_tab[-a] * sf : aac_pow43_tab[a] * sf
+        coef[p + 1] = b < 0 ? -aac_pow43_tab[-b] * sf : aac_pow43_tab[b] * sf
+      }
+    } else if (cb <= 10) {
+      // Two values followed by their signs, up to 7 or 12.
+      d = cb <= 8 ? 8 : 13
+      for (; p < end; p = p + 2) {
+        code = aac_get_vlc(vlc)
+        a = (code / d) | 0
+        b = code % d
+        coef[p] = a ? aac_pow43_tab[a] * (at3_get_bits1() ? -sf : sf) : 0
+        coef[p + 1] = b ? aac_pow43_tab[b] * (at3_get_bits1() ? -sf : sf) : 0
+      }
+    } else {
+      // The same up to 15; 16 is an escape: the value comes after the signs.
+      for (; p < end; p = p + 2) {
+        code = aac_get_vlc(vlc)
+        a = (code / 17) | 0
+        b = code % 17
+        sign = a ? at3_get_bits1() : 0
+        d = b ? at3_get_bits1() : 0
+        a = a === 16 ? aac_get_escape() : aac_pow43_tab[a]
+        b = b === 16 && a >= 0 ? aac_get_escape() : aac_pow43_tab[b]
+        if (a < 0 || b < 0) {
+          return AVERROR_INVALIDDATA
+        }
+        coef[p] = sign ? -a * sf : a * sf
+        coef[p + 1] = d ? -b * sf : b * sf
+      }
+    }
+    return 0
+  }
+
+  // Noise with the energy of sf.
+  function aac_noise_band(ac, coef, p, end, sf) {
+    var state = ac.random_state
+    var energy = 0
+    var k
+    for (k = p; k < end; k++) {
+      state = (imul(state, 1664525) + 1013904223) | 0
+      coef[k] = state
+      energy = energy + coef[k] * coef[k]
+    }
+    ac.random_state = state
+    sf = sf / Math.sqrt(energy)
+    for (k = p; k < end; k++) {
+      coef[k] = coef[k] * sf
+    }
+  }
+
+  function aac_apply_pulses(sce) {
+    var coef = sce.coeffs
+    var idx = 0
+    var pos
+    var co
+    var ico
+    var sf
+    var i
+    for (i = 0; i < aac_pulse_num; i++) {
+      pos = aac_pulse_pos[i]
+      co = coef[pos]
+      while (sce.swb_offset[idx + 1] <= pos) {
+        idx = idx + 1
+      }
+      sf = sce.sf[idx]
+      if (sce.band_type[idx] !== AAC_NOISE_BT && sf) {
+        ico = -aac_pulse_amp[i]
+        if (co) {
+          co = co / sf
+          ico = co / Math.sqrt(Math.sqrt(Math.abs(co))) + (co > 0 ? -ico : ico)
+        }
+        coef[pos] = Math.pow(Math.abs(ico), 1 / 3) * ico * sf
+      }
+    }
+  }
+
+  function aac_decode_spectrum_and_dequant(ac, sce) {
+    var coef = sce.coeffs
+    var offsets = sce.swb_offset
+    var c = 1024 / sce.num_windows
+    var base = 0
+    var idx = 0
+    var type
+    var len
+    var g
+    var i
+    var w
+    var p
+    var end
+    for (g = 0; g < sce.num_windows; g++) {
+      for (i = g * 128 + offsets[sce.max_sfb]; i < g * 128 + c; i++) {
+        coef[i] = 0
+      }
+    }
+    for (g = 0; g < sce.num_window_groups; g++) {
+      len = sce.group_len[g] * 128
+      for (i = 0; i < sce.max_sfb; i++) {
+        type = sce.band_type[idx]
+        for (w = base; w < base + len; w = w + 128) {
+          p = w + offsets[i]
+          end = w + offsets[i + 1]
+          if (type === AAC_ZERO_BT || type >= AAC_INTENSITY_BT2) {
+            for (c = p; c < end; c++) {
+              coef[c] = 0
+            }
+          } else if (type === AAC_NOISE_BT) {
+            aac_noise_band(ac, coef, p, end, sce.sf[idx])
+          } else if (aac_decode_band(type, coef, p, end, sce.sf[idx]) < 0) {
+            return AVERROR_INVALIDDATA
+          }
+        }
+        idx = idx + 1
+      }
+      base = base + len
+    }
+    return 0
+  }
+
+  // An individual_channel_stream.
+  function aac_decode_ics(ac, sce, common_window) {
+    var global_gain = at3_get_bits(8)
+    var pulse_present
+    var ret
+    if (!common_window) {
+      ret = aac_decode_ics_info(ac, sce)
+      if (ret < 0) {
+        return ret
+      }
+    }
+    if (
+      aac_decode_band_types(sce) < 0 ||
+      aac_decode_scalefactors(sce, global_gain) < 0
+    ) {
+      return AVERROR_INVALIDDATA
+    }
+    pulse_present = at3_get_bits1()
+    if (
+      pulse_present &&
+      (sce.window_sequence[0] === EIGHT_SHORT_SEQUENCE || aac_decode_pulses(sce) < 0)
+    ) {
+      return AVERROR_INVALIDDATA
+    }
+    sce.tns_present = at3_get_bits1()
+    if (sce.tns_present && aac_decode_tns(ac, sce) < 0) {
+      return AVERROR_INVALIDDATA
+    }
+    if (at3_get_bits1()) {
+      return AVERROR_PATCHWELCOME // gain control: SSR
+    }
+    if (aac_decode_spectrum_and_dequant(ac, sce) < 0) {
+      return AVERROR_INVALIDDATA
+    }
+    if (pulse_present) {
+      aac_apply_pulses(sce)
+    }
+    return 0
+  }
+
+  function aac_apply_mid_side_stereo(che) {
+    var ics = che[0]
+    var ch0 = che[0].coeffs
+    var ch1 = che[1].coeffs
+    var offsets = ics.swb_offset
+    var base = 0
+    var idx = 0
+    var g
+    var i
+    var p
+    var k
+    var end
+    var t
+    for (g = 0; g < ics.num_window_groups; g++) {
+      end = base + ics.group_len[g] * 128
+      for (i = 0; i < ics.max_sfb; i++) {
+        if (
+          aac_ms_mask[idx] &&
+          che[0].band_type[idx] < AAC_NOISE_BT &&
+          che[1].band_type[idx] < AAC_NOISE_BT
+        ) {
+          for (p = base; p < end; p = p + 128) {
+            for (k = p + offsets[i]; k < p + offsets[i + 1]; k++) {
+              t = ch0[k] - ch1[k]
+              ch0[k] = ch0[k] + ch1[k]
+              ch1[k] = t
+            }
+          }
+        }
+        idx = idx + 1
+      }
+      base = end
+    }
+  }
+
+  function aac_apply_intensity_stereo(che, ms_present) {
+    var ics = che[1]
+    var coef0 = che[0].coeffs
+    var coef1 = che[1].coeffs
+    var offsets = ics.swb_offset
+    var base = 0
+    var idx = 0
+    var scale
+    var g
+    var i
+    var p
+    var k
+    var end
+    for (g = 0; g < ics.num_window_groups; g++) {
+      end = base + ics.group_len[g] * 128
+      for (i = 0; i < ics.max_sfb; i++) {
+        if (ics.band_type[idx] >= AAC_INTENSITY_BT2) {
+          scale =
+            ics.band_type[idx] === AAC_INTENSITY_BT ? ics.sf[idx] : -ics.sf[idx]
+          if (ms_present && aac_ms_mask[idx]) {
+            scale = -scale
+          }
+          for (p = base; p < end; p = p + 128) {
+            for (k = p + offsets[i]; k < p + offsets[i + 1]; k++) {
+              coef1[k] = coef0[k] * scale
+            }
+          }
+        }
+        idx = idx + 1
+      }
+      base = end
+    }
+  }
+
+  // A channel_pair_element.
+  function aac_decode_cpe(ac, che) {
+    var common_window = at3_get_bits1()
+    var ms_present = 0
+    var max_idx
+    var ret
+    var i
+    if (common_window) {
+      if (aac_decode_ics_info(ac, che[0]) < 0) {
+        return AVERROR_INVALIDDATA
+      }
+      che[1].CopyIcs(che[0])
+      ms_present = at3_get_bits(2)
+      if (ms_present === 3) {
+        return AVERROR_INVALIDDATA
+      }
+      max_idx = che[0].num_window_groups * che[0].max_sfb
+      if (ms_present) {
+        for (i = 0; i < max_idx; i++) {
+          aac_ms_mask[i] = ms_present === 1 ? at3_get_bits1() : 1
+        }
+      }
+    }
+    ret = aac_decode_ics(ac, che[0], common_window)
+    if (ret === 0) {
+      ret = aac_decode_ics(ac, che[1], common_window)
+    }
+    if (ret < 0) {
+      return ret
+    }
+    if (ms_present) {
+      aac_apply_mid_side_stereo(che)
+    }
+    aac_apply_intensity_stereo(che, ms_present)
+    return 0
+  }
+
+  // Dynamic range control: nothing uses it. The number of bytes.
+  function aac_decode_dynamic_range() {
+    var n = 1
+    var bands = 1
+    var channels = 0
+    if (at3_get_bits1()) {
+      at3_get_bits(8) // pce_instance_tag
+      n = n + 1
+    }
+    if (at3_get_bits1()) {
+      do {
+        at3_get_bits(7) // exclude_mask
+        channels = channels + 7
+      } while (channels < 64 - 7 && at3_get_bits1())
+      n = n + channels / 7
+    }
+    if (at3_get_bits1()) {
+      bands = bands + at3_get_bits(4)
+      at3_get_bits(4) // interpolation_scheme
+      at3_gbIndex = at3_gbIndex + 8 * bands // band_top
+      n = n + 1 + bands
+    }
+    if (at3_get_bits1()) {
+      at3_get_bits(8) // prog_ref_level
+      n = n + 1
+    }
+    at3_gbIndex = at3_gbIndex + 8 * bands
+    return n + bands
+  }
+
+  // The encoder faac puts its name in the stream: its delay is known.
+  function aac_decode_fill(ac, len) {
+    var end = at3_gbIndex + len
+    var text = ""
+    if (len >= 13 + 7 * 8) {
+      at3_get_bits(13)
+      len = len - 13
+      while (text.length < 255 && len >= 8) {
+        text = text + String.fromCharCode(at3_get_bits(8))
+        len = len - 8
+      }
+      if (/^libfaac\s*[+-]?\d+\.\s*[+-]?\d/.test(text)) {
+        ac.skip_samples = 1024
+      }
+    }
+    at3_gbIndex = end
+  }
+
+  function aac_decode_extension_payload(ac, cnt) {
+    var type = at3_get_bits(4)
+    if (type === AAC_EXT_DYNAMIC_RANGE) {
+      return aac_decode_dynamic_range()
+    }
+    if (type === AAC_EXT_FILL) {
+      aac_decode_fill(ac, 8 * cnt - 4)
+    } else {
+      at3_gbIndex = at3_gbIndex + 8 * cnt - 4
+    }
+    return cnt
+  }
+
+  // The filters over the spectrum that shape the noise in time.
+  function aac_apply_tns(sce) {
+    var coef = sce.coeffs
+    var lpc = aac_lpc
+    var mmm = Math.min(sce.tns_max_bands, sce.max_sfb)
+    var w
+    var filt
+    var f
+    var m
+    var i
+    var j
+    var bottom
+    var top
+    var order
+    var start
+    var end
+    var size
+    var inc
+    var r
+    var a
+    var b
+    for (w = 0; w < sce.num_windows; w++) {
+      bottom = sce.num_swb
+      for (filt = 0; filt < sce.tns_n_filt[w]; filt++) {
+        f = w * 4 + filt
+        top = bottom
+        bottom = Math.max(0, top - sce.tns_length[f])
+        order = sce.tns_order[f]
+        start = sce.swb_offset[Math.min(bottom, mmm)]
+        end = sce.swb_offset[Math.min(top, mmm)]
+        size = end - start
+        if (order > 0 && size > 0) {
+          // compute_lpc_coefs
+          for (i = 0; i < order; i++) {
+            r = -sce.tns_coef[f * AAC_TNS_MAX_ORDER + i]
+            lpc[i] = r
+            for (j = 0; j < (i + 1) >> 1; j++) {
+              a = lpc[j]
+              b = lpc[i - 1 - j]
+              lpc[j] = a + r * b
+              lpc[i - 1 - j] = b + r * a
+            }
+          }
+          inc = 1
+          if (sce.tns_direction[f]) {
+            inc = -1
+            start = end - 1
+          }
+          start = start + w * 128
+          for (m = 0; m < size; m++) {
+            a = coef[start]
+            j = Math.min(m, order)
+            for (i = 1; i <= j; i++) {
+              a = a - coef[start - i * inc] * lpc[i - 1]
+            }
+            coef[start] = a
+            start = start + inc
+          }
+        }
+      }
+    }
+  }
+
+  function aac_vector_fmul_window(dst, d, src0, s0, src1, s1, win, len) {
+    var i = 0
+    var j = 2 * len - 1
+    var a
+    var b
+    for (; i < len; i++) {
+      a = src0[s0 + i]
+      b = src1[s1 + len - 1 - i]
+      dst[d + i] = a * win[j] - b * win[i]
+      dst[d + j] = a * win[i] + b * win[j]
+      j = j - 1
+    }
+  }
+
+  function aac_copy(dst, d, src, s, len) {
+    var i
+    for (i = 0; i < len; i++) {
+      dst[d + i] = src[s + i]
+    }
+  }
+
+  function aac_imdct_and_windowing(sce) {
+    var sequence = sce.window_sequence[0]
+    var before = sce.window_sequence[1]
+    var kb = sce.use_kb_window[0]
+    var kbBefore = sce.use_kb_window[1]
+    var swindow = kb ? ff_aac_kbd_short_128 : aac_sine_128
+    var lwindow_prev = kbBefore ? ff_aac_kbd_long_1024 : aac_sine_1024
+    var swindow_prev = kbBefore ? ff_aac_kbd_short_128 : aac_sine_128
+    var out = sce.ret
+    var saved = sce.saved
+    var buf = aac_buf_mdct
+    var temp = aac_temp
+    var i
+    if (sequence === EIGHT_SHORT_SEQUENCE) {
+      for (i = 0; i < 1024; i = i + 128) {
+        at3_imdct_half(aac_mdct_small, buf, i, sce.coeffs, i)
+      }
+    } else {
+      at3_imdct_half(aac_mdct, buf, 0, sce.coeffs, 0)
+    }
+
+    // The overlap. The transitions from short to long and from long to short that
+    // make no sense are taken as from short to short.
+    if (
+      (before === ONLY_LONG_SEQUENCE || before === LONG_STOP_SEQUENCE) &&
+      (sequence === ONLY_LONG_SEQUENCE || sequence === LONG_START_SEQUENCE)
+    ) {
+      aac_vector_fmul_window(out, 0, saved, 0, buf, 0, lwindow_prev, 512)
+    } else {
+      aac_copy(out, 0, saved, 0, 448)
+      aac_vector_fmul_window(out, 448, saved, 448, buf, 0, swindow_prev, 64)
+      if (sequence === EIGHT_SHORT_SEQUENCE) {
+        aac_vector_fmul_window(out, 576, buf, 64, buf, 128, swindow, 64)
+        aac_vector_fmul_window(out, 704, buf, 192, buf, 256, swindow, 64)
+        aac_vector_fmul_window(out, 832, buf, 320, buf, 384, swindow, 64)
+        aac_vector_fmul_window(temp, 0, buf, 448, buf, 512, swindow, 64)
+        aac_copy(out, 960, temp, 0, 64)
+      } else {
+        aac_copy(out, 576, buf, 64, 448)
+      }
+    }
+
+    // What the next frame needs.
+    if (sequence === EIGHT_SHORT_SEQUENCE) {
+      aac_copy(saved, 0, temp, 64, 64)
+      aac_vector_fmul_window(saved, 64, buf, 576, buf, 640, swindow, 64)
+      aac_vector_fmul_window(saved, 192, buf, 704, buf, 768, swindow, 64)
+      aac_vector_fmul_window(saved, 320, buf, 832, buf, 896, swindow, 64)
+      aac_copy(saved, 448, buf, 960, 64)
+    } else if (sequence === LONG_START_SEQUENCE) {
+      aac_copy(saved, 0, buf, 512, 448)
+      aac_copy(saved, 448, buf, 960, 64)
+    } else {
+      aac_copy(saved, 0, buf, 512, 512)
+    }
+  }
+
+  function aac_spectral_to_sample(ac) {
+    var che
+    var i
+    var c
+    for (i = 0; i < ac.present.length; i++) {
+      che = ac.present[i]
+      for (c = 0; c < che.length; c++) {
+        if (che[c].tns_present) {
+          aac_apply_tns(che[c])
+        }
+        aac_imdct_and_windowing(che[c])
+      }
+    }
+    ac.present.length = 0
+  }
+
+  // An ADTS header, if there is one.
+  function aac_parse_adts_frame_header(ac) {
+    var crc_absent
+    var object_type
+    var sampling_index
+    var chan_config
+    if (at3_gbSize < 12 || at3_get_bits(12) !== 0xfff) {
+      at3_gbIndex = 0
+      return 0
+    }
+    at3_get_bits(3) // id, layer
+    crc_absent = at3_get_bits1()
+    object_type = at3_get_bits(2) + 1
+    sampling_index = at3_get_bits(4)
+    at3_get_bits1() // private_bit
+    chan_config = at3_get_bits(3)
+    at3_get_bits(4) // original, home, copyright
+    if (sampling_index >= aac_sample_rates.length || at3_get_bits(13) < 7) {
+      return AVERROR_INVALIDDATA
+    }
+    at3_get_bits(13) // buffer fullness, number of data blocks
+    aac_push_output_configuration(ac)
+    ac.oc.chan_config = chan_config
+    if (chan_config > 2) {
+      WARN_LOG("ME", "AAC: channel configuration %d", chan_config)
+      return AVERROR_PATCHWELCOME
+    }
+    if (chan_config) {
+      aac_output_configure(
+        ac,
+        chan_config === 1 ? AAC_LAYOUT_MONO : AAC_LAYOUT_STEREO,
+        AAC_OC_TRIAL_FRAME
+      )
+    }
+    ac.oc.sample_rate = aac_sample_rates[sampling_index]
+    ac.oc.sampling_index = sampling_index
+    ac.oc.object_type = object_type
+    if (!crc_absent) {
+      at3_get_bits(16)
+    }
+    return 0
+  }
+
+  // The elements of a frame.
+  function aac_decode_elements(ac) {
+    var audio_found = false
+    var pce_found = false
+    var elem_type = at3_get_bits(3)
+    var elem_id
+    var layout
+    var che
+    var err
+    while (elem_type !== AAC_END) {
+      elem_id = at3_get_bits(4)
+      err = 0
+      if (elem_type < AAC_DSE) {
+        che = aac_get_che(ac, elem_type, elem_id)
+        if (!che) {
+          return AVERROR_INVALIDDATA
+        }
+        if (ac.present.indexOf(che) < 0) {
+          ac.present.push(che)
+        }
+        err =
+          elem_type === AAC_CPE
+            ? aac_decode_cpe(ac, che)
+            : aac_decode_ics(ac, che[0], false)
+        audio_found = true
+      } else if (elem_type === AAC_DSE) {
+        err = aac_skip_data_stream_element()
+      } else if (elem_type === AAC_PCE) {
+        aac_push_output_configuration(ac)
+        layout = aac_decode_pce()
+        if (!layout) {
+          return AVERROR_INVALIDDATA
+        }
+        if (!pce_found) {
+          aac_output_configure(ac, layout, AAC_OC_TRIAL_PCE)
+          ac.oc.chan_config = 0
+          pce_found = true
+        }
+      } else if (elem_type === AAC_FIL) {
+        if (elem_id === 15) {
+          elem_id = elem_id + at3_get_bits(8) - 1
+        }
+        if (aac_get_bits_left() < 8 * elem_id) {
+          return AVERROR_INVALIDDATA
+        }
+        while (elem_id > 0) {
+          elem_id = elem_id - aac_decode_extension_payload(ac, elem_id)
+        }
+      }
+      if (err < 0) {
+        return err
+      }
+      if (aac_get_bits_left() < 3) {
+        return AVERROR_INVALIDDATA
+      }
+      elem_type = at3_get_bits(3)
+    }
+    ac.nb_samples = audio_found ? 1024 : 0
+    if (ac.oc.status !== AAC_OC_NONE && audio_found) {
+      ac.oc.status = AAC_OC_LOCKED
+    }
+    return 0
+  }
+
+  // Decodes one frame: the bytes that it takes, or an error. The samples are in
+  // output_element[].ret, nb_samples of them for each of the channels.
+  function aac_decode_frame(ac, buf, offset, size) {
+    var err
+    var consumed
+    var i
+    ac.nb_samples = 0
+    ac.tags_mapped = 0
+    if (size === 0) {
+      return 0
+    }
+    at3_init_get_bits(buf, offset, size)
+    err = aac_parse_adts_frame_header(ac)
+    if (err === 0) {
+      err = aac_decode_elements(ac)
+    }
+    if (err < 0) {
+      ac.nb_samples = 0
+      aac_pop_output_configuration(ac)
+      return err
+    }
+    aac_spectral_to_sample(ac)
+
+    // The zeros that follow are part of the frame.
+    consumed = Math.min((at3_gbIndex + 7) >> 3, size)
+    for (i = consumed; i < size; i++) {
+      if (buf[offset + i]) {
+        return consumed
+      }
+    }
+    return size
+  }
+
+  function aac_FloatToS16(f) {
+    var r
+    f = f * 32768
+    r = Math.floor(f + 0.5)
+    if (r - f === 0.5 && r & 1) {
+      r = r - 1 // lrintf: half to even
+    }
+    return r > 32767 ? 32767 : r < -32768 ? -32768 : r
+  }
+
+  // SimpleAudioDec.cpp, FFmpegAudioDecoder.
+  function FFmpegAudioDecoder(audioType, sampleRateHz, channels) {
+    this.audioType = audioType
+    this.sample_rate_ = sampleRateHz === undefined ? 44100 : sampleRateHz
+    this.channels_ = channels
+    this.codecCtx_ = null
+    this.inbytesConsumed = 0
+    this.outSamples = 0
+  }
+
+  FFmpegAudioDecoder.prototype.IsOK = function () {
+    return true
+  }
+
+  FFmpegAudioDecoder.prototype.LastError = function () {
+    return 0
+  }
+
+  FFmpegAudioDecoder.prototype.FlushBuffers = function () {}
+
+  // Only before the codec is open.
+  FFmpegAudioDecoder.prototype.SetChannels = function (channels) {
+    if (!this.codecCtx_) {
+      this.channels_ = channels
+    }
+  }
+
+  FFmpegAudioDecoder.prototype.GetAudioType = function () {
+    return this.audioType
+  }
+
+  FFmpegAudioDecoder.prototype.Decode = function (
+    inbuf,
+    inPos,
+    inbytes,
+    _outputChannels,
+    outbuf,
+    outPos
+  ) {
+    var ac = this.codecCtx_
+    var len
+    var left
+    var right
+    var s
+    var i
+    this.inbytesConsumed = 0
+    this.outSamples = 0
+    if (!ac) {
+      ac = new AacContext(this.sample_rate_, this.channels_)
+      this.codecCtx_ = ac
+    }
+    len = aac_decode_frame(ac, inbuf, inPos, inbytes)
+    if (len < 0) {
+      ERROR_LOG("ME", "Error decoding Audio frame (%d bytes): %x", inbytes, len)
+      return false
+    }
+    this.inbytesConsumed = len
+    if (ac.skip_samples && ac.nb_samples) {
+      ac.skip_samples = 0
+      return true
+    }
+    // ConvertToStereoS16. Mono goes to both channels at -3 dB.
+    if (ac.nb_samples && outbuf) {
+      left = ac.output_element[0].ret
+      if (ac.channels === 1) {
+        for (i = 0; i < 1024; i++) {
+          s = aac_FloatToS16(fround(left[i] * Math.SQRT1_2))
+          outbuf[outPos + i * 2] = s
+          outbuf[outPos + i * 2 + 1] = s
+        }
+      } else {
+        right = ac.output_element[1].ret
+        for (i = 0; i < 1024; i++) {
+          outbuf[outPos + i * 2] = aac_FloatToS16(left[i])
+          outbuf[outPos + i * 2 + 1] = aac_FloatToS16(right[i])
+        }
+      }
+      this.outSamples = 1024
+    }
+    return true
+  }
+
   //### psmfdemux.js ########################################################
 
   // Core/HW/BufferQueue.h, Core/HW/MpegDemux.cpp, and the constants and header
@@ -77113,6 +79072,7 @@
     this.end = 0
     this.filled = 0
     // Pairs of a position and its pts, by position.
+    // JS: PPSSPP keeps them here, and then they belong to other data.
     this.ptsMarks = []
   }
 
@@ -78157,6 +80117,11 @@
     this.sps = {}
     this.pps = {}
     this.lastSps = null
+    this.Flush()
+  }
+
+  // It keeps the parameters: a stream may not send them again after a seek.
+  H264Parser.prototype.Flush = function () {
     this.sequence = 0
     this.prevPocMsb = 0
     this.prevPocLsb = 0
@@ -79204,6 +81169,8 @@
   }
 
   // How many pictures the decoder has to hold back to put them in order.
+  // JS: the most there can be when the stream does not say it. FFmpeg starts with none
+  // and learns it as the pictures come.
   AvcStream.prototype.SetReorder = function (sps, timing) {
     var n = sps.reorder >= 0 ? sps.reorder : 3
     if (timing.picTiming && timing.keyFrame) {
@@ -79534,6 +81501,11 @@
   // three reference frames are refused (0x80628002).
   function AvcDecoder() {
     this.stream = null
+    this.parser = new H264Parser()
+    this.width = 0
+    this.height = 0
+    this.framerateNum = 0
+    this.framerateDen = 0
     this.Flush()
   }
 
@@ -79543,7 +81515,7 @@
       this.stream.Retire()
     }
     this.stream = new AvcStream()
-    this.parser = new H264Parser()
+    this.parser.Flush()
     this.pictures = [] // those of the last call, in the order of showing
     this.decoded = [] // those not handed back yet, in that order
     this.outputTicks = {}
@@ -79553,10 +81525,6 @@
     this.fed = null // the picture that the last Feed completed
     this.frame = null // of Decode
     this.refs = 0
-    this.width = 0
-    this.height = 0
-    this.framerateNum = 0
-    this.framerateDen = 0
     this.lastTiming = new AvcTiming()
     this.bufferingTick = 0
     this.lastRemovalTick = 0
@@ -79602,8 +81570,6 @@
       this.stream = new AvcStream()
     }
     this.refs = info.sps.refs
-    this.width = info.sps.width
-    this.height = info.sps.height
     if (info.sps.timeScale && info.sps.numUnitsInTick) {
       num = info.sps.timeScale
       den = info.sps.numUnitsInTick * 2
@@ -80103,6 +82069,9 @@
     if (!this.setVideoStream(this.m_videoStream, true)) {
       return false
     }
+    // setVideoDim: the size is not known until the first picture.
+    this.m_desWidth = 0
+    this.m_desHeight = 0
     this.m_audioContext = CreateAudioDecoder(this.m_audioType)
     this.m_isVideoEnd = false
     return true
@@ -80277,6 +82246,16 @@
     var base = this.m_ptsBase
     var pts
     if (au.pts >= 0) {
+      // The time went back: the stream starts again.
+      if (
+        base &&
+        au.pts <
+          (base.sequence === pic.sequence
+            ? base.pts + (order - base.order) * MEDIAENGINE_FRAME
+            : this.m_maxPts)
+      ) {
+        this.m_maxPts = 0
+      }
       base = { pts: au.pts, order: order, sequence: pic.sequence }
     } else if (base && base.sequence !== pic.sequence) {
       base = {
@@ -80467,6 +82446,8 @@
     )
   }
 
+  // JS: the colors are those of the PSP (see csc_clamp). PPSSPP uses swscale here, which
+  // gives others by a few units.
   MediaEngine.prototype.writePixels = function (
     bufferPtr,
     frameWidth,
@@ -80533,7 +82514,7 @@
           scratch.words,
           bufferPtr,
           videoLineSize >> 4,
-          (videoImageSize / videoLineSize) >> 3,
+          Math.max(1, (height + 7) >> 3),
           videoLineSize
         )
       }
@@ -82296,13 +84277,19 @@
 
   // See http://en.wikipedia.org/wiki/Yuv#Y.27UV444_to_RGB888_conversion for more
   // information.
+  // x * r + y * g + z * b + add with floats, cut to an integer.
+  function csc_dot(x, r, y, g, z, b, add) {
+    var v = fround(fround(fround(x) * r) + fround(fround(y) * g))
+    return fround(fround(v + fround(fround(z) * b)) + add) | 0
+  }
+
   function convertABGRToYCbCr(abgr) {
     var r = abgr & 0xff
     var g = (abgr >> 8) & 0xff
     var b = (abgr >> 16) & 0xff
-    var y = (0.299 * r + 0.587 * g + 0.114 * b) | 0
-    var cb = (-0.169 * r - 0.331 * g + 0.499 * b + 128) | 0
-    var cr = (0.499 * r - 0.418 * g - 0.0813 * b + 128) | 0
+    var y = csc_dot(0.299, r, 0.587, g, 0.114, b, 0)
+    var cb = csc_dot(-0.169, r, -0.331, g, 0.499, b, 128)
+    var cr = csc_dot(0.499, r, -0.418, g, -0.0813, b, 128)
     // clamp values before packing.
     y = Math.max(0, Math.min(255, y))
     cb = Math.max(0, Math.min(255, cb))
@@ -84464,8 +86451,10 @@
     this.version = psmf_ReadU32LE(ptr, 4) | 0
     this.streamOffset = psmf_ReadU32BE(ptr, 8) | 0
     this.streamSize = psmf_ReadU32BE(ptr, 12) | 0
-    this.presentationStartTime = getMpegTimeStamp(ptr, PSMF_FIRST_TIMESTAMP_OFFSET)
-    this.presentationEndTime = getMpegTimeStamp(ptr, PSMF_LAST_TIMESTAMP_OFFSET)
+    this.presentationStartTime =
+      getMpegTimeStamp(ptr, PSMF_FIRST_TIMESTAMP_OFFSET) >>> 0
+    this.presentationEndTime =
+      getMpegTimeStamp(ptr, PSMF_LAST_TIMESTAMP_OFFSET) >>> 0
     this.numStreams = psmf_ReadU16BE(ptr, 0x80)
     this.headerSize = 0x800
     this.currentStreamNum = -1
@@ -89693,6 +91682,7 @@
 
   // More DATA commands than a projection matrix has don't change it, but the CPU
   // sees them in its first elements (matrixVisible, of the software renderer).
+  // JS: as the PSP and the software renderer. The GLES one ignores them.
   var gpu_projExtra = new Int32Array(16)
   var gpu_projExtraMask = 0
 
@@ -91147,10 +93137,9 @@
     }
     // Prim == RECTANGLES can cause CanUseHardwareTransform to flip, so we need to
     // dirty. Also, culling may be affected so dirty raster state.
-    if (prim !== gpu_lastPrim) {
-      if (prim === GE_PRIM_RECTANGLES || gpu_lastPrim === GE_PRIM_RECTANGLES) {
-        gstate_c.dirty |= DIRTY_RASTER_STATE | DIRTY_VERTEXSHADER_STATE
-      }
+    if (IsTrianglePrim(prim) !== IsTrianglePrim(gpu_lastPrim)) {
+      drawEngine_Flush()
+      gstate_c.dirty |= DIRTY_RASTER_STATE | DIRTY_VERTEXSHADER_STATE
       gpu_lastPrim = prim
     }
   }
@@ -92192,7 +94181,9 @@
         dstBase + (dstY * dstStride + dstX) * bpp,
         dstStride * bpp,
         width * bpp,
-        height
+        height,
+        Memory_IsVRAMAddress(srcBase),
+        Memory_IsVRAMAddress(dstBase)
       )
       if (gl) {
         // Fixes Gran Turismo's funky text issue, since it overwrites the current
@@ -92225,14 +94216,24 @@
   }
 
   // The copy itself. Strides and widths in bytes.
-  function gpu_CopyBlock(src, srcStride, dst, dstStride, bytes, height) {
+  // srcVRAM and dstVRAM tell where the base is: the first row may be past the end.
+  function gpu_CopyBlock(
+    src,
+    srcStride,
+    dst,
+    dstStride,
+    bytes,
+    height,
+    srcVRAM,
+    dstVRAM
+  ) {
     var srcSize = (height - 1) * srcStride + bytes
     var dstSize = (height - 1) * dstStride + bytes
     var overlap = src + srcSize > dst && dst + dstSize > src
     var srcValid = Memory_IsValidRange(src, srcSize)
     var dstValid = Memory_IsValidRange(dst, dstSize)
-    var srcWraps = Memory_IsVRAMAddress(src) && !srcValid
-    var dstWraps = Memory_IsVRAMAddress(dst) && !dstValid
+    var srcWraps = srcVRAM && !srcValid
+    var dstWraps = dstVRAM && !dstValid
     var s
     var d
     var y
@@ -93409,9 +95410,8 @@
     }
 
     if (this.col) {
-      if (vtx_colalign[this.col]) {
-        size = alignUp(size, vtx_colalign[this.col])
-      }
+      // The formats 1 to 3 do not exist: to align to 0 gives 0.
+      size = vtx_colalign[this.col] ? alignUp(size, vtx_colalign[this.col]) : 0
       this.coloff = size
       size = size + vtx_colsize[this.col]
       biggest = Math.max(biggest, vtx_colalign[this.col])
@@ -94324,9 +96324,10 @@
   // A TransformedVertex is 10 words of a VertexBuffer (vertexdecoder.js): x, y, z,
   // pos_w, u, v, uv_w, fog (floats), color0_32 and color1_32.
   //
-  // JS: the sums are done with doubles, which only differs from the C++ in the
-  // last bit of some coordinates. The debugger's GetCurrentDrawAsDebugVertices is
-  // left out.
+  // JS: the coordinates are rounded to a float at every step, or a vertex that is just
+  // on a limit falls on its other side. The colors and the texture coordinates are
+  // done with doubles: only their last bit may be another. The debugger's
+  // GetCurrentDrawAsDebugVertices is left out.
   var TV_WORDS = 10
 
   // GEMath: the GE's own arithmetic -------------------------------------------
@@ -95211,9 +97212,18 @@
       py = S[s + posoff + 1]
       pz = S[s + posoff + 2]
       color = hasColor ? SI[s + c0off] : ambient
-      wx = px * world[0] + py * world[3] + pz * world[6] + world[9]
-      wy = px * world[1] + py * world[4] + pz * world[7] + world[10]
-      wz = px * world[2] + py * world[5] + pz * world[8] + world[11]
+      wx = fround(
+        fround(fround(px * world[0]) + fround(py * world[3])) +
+          fround(fround(pz * world[6]) + world[9])
+      )
+      wy = fround(
+        fround(fround(px * world[1]) + fround(py * world[4])) +
+          fround(fround(pz * world[7]) + world[10])
+      )
+      wz = fround(
+        fround(fround(px * world[2]) + fround(py * world[5])) +
+          fround(fround(pz * world[8]) + world[11])
+      )
 
       if (nrmfmt !== 0) {
         a = s + nrmoff
@@ -95307,15 +97317,32 @@
       T[o + 5] = v * heightFactor
       T[o + 6] = w
 
-      a = wx * view[0] + wy * view[3] + wz * view[6] + view[9]
-      b = wx * view[1] + wy * view[4] + wz * view[7] + view[10]
-      c = wx * view[2] + wy * view[5] + wz * view[8] + view[11]
+      a = fround(
+        fround(fround(wx * view[0]) + fround(wy * view[3])) +
+          fround(fround(wz * view[6]) + view[9])
+      )
+      b = fround(
+        fround(fround(wx * view[1]) + fround(wy * view[4])) +
+          fround(fround(wz * view[7]) + view[10])
+      )
+      c = fround(
+        fround(fround(wx * view[2]) + fround(wy * view[5])) +
+          fround(fround(wz * view[8]) + view[11])
+      )
       T[o + 7] = (c + fogEnd) * fogSlope
 
-      T[o] = a * proj[0] + b * proj[4] + c * proj[8] + proj[12]
-      T[o + 1] = a * proj[1] + b * proj[5] + c * proj[9] + proj[13]
-      T[o + 2] = a * proj[2] + b * proj[6] + c * proj[10] + proj[14]
-      T[o + 3] = a * proj[3] + b * proj[7] + c * proj[11] + proj[15]
+      T[o] =
+        fround(fround(a * proj[0]) + fround(b * proj[4])) +
+        fround(fround(c * proj[8]) + proj[12])
+      T[o + 1] =
+        fround(fround(a * proj[1]) + fround(b * proj[5])) +
+        fround(fround(c * proj[9]) + proj[13])
+      T[o + 2] =
+        fround(fround(a * proj[2]) + fround(b * proj[6])) +
+        fround(fround(c * proj[10]) + proj[14])
+      T[o + 3] =
+        fround(fround(a * proj[3]) + fround(b * proj[7])) +
+        fround(fround(c * proj[11]) + proj[15])
       if (checkGEDepth) {
         geZ = GEScreenZ(
           GEClipComponent(px, py, pz, swt_geMatrix, 2),
@@ -95325,10 +97352,14 @@
         )
         if (
           swt_InDepthRange(geZ, minZ, maxZ) !==
-          swt_InDepthRange((T[o + 2] * zScale) / T[o + 3] + zCenter, minZ, maxZ)
+          swt_InDepthRange(
+            fround(fround(fround(T[o + 2] * zScale) / T[o + 3]) + zCenter),
+            minZ,
+            maxZ
+          )
         ) {
           // Set clip Z so the projection lands on it.
-          T[o + 2] = ((geZ - zCenter) * T[o + 3]) / zScale
+          T[o + 2] = fround(fround(geZ - zCenter) * T[o + 3]) / zScale
         }
       }
       s = s + stride
@@ -95430,10 +97461,10 @@
     var o
     var recip
     for (o = 0; o < end; o = o + TV_WORDS) {
-      recip = 1 / T[o + 3]
-      T[o] = T[o] * sx * recip + cx
-      T[o + 1] = T[o + 1] * sy * recip + cy
-      T[o + 2] = T[o + 2] * sz * recip + cz
+      recip = fround(1 / T[o + 3])
+      T[o] = fround(fround(T[o] * sx) * recip) + cx
+      T[o + 1] = fround(fround(T[o + 1] * sy) * recip) + cy
+      T[o + 2] = fround(fround(T[o + 2] * sz) * recip) + cz
     }
   }
 
@@ -95505,6 +97536,7 @@
           inds[indsOut + out] = tri[0]
           inds[indsOut + out + 1] = tri[1]
           inds[indsOut + out + 2] = tri[2]
+          swt_provoking[(out / 3) | 0] = tri[2]
           out = out + 3
         }
         continue
@@ -95570,6 +97602,8 @@
       inds[indsOut + out] = poly[0]
       inds[indsOut + out + 1] = poly[1]
       inds[indsOut + out + 2] = poly[2]
+      swt_provoking[(out / 3) | 0] = tri[2]
+      swt_provoking[((out / 3) | 0) + 1] = tri[2]
       out = out + (len === 4 ? 6 : 3)
     }
     swt_numVerts = numVerts
@@ -95577,6 +97611,10 @@
       gpuStats.perFrame.numSoftClippedTriangles + clipped
     return out
   }
+  // JS: which vertex gives its color to each triangle that comes out, for de_UnshareFlat.
+  // Those of a triangle that was clipped do not have its last vertex.
+  var swt_provoking = new Uint16Array(0)
+  var swt_hasProvoking = false
   var swt_poly = new Int32Array(4)
   var swt_tri = new Int32Array(3)
   var swt_triIn = new Int32Array(3)
@@ -95721,6 +97759,7 @@
     var c
 
     swt_numVerts = numDecodedVerts
+    swt_hasProvoking = false
     result.indsStart = indsStart + vertexCount
     result.pixelMapped = false
 
@@ -95748,6 +97787,7 @@
           result.setStencil = true
           // The alpha of the bottom right of the first rectangle. Each one could fill
           // its own, but most of the time they use the same.
+          // JS: PPSSPP always takes the vertex 1, also when the indices say another.
           result.stencilValue =
             vertexCount > 1
               ? transformed.S32[inds[indsStart + 1] * TV_WORDS + 8] >>> 24
@@ -95852,6 +97892,10 @@
         // The culling and clipping don't happen in the shader here.
         out = indsStart + vertexCount
         if (gstate_isDepthClipEnabled()) {
+          if (swt_provoking.length < indsSize) {
+            swt_provoking = new Uint16Array(indsSize)
+          }
+          swt_hasProvoking = true
           drawIndexCount = ClipTrianglesAgainstNearPlane(
             T,
             transformed.S32,
@@ -95933,7 +97977,7 @@
       return true
     }
     if (depthClamp) {
-      if (zScale !== 0 && (z - zCenter) / zScale < -1) {
+      if (zScale !== 0 && fround(fround(z - zCenter) / zScale) < -1) {
         return false
       }
       return !(x < 4095.96875 && y < 4095.96875 && x >= 0 && y >= 0)
@@ -100016,6 +102060,8 @@
       return
     }
     textureCache_boundEntry = null
+    // JS: for a texture that PrepareBuildTexture refused, PPSSPP leaves the one that
+    // was there before.
     if (textureCache_nullTexture === null) {
       data = new Uint8Array(4)
       textureCache_nullTexture = glc_CreateTexture()
@@ -100143,6 +102189,8 @@
       // Depth. Just look at the range, but in each mirror (0x04200000 and
       // 0x04600000). Games don't use 0x04400000 as far as I know - it has no
       // swizzle effect so kinda useless.
+      // JS: PPSSPP puts the bits of the mirrors in the wrong half of its key and never
+      // finds one.
       found =
         found + cache.MarkStarting(z_addr | 0x200000, z_endAddr | 0x200000, bits)
       found =
@@ -101615,7 +103663,7 @@
 
   // JS: PPSSPP multiplies by 65535, but it draws with Z / 65536, so that all the
   // values came out one lower. This gives the right one for a Z / 65535 too, which
-  // is what the passes that write the depth leave.
+  // is what the passes that write the depth leave, up to 64639 (one more from there).
   function depalDepth(value) {
     return "clamp(" + value + " * 65536.0 + 0.01, 0.0, 65535.0)"
   }
@@ -101972,6 +104020,7 @@
   }
 
   function textureCache_PrepareBuildTexture(plan, entry) {
+    var videoLevels = 1
     var badMipSizes = false
     var isFakeMipmapChange = false
     var pure3D
@@ -102083,6 +104132,16 @@
       }
     }
 
+    // GL makes the mips of a video texture out of its first level.
+    if (
+      entry.status & TexStatus_VIDEO &&
+      !isFakeMipmapChange &&
+      plan.depth === 1 &&
+      !plan.decodeToClut8
+    ) {
+      videoLevels = plan.levelsToLoad
+    }
+
     // We only support 1 mip level when doing CLUT on GPU for now.
     if (
       isFakeMipmapChange ||
@@ -102103,8 +104162,11 @@
       // all then; here BuildTexture makes those that are missing.
       plan.levelsToCreate = plan.maxPossibleLevels
     }
+    if (glcaps.webgl2 && videoLevels > 1) {
+      plan.levelsToCreate = videoLevels
+    }
 
-    if (plan.levelsToLoad <= 1) {
+    if (plan.levelsToCreate <= 1) {
       entry.status |= TexStatus_NO_MIPS
     } else {
       entry.status &= ~TexStatus_NO_MIPS
@@ -102205,7 +104267,7 @@
       } else if (webgl2) {
         gl.texStorage2D(
           target,
-          plan.levelsToLoad,
+          plan.levelsToCreate,
           texGLInternalFormat[dstFmt],
           plan.w,
           plan.h
@@ -102231,6 +104293,10 @@
       } else {
         gl.texImage2D(target, i, format, w, h, 0, format, type, data)
       }
+    }
+    if (gl && webgl2 && plan.levelsToCreate > plan.levelsToLoad) {
+      gl.generateMipmap(target)
+      return
     }
     for (; gl && plan.depth === 1 && i < plan.levelsToCreate; i++) {
       lastW = w
@@ -104195,12 +106261,13 @@
     }
 
     // packUnorm4x8 and unpackUnorm4x8 are not in GLSL ES 3.00.
+    // JS: it rounds, as the one of desktop GL. That of PPSSPP for ES cuts.
     if (colorWriteMask || replaceLogicOp) {
       s =
         s +
         ("uint packUnorm4x8R(highp vec4 v) {\n" +
           "  highp vec4 f = clamp(v, 0.0, 1.0);\n" +
-          "  uvec4 u = uvec4(255.0 * f);\n" +
+          "  uvec4 u = uvec4(255.0 * f + 0.5);\n" +
           "  return u.x | (u.y << 0x8u) | (u.z << 0x10u) | (u.w << 0x18u);\n" +
           "}\n" +
           "vec4 unpackUnorm4x8R(highp uint x) {\n" +
@@ -108070,6 +110137,7 @@
         // Only pure vertical overlap, like in Juiced 2.
         if (
           g_CompatFlags.AllowLargeFBTextureOffsets &&
+          dst.fb_address >= src.fb_address &&
           (dst.fb_address - src.fb_address) % strideInBytes === 0
         ) {
           // Buffers are aligned.
@@ -108964,6 +111032,7 @@
   }
 
   // The table from a 16-bit format to RGBA8 (Common/Data/Convert/ColorConv.cpp).
+  // JS: PPSSPP leaves the 565 to the GPU, which may round it 1/255 apart.
   function fbm_GetTable(format) {
     var t = fbm_lut[format]
     var i
@@ -112770,13 +114839,25 @@
 
     // Unclear why the top/left is off by a pixel.
     left =
-      gstate_getOffsetX() + Math.max(gstate_getRegionX1(), gstate_getScissorX1()) - 1
+      (gstate_getOffsetX() +
+        Math.max(gstate_getRegionX1(), gstate_getScissorX1()) -
+        1) |
+      0
     top =
-      gstate_getOffsetY() + Math.max(gstate_getRegionY1(), gstate_getScissorY1()) - 1
+      (gstate_getOffsetY() +
+        Math.max(gstate_getRegionY1(), gstate_getScissorY1()) -
+        1) |
+      0
     right =
-      gstate_getOffsetX() + Math.min(gstate_getRegionX2(), gstate_getScissorX2()) + 1
+      (gstate_getOffsetX() +
+        Math.min(gstate_getRegionX2(), gstate_getScissorX2()) +
+        1) |
+      0
     bottom =
-      gstate_getOffsetY() + Math.min(gstate_getRegionY2(), gstate_getScissorY2()) + 1
+      (gstate_getOffsetY() +
+        Math.min(gstate_getRegionY2(), gstate_getScissorY2()) +
+        1) |
+      0
 
     // This is strange, it seems if the draw box is at all outside the 4096x4096
     // coordinate space, all checks pass. It seems very odd that the hardware would
@@ -113263,6 +115344,8 @@
   var de_maxY = 0
   var de_maxZ = 0
 
+  // JS: vertices that are not aligned to their components are read rounded down, here
+  // and in the vertex decoder. PPSSPP reads them where they are.
   function de_ScanThrough(rects, vdata, idata, vertexCount, dec, vertType) {
     var pos = vertType & GE_VTYPE_POS_MASK
     var stride = dec.VertexSize()
@@ -114586,6 +116669,8 @@
     var useHWTransform = drawEngine_CanUseHardwareTransform(prim)
     var changed
     var vshader
+    // JS: this way a skinned triangle that goes out of the range of Z is dropped whole,
+    // and not only the part outside.
     if (useHWTransform && !glcaps.webgl2 && de_NeedsProvokingVertex()) {
       // JS: there are no flat varyings in WebGL 1, see de_UnshareFlat.
       useHWTransform = false
@@ -114887,8 +116972,9 @@
   }
 
   // JS: for flat shading without flat varyings (WebGL 1), triangles that share no
-  // vertices, with the colors of the last one in all three. They're drawn without
-  // indices, so there can be more than 65536 of them.
+  // vertices, with the colors of the last one in all three. The pieces of a triangle
+  // that was clipped take those of its last vertex. They're drawn without indices, so
+  // there can be more than 65536 of them.
   var de_flatVerts = null
 
   function de_UnshareFlat(result) {
@@ -114907,7 +116993,8 @@
     }
     D = de_flatVerts.S32
     for (i = 0; i + 2 < count; i = i + 3) {
-      c = de_decIndex[start + i + 2] * 10
+      c = swt_hasProvoking ? swt_provoking[i / 3] : de_decIndex[start + i + 2]
+      c = c * 10
       for (j = 0; j < 3; j++) {
         s = de_decIndex[start + i + j] * 10
         for (k = 0; k < 8; k++) {
@@ -114926,6 +117013,7 @@
     var alphaMask = gstate_isClearModeAlphaMask()
     var depthMask = gstate_isClearModeDepthMask()
     var target = 0
+    var writeMask
     if (colorMask || alphaMask) {
       target |= 0x4000
       // Without this, we will clear RGB when clearing stencil, which breaks games.
@@ -114939,7 +117027,8 @@
     }
     if (alphaMask) {
       target |= 0x0400
-      glc_SetStencil(true, 0x0207, 0xff, 0xff, 0xff, 0x1e01, 0x1e01, 0x1e01)
+      writeMask = drawEngine_stencilState.writeMask
+      glc_SetStencil(true, 0x0207, 0xff, 0xff, writeMask, 0x1e01, 0x1e01, 0x1e01)
       gl.clearStencil(clearColor >>> 24)
     }
     if (depthMask) {
@@ -116847,6 +118936,8 @@
 
         if (drawEngine_pipelineState.FramebufferRead()) {
           recheck |= sm_ApplyFramebufferRead(blendState)
+          // Its copy leaves another viewport and scissor.
+          dirty = gstate_c.dirty
         } else if (drawEngine_fboTexBound) {
           glc_BindTexture(1, null)
           drawEngine_fboTexBound = false
@@ -117636,6 +119727,12 @@
         // Image is taller than frame. Center horizontally.
         outW = (frameH * origW) / origH
       }
+      // bDisplayCropTo16x9: 272 lines do not fill a screen of 16:9, so one is cut
+      // at the top and another at the bottom.
+      if (Math.abs(frameW / frameH - 16 / 9) < 0.0001) {
+        outW = (outW * 272) / 270
+        outH = (outH * 272) / 270
+      }
     }
     rc.x = Math.floor((frameW - outW) * 0.5)
     rc.y = Math.floor((frameH - outH) * 0.5)
@@ -117923,13 +120020,8 @@
   // FramebufferManagerCommon.cpp -----------------------------------------------
 
   function fbm_IsValidDisplayRange(addr, stride, format) {
-    if (stride <= 0) {
-      return false
-    }
-    return Memory_IsValidRange(
-      addr,
-      ((272 - 1) * stride + 480) * BufferFormatBytesPerPixel(format)
-    )
+    var size = ((272 - 1) * stride + 480) * BufferFormatBytesPerPixel(format)
+    return stride > 0 && size <= 0xffffffff && Memory_IsValidRange(addr, size)
   }
 
   // Shows what the CPU left in the memory: a picture, or a frame of a video.
@@ -118699,6 +120791,7 @@
   }
 
   // sceParseHttp.cpp
+  // JS: PPSSPP gives an offset in its own copy of the text as the address.
   function sceParseHttpResponseHeader(
     headerAddr,
     headerLength,
@@ -120375,6 +122468,7 @@
   // timeoutUs is below 0 to wait for ever. Returns whether the thread waits.
   function StartInetWait(sets, timeoutUs) {
     var threadID = __KernelGetCurThread()
+    var wait
     if (
       timeoutUs === 0 ||
       timeoutUs === 1 ||
@@ -120383,25 +122477,29 @@
     ) {
       return false
     }
-    g_inetWaits[threadID] = sets
+    wait = { sets: sets, deadline: -1 }
+    g_inetWaits[threadID] = wait
     if (timeoutUs > 0) {
       timeoutUs = Math.max(timeoutUs + INET_TIMEOUT_LATE_US, INET_TIMEOUT_MIN_US)
-      CoreTiming_ScheduleEvent(usToCycles(timeoutUs), eventInetWaitPoll, threadID)
+      timeoutUs = usToCycles(timeoutUs)
+      wait.deadline = CoreTiming_GetTicks() + timeoutUs
+      CoreTiming_ScheduleEvent(timeoutUs, eventInetWaitPoll, threadID)
     }
     __KernelWaitCurThread(WAITTYPE_NET, INET_WAIT_ID, 0, 0, false, "inet wait")
     return true
   }
 
   function __NetInetWaitPoll(threadID, _cyclesLate) {
-    var sets = g_inetWaits[threadID]
-    if (!sets) {
+    var wait = g_inetWaits[threadID]
+    // The event may be of a wait that something else ended, before this one.
+    if (!wait || wait.deadline < 0 || CoreTiming_GetTicks() < wait.deadline) {
       return
     }
     delete g_inetWaits[threadID]
     if (__KernelGetWaitID(threadID, WAITTYPE_NET) !== INET_WAIT_ID) {
       return
     }
-    __KernelResumeThreadFromWait(threadID, InetWouldBlockResult(sets))
+    __KernelResumeThreadFromWait(threadID, InetWouldBlockResult(wait.sets))
     __KernelReSchedule("inet wait done")
   }
 
@@ -120420,6 +122518,7 @@
     var sets = [readfdsPtr, writefdsPtr, exceptfdsPtr]
     var sockets = 0
     var waitUs = -1
+    var bad = false
     var bits
     var fd
     var i
@@ -120452,13 +122551,14 @@
       }
       if (bits & (1 << (fd & 7))) {
         sockets = sockets + 1
-        if (fd >= MIN_VALID_INET_SOCKET) {
-          // Fails, leaving the sets alone (pspautotests net/inet/polledge).
-          SetInetErrno(ERROR_INET_EBADF)
-          hleEatMicro(InetPollUs(sockets, true))
-          return -1
-        }
+        bad = bad || fd >= MIN_VALID_INET_SOCKET
       }
+    }
+    if (bad) {
+      // Fails, leaving the sets alone (pspautotests net/inet/polledge).
+      SetInetErrno(ERROR_INET_EBADF)
+      hleEatMicro(InetPollUs(sockets, true))
+      return -1
     }
     // Nothing to check: a select() used as a sleep.
     if (StartInetWait(sets, waitUs)) {
@@ -121623,7 +123723,10 @@
     )
   }
 
-  function sceNetAdhocPollSocket(socketStructAddr, count, _timeout, _nonblock) {
+  function sceNetAdhocPollSocket(socketStructAddr, count, _timeout, nonblock) {
+    if (nonblock & ~1) {
+      return SCE_NET_ADHOC_ERROR_INVALID_ARG
+    }
     if (!netAdhocInited) {
       return SCE_NET_ADHOC_ERROR_NOT_INITIALIZED
     }
@@ -124286,12 +126389,14 @@
     return (hi << 8) | this.get_char()
   }
 
-  // In a scan: a marker stays where it is, and gives ones from there on.
+  // In a scan: a marker stays where it is, and gives ones from there on. After the
+  // end of the data it gives what get_char does.
   JpgdDecoder.prototype.fill = function () {
     var c
     while (this.bitCount <= 16) {
-      c = 0xff
-      if (this.pos < this.size) {
+      if (this.pos >= this.size) {
+        c = this.get_char()
+      } else {
         c = this.data[this.pos]
         if (c !== 0xff) {
           this.pos = this.pos + 1
@@ -124335,7 +126440,7 @@
       }
     }
     // A code that is not in the table is symbol 0.
-    this.bitCount -= 16
+    this.bitCount -= h.unknown[code >> 8] || (this.progressive ? h.size0 : 0)
     return 0
   }
 
@@ -124349,6 +126454,7 @@
     var num
     var val
     var count
+    var seen
     var i
     while (left > 0) {
       index = this.get_char()
@@ -124362,8 +126468,13 @@
         jpgd_stop("bad DHT counts")
       }
       val = new Uint8Array(256)
+      seen = new Uint8Array(256)
       for (i = 0; i < count; i++) {
         val[i] = this.get_char()
+        if (seen[val[i]]) {
+          jpgd_stop("bad DHT counts")
+        }
+        seen[val[i]] = 1
       }
       left -= 1 + 16 + count
       index = (index & 0x0f) + ((index & 0x10) >> 4) * 4
@@ -124375,7 +126486,11 @@
   }
 
   // look: for the first 9 bits of a code, (its length << 8) | symbol, or 0.
+  // unknown: by its first 8 bits, how many bits a code that is not in the table takes.
+  // size0: the length of the code of the symbol 0.
   function jpgd_make_huff_table(num, val) {
+    var unknown = new Uint8Array(256)
+    var size0 = 0
     var look = new Uint16Array(512)
     var maxCode = new Int32Array(17)
     var delta = new Int32Array(17)
@@ -124387,6 +126502,12 @@
     for (len = 1; len <= 16; len++) {
       delta[len] = p - code
       for (i = 0; i < num[len]; i++) {
+        if (val[p] === 0) {
+          size0 = len
+        }
+        if (len > 8) {
+          unknown[code >> (len - 8)] = len
+        }
         if (len <= 9) {
           for (j = 0; j < 1 << (9 - len); j++) {
             look[((code << (9 - len)) + j) & 511] = (len << 8) | val[p]
@@ -124398,7 +126519,14 @@
       maxCode[len] = num[len] ? code - 1 : -1
       code <<= 1
     }
-    return { look: look, maxCode: maxCode, delta: delta, val: val }
+    return {
+      look: look,
+      maxCode: maxCode,
+      delta: delta,
+      val: val,
+      unknown: unknown,
+      size0: size0,
+    }
   }
 
   JpgdDecoder.prototype.read_dqt_marker = function () {
@@ -124831,8 +126959,9 @@
     var seen = 0
     this.init_frame()
     for (;;) {
-      // After the last scan of a baseline image an error does not matter.
+      // After the last scan of a baseline image only a broken marker matters.
       if (!this.progressive && seen >= this.comps.length) {
+        this.process_markers()
         break
       }
       marker = this.process_markers()
@@ -126174,7 +128303,7 @@
   // The keys of a category: those of the dump, with the settings and what the
   // game wrote. null if there is none (or it is not a category).
   function LookupCategory(path) {
-    var parts = path.replace(/^\//, "").split("/")
+    var parts = path.replace(/^\/|\/$/g, "").split("/")
     var cur = reg_root
     var curPath = ""
     var keyvals
@@ -126190,6 +128319,10 @@
         if (cur[k][2]) {
           value = g_Config[cur[k][2]]
           value = typeof value === "boolean" ? (value ? 1 : 0) : value
+          if (typeof value === "string") {
+            // The strings of the registry have a character for each byte.
+            value = String.fromCharCode.apply(null, utf8Encode(value))
+          }
         }
         keyvals.push([cur[k][0], value, cur[k][2]])
       }
@@ -126490,6 +128623,7 @@
     if (setting) {
       if (type === REG_STR) {
         value = value.split("\0")[0]
+        value = utf8Decode(Memory_GetBytes(bufAddr, size), 0, value.length)
       }
       g_Config[setting] =
         typeof g_Config[setting] === "boolean" ? value !== 0 : value
@@ -127578,6 +129712,8 @@
   // and joysticks is left out. The analog stick below is that of the PSP.
   //
   // [option, bit of sceCtrl (0: the analog stick), default key, x, y]
+  // analogLimiter is VIRTKEY_ANALOG_LIGHTLY: while it is held, the stick only
+  // goes part of the way (to walk and not run).
   var input_options = [
     ["up", 0x0010, "ArrowUp"],
     ["down", 0x0040, "ArrowDown"],
@@ -127595,7 +129731,10 @@
     ["analogDown", 0, "KeyK", 0, -1],
     ["analogLeft", 0, "KeyJ", -1, 0],
     ["analogRight", 0, "KeyL", 1, 0],
+    ["analogLimiter", 0, "ShiftRight", 0, 0],
   ]
+  var INPUT_LIMITER = 16 // its place in the list
+  var ANALOG_LIMITER_DEADZONE = 0.6 // fAnalogLimiterDeadzone
 
   var input_bindings = {} // code: [indexes of input_options]
   var input_held = {} // code: true
@@ -127631,9 +129770,20 @@
     )
   }
 
+  // Whether Control or Meta (Command) is held, and is not a key of the game: then the
+  // key is for the browser.
+  function input_isShortcut(event) {
+    return (
+      (event.ctrlKey &&
+        !input_bindings["ControlLeft"] &&
+        !input_bindings["ControlRight"]) ||
+      (event.metaKey && !input_bindings["MetaLeft"] && !input_bindings["MetaRight"])
+    )
+  }
+
   function input_onKeyDown(event) {
     WebAudio_Resume()
-    if (event.ctrlKey || event.metaKey || input_isTyping(event)) {
+    if (input_isShortcut(event) || input_isTyping(event)) {
       return
     }
     // The on-screen keyboard of the PSP also takes this one.
@@ -127658,6 +129808,10 @@
       delete input_held[event.code]
       Input_Update()
     }
+    // A Mac gives no keyup for what is released while Command is held.
+    if (event.key === "Meta") {
+      Input_ReleaseAll()
+    }
   }
 
   // Nothing is held: the window lost the focus, and the keyup will not come.
@@ -127671,6 +129825,7 @@
     var buttons = 0
     var x = 0
     var y = 0
+    var lightly = false
     var code
     var list
     var o
@@ -127684,12 +129839,17 @@
           buttons |= o[1]
           x = x + (o[3] || 0)
           y = y + (o[4] || 0)
+          lightly = lightly || list[i] === INPUT_LIMITER
         }
       }
     }
 
     x = Math.max(-1, Math.min(1, x))
     y = Math.max(-1, Math.min(1, y))
+    if (lightly) {
+      x = x * ANALOG_LIMITER_DEADZONE
+      y = y * ANALOG_LIMITER_DEADZONE
+    }
     if (buttons !== input_buttons) {
       __CtrlUpdateButtons(buttons & ~input_buttons, input_buttons & ~buttons)
       input_buttons = buttons

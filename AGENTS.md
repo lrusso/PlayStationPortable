@@ -18,7 +18,7 @@ A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript:
 2. Style: two spaces, no semicolons, double quotes, `var` at the top of the function, `===`, braces always. The user's Prettier and ESLint (`tools/prettier.js`, `tools/eslint.js`) must find nothing: `x = x + 1` instead of `x++` (allowed alone in the update of a `for`), `x = x + y` instead of `x += y`, one variable per `var`, no name that hides another one, `_` before an argument that is not used, `err` for an unused `catch`. What PPSSPP has and nothing uses stays, with `// eslint-disable-next-line no-unused-vars`.
 3. Each section starts with a comment that names the C++ files it comes from. Keep the function names and the order of the C++ code. Short comments, only where the code needs them.
 4. **Performance matters**: this runs 60 frames per second. In hot code (CPU, vertices, textures, audio) allocate nothing, use typed arrays and `| 0`, no closures, no `arguments`, no `try` inside loops.
-5. Leave out: the interface, debugger, save states (`DoState`), reporting, replacements and cheats, texture packs, post-processing, VR, real network, PSX (POPS), plugins, VSH, gamepads and joysticks (the user wants the keyboard only; the analog stick of the PSP itself stays, moved with keys).
+5. Leave out: the interface, debugger, save states (`DoState`), reporting, replacements and cheats, texture packs, post-processing, VR, the software renderer and the depth raster on the CPU (compatibility flags `ForceSoftwareRenderer` and `SoftwareRasterDepth`), real network, PSX (POPS), plugins, VSH, gamepads and joysticks (the user wants the keyboard only; the analog stick of the PSP itself stays, moved with keys).
 6. No stubs that pretend: a system function that is not done is `null` in the table (the emulator reports it), or does exactly what PPSSPP's own stub does.
 
 ## How the C++ is translated
@@ -35,7 +35,7 @@ A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript:
 | pointers, `PSPPointer<T>`                     | an address (Number); structs of the PSP are read and written by offset      |
 | `u32`                                         | an int32 (`\| 0`) or its unsigned value: compare with `>>> 0` on both sides |
 | `u64`, `s64`                                  | a Number (exact to 2^53)                                                    |
-| `std::string`, `const char *`                 | a string                                                                    |
+| `std::string`, `const char *`                 | a string, from `utf8Decode` (a byte that is not UTF-8 is 0xdc00 + byte)     |
 | `u32 &error` outputs                          | `Get` returns null; the caller returns the error of the type                |
 | templates over a type (`Get<PSPThread>(uid)`) | `kernelObjects.Get(uid, SCE_KERNEL_TMID_Thread)`                            |
 | enums and constants                           | `var` with the same name, defined by the section that owns the header       |
@@ -79,9 +79,25 @@ All the GL state goes through `glc_*`, which skip what is already set: `glc_UseP
 
 ### Video
 
-The game videos (PSMF: H.264 Main and ATRAC3+) need no H.264 decoder of ours: checked with `Dragon Ball Z - Shin Budokai.iso`, Chrome decodes its 480x272 video a frame at a time through WebCodecs, in 0.4 ms, also from `file://`. `videodecoder.js` uses `window["VideoDecoder"]` when there is one, and otherwise an MP4 made in memory for a `<video>`. ATRAC3 and ATRAC3+ do need a decoder: that of `ext/at3_standalone`.
+The game videos (PSMF: H.264 Main and ATRAC3+) need no H.264 decoder of ours: checked with `Dragon Ball Z - Shin Budokai.iso`, Chrome decodes its 480x272 video a frame at a time through WebCodecs, in 0.4 ms, also from `file://`. `videodecoder.js` uses `window["VideoDecoder"]` when there is one, and otherwise an MP4 made in memory for a `<video>`. A game with `mpeg.prx` on its disc runs it, as in PPSSPP, and it calls our `sceVideocodec`; for the others `sceMpeg` is ours. The sound does need decoders: that of `ext/at3_standalone` for ATRAC3 and ATRAC3+, and those of `mp3.js` and `aac.js` (AAC-LC only).
+
+## What is easy to get wrong
+
+Twenty reviewers compared the port with PPSSPP, part by part, in December 2026. Most of what they found was one of these:
+
+- **State read once.** The C++ asks `gstate_c.IsDirty(...)` every time. A copy (`var dirty = gstate_c.dirty`) is old after a call that can draw or bind something: read it again there.
+- **Order of `Flush()` and `Dirty()`.** What is queued is drawn first, and only then is the state made dirty: the other way round the old batch uses up the flag.
+- **Doubles.** A result that is compared with a limit (depth, screen, clipping) needs `fround` at every step of the C++, not only at the end.
+- **Text.** The PSP has bytes. Look for a byte in `utf8Encode(name)` and not in the characters, and cut lengths in bytes: names in Shift-JIS have to survive a round trip.
+- **Addresses.** Check the whole range before a copy (`Memory_IsValidRange`), and add the offset before folding the mirrors of the VRAM. In the C++ an unsigned subtraction or division of addresses never gives less than 0.
+- **Objects used again.** A player, decoder or parser that opens a second time must start with what the C++ resets, and keep what it keeps.
+- **A new option** goes in `embed.js` (a key, in `input.js`), in `PlayStationPortable.htm` and in the table of `README.md`, with the minified file made at the same time: the page stops at an option that the file does not know.
+
+Where PPSSPP does something by accident and the port is nearer to a real PSP, the port stays as it is, with a `// JS:` comment.
 
 ## Tools
+
+After a change: `prettier fix`, `eslint`, `minify.js`, `check.js --load` (it reads the minified file too), `runtests.js`, and a game in `browser.js`, with `--webgl1` too if it touches the graphics.
 
 - `node tools/minify.js`: makes `PlayStationPortable.min.js` with Terser (through `npx`).
 - `tools/source.js`: what the tools share: it reads `PlayStationPortable.js` (with a hook at its end for the tests, which the file does not have) and tells the section of a line.
@@ -89,9 +105,11 @@ The game videos (PSMF: H.264 Main and ATRAC3+) need no H.264 decoder of ours: ch
 - `node tools/eslint`, from the project folder.
 - `node tools/check.js [--file section] [--load]`: the ES5 checker: syntax and library of ES5 (also of the minified file and of the script of the page), repeated and missing names, variables used too early, storage. `--load` runs the file with the library of ES5 only (`tools/es5only.js`). A later part of the library that is used only when the browser has it must be in its list `OPTIONAL`. It needs acorn (`npm install` in `tools/`); take `tools/node_modules` away before `node tools/prettier fix`, which would format it.
 - `node tools/headless.js`: runs a program or game in Node (see its header). With `--es5` (`runtests.js` and `browser.js` have it too) the emulator only has the library of ES5, and the code that the JIT and the vertex decoder make is checked.
-- `node tools/runtests.js [NAME]... [--core interpreter]`: the programs of pspautotests that PPSSPP passes, by area. It needs their `.prx` files (`--tests DIR`: the submodule of `../ppsspp` is empty until it is fetched). Without a screen, those of `gpu/` that read pixels fail.
+- `node tools/runtests.js [NAME]... [--core interpreter]`: the programs of pspautotests that PPSSPP passes, by area. It needs their `.prx` files (`--tests DIR`: the submodule of `../ppsspp` is empty until it is fetched). It gives 454 of 544, and the same failures with `--core interpreter` and with `--es5`: 56 of `gpu/` (most need a screen), 33 of `net/` (there is no network) and `video/mpeg/cscmirror`.
 - `node tools/makecompat.js [--check]`: writes the tables of compatibility flags of `core.js` from `compat.ini`, with the flags that the code reads. Run it when a section starts to read another one.
 - `node tools/makefonts.js`: writes the table of `flash0fonts.js`.
 - `node tools/browser.js`: runs a game in headless Chrome, always muted (see its header). **Any Chrome started for a test must have `--mute-audio`**: the user asked for it.
+
+To compare with PPSSPP itself, build its `PPSSPPHeadless` from a copy outside of `../ppsspp`, and run the same `.prx` in both: the text must be the same, also where both differ from the `.expected` file. Always give it `--memstick=DIR`, or it writes in the user's `~/.config/ppsspp`. For pictures, `--graphics=gles --screenshot-save=FILE`. In WebGL 2 a depth just on a limit may come out in another way because of the driver: look at it again without the extensions before calling it an error.
 
 What was tried and left out, and every intended difference with PPSSPP, goes in a `// JS:` comment.

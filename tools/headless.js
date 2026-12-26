@@ -277,4 +277,7 @@ if (opts.es5) {
   })
 }
 /* eslint-enable no-console */
-process.exit(failed || notES5.length ? 1 : 0)
+// A pipe takes the output in parts: not before the last one.
+process.stdout.write("", function () {
+  process.exit(failed || notES5.length ? 1 : 0)
+})

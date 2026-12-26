@@ -5,7 +5,7 @@ PSPSDK. These sections of them have other licenses:
 
 - kirk.js and amctrl.js (libkirk) and pgf.js (after JPCSP): GNU General
   Public License, version 3 or later: see LICENSE-GPL3.TXT.
-- at3.js, at3plus.js and mp3.js (FFmpeg): GNU Lesser General Public
+- at3.js, at3plus.js, mp3.js and aac.js (FFmpeg): GNU Lesser General Public
   License, version 2.1 or later: see LICENSE-LGPL21.TXT.
 - The two below.
 
