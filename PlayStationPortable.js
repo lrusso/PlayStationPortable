@@ -945,6 +945,8 @@
   var HEAP32 = null
   var HEAPU32 = null
   var HEAPF32 = null
+  // Nobody has written in the memory since Memory_Init: it is all zeros.
+  var memory_isNew = false
   var memory_f32 = new Float32Array(1)
   var memory_i32 = new Int32Array(memory_f32.buffer)
 
@@ -959,6 +961,7 @@
     HEAP32 = new Int32Array(HEAP)
     HEAPU32 = new Uint32Array(HEAP)
     HEAPF32 = new Float32Array(HEAP)
+    memory_isNew = true
   }
 
   function Memory_IsRAMAddress(a) {
@@ -1300,18 +1303,33 @@
 
   // Writes s and its 0 in a field of size bytes, cut to fit, the rest zeroed.
   function Memory_WriteString(a, s, size) {
-    var bytes = utf8Encode(s)
+    var bytes = null
     var o = Memory_Offset(a)
-    var n = size === undefined ? bytes.length + 1 : size
+    var length = s.length
+    var n
     var i
+    // Nearly all are ASCII, and need no copy.
+    for (i = 0; i < length; i++) {
+      if (s.charCodeAt(i) > 0x7f) {
+        bytes = utf8Encode(s)
+        length = bytes.length
+        break
+      }
+    }
+    n = size === undefined ? length + 1 : size
     for (i = 0; i < n; i++) {
-      HEAPU8[o + i] = i < bytes.length && i < n - 1 ? bytes[i] : 0
+      if (i >= length || i >= n - 1) {
+        HEAPU8[o + i] = 0
+      } else {
+        HEAPU8[o + i] = bytes ? bytes[i] : s.charCodeAt(i)
+      }
     }
   }
 
   function Memory_DoState(p) {
     var s
     var size
+    kernelmemory_userIsZero = false
     s = p.Section("Memory", 3, 1)
     if (!s) {
       return
@@ -1990,11 +2008,14 @@
   var downcount = new Int32Array(1)
 
   var ct_slicelength = INITIAL_SLICE_LENGTH
-  var ct_globalTimer = 0
-  var ct_idledCycles = 0
+  // In typed arrays too: in a plain variable, each new value of a number this large
+  // is an object for the garbage collector.
+  var ct_globalTimer = new Float64Array(1)
+  var ct_idledCycles = new Float64Array(1)
   var ct_lastGlobalTimeTicks = 0
   var ct_lastGlobalTimeUs = 0
   var ct_first = null
+  var ct_free = null // events that are over, to be used again
   var ct_types = [] // { name, callback }
   var ct_depth = 0
 
@@ -2024,11 +2045,12 @@
     CPU_HZ = 222000000
     downcount[0] = INITIAL_SLICE_LENGTH
     ct_slicelength = INITIAL_SLICE_LENGTH
-    ct_globalTimer = 0
-    ct_idledCycles = 0
+    ct_globalTimer[0] = 0
+    ct_idledCycles[0] = 0
     ct_lastGlobalTimeTicks = 0
     ct_lastGlobalTimeUs = 0
     ct_first = null
+    ct_free = null
     ct_types = []
     ct_depth = 0
   }
@@ -2047,12 +2069,12 @@
   }
 
   function CoreTiming_GetTicks() {
-    return ct_globalTimer + ct_slicelength - downcount[0]
+    return ct_globalTimer[0] + ct_slicelength - downcount[0]
   }
 
   // eslint-disable-next-line no-unused-vars
   function CoreTiming_GetIdleTicks() {
-    return ct_idledCycles
+    return ct_idledCycles[0]
   }
 
   function CoreTiming_GetGlobalTimeUs() {
@@ -2098,16 +2120,28 @@
     return ct_types.length - 1
   }
 
-  function CoreTiming_ScheduleEvent(cyclesIntoFuture, type, userdata) {
-    var ne = {
-      time: CoreTiming_GetTicks() + cyclesIntoFuture,
-      type: type,
-      userdata: userdata === undefined ? 0 : userdata,
-      next: null,
+  function ct_getNewEvent() {
+    var ev = ct_free
+    if (!ev) {
+      return { time: 0, type: 0, userdata: 0, next: null }
     }
+    ct_free = ev.next
+    return ev
+  }
+
+  function ct_freeEvent(ev) {
+    ev.next = ct_free
+    ct_free = ev
+  }
+
+  function CoreTiming_ScheduleEvent(cyclesIntoFuture, type, userdata) {
+    var ne = ct_getNewEvent()
     var prev = null
     var cur = ct_first
     var diff
+    ne.time = CoreTiming_GetTicks() + cyclesIntoFuture
+    ne.type = type
+    ne.userdata = userdata === undefined ? 0 : userdata
     while (cur && ne.time >= cur.time) {
       prev = cur
       cur = cur.next
@@ -2131,18 +2165,21 @@
     var result = 0
     var prev = null
     var cur = ct_first
+    var next
     while (cur) {
+      next = cur.next
       if (cur.type === type && cur.userdata === userdata) {
         result = cur.time - CoreTiming_GetTicks()
         if (prev) {
-          prev.next = cur.next
+          prev.next = next
         } else {
-          ct_first = cur.next
+          ct_first = next
         }
+        ct_freeEvent(cur)
       } else {
         prev = cur
       }
-      cur = cur.next
+      cur = next
     }
     return result
   }
@@ -2150,17 +2187,20 @@
   function CoreTiming_RemoveEvent(type) {
     var prev = null
     var cur = ct_first
+    var next
     while (cur) {
+      next = cur.next
       if (cur.type === type) {
         if (prev) {
-          prev.next = cur.next
+          prev.next = next
         } else {
-          ct_first = cur.next
+          ct_first = next
         }
+        ct_freeEvent(cur)
       } else {
         prev = cur
       }
-      cur = cur.next
+      cur = next
     }
   }
 
@@ -2177,6 +2217,9 @@
 
   function ct_processEvents() {
     var evt
+    var type
+    var userdata
+    var late
     if (ct_depth >= 8) {
       return
     }
@@ -2184,16 +2227,20 @@
     while (ct_first && ct_first.time <= CoreTiming_GetTicks()) {
       evt = ct_first
       ct_first = evt.next
+      type = evt.type
+      userdata = evt.userdata
+      late = CoreTiming_GetTicks() - evt.time
+      ct_freeEvent(evt)
       // A type that is not there comes from a damaged state.
-      if (evt.type >= 0 && evt.type < ct_types.length) {
-        ct_types[evt.type].callback(evt.userdata, CoreTiming_GetTicks() - evt.time)
+      if (type >= 0 && type < ct_types.length) {
+        ct_types[type].callback(userdata, late)
       }
     }
     ct_depth = ct_depth - 1
   }
 
   function CoreTiming_ForceCheck() {
-    ct_globalTimer = ct_globalTimer + (ct_slicelength - downcount[0])
+    ct_globalTimer[0] = ct_globalTimer[0] + (ct_slicelength - downcount[0])
     downcount[0] = -1
     ct_slicelength = -1
   }
@@ -2201,7 +2248,7 @@
   function CoreTiming_Advance() {
     var target
     var diff
-    ct_globalTimer = ct_globalTimer + (ct_slicelength - downcount[0])
+    ct_globalTimer[0] = ct_globalTimer[0] + (ct_slicelength - downcount[0])
     downcount[0] = ct_slicelength
     ct_processEvents()
     if (!ct_first) {
@@ -2211,7 +2258,7 @@
       }
       return
     }
-    target = Math.min(ct_first.time - ct_globalTimer, MAX_SLICE_LENGTH)
+    target = Math.min(ct_first.time - ct_globalTimer[0], MAX_SLICE_LENGTH)
     diff = target - ct_slicelength
     ct_slicelength = ct_slicelength + diff
     downcount[0] = downcount[0] + diff
@@ -2226,7 +2273,7 @@
     }
     if (ct_first && down > 0) {
       executed = ct_slicelength - downcount[0]
-      next = ct_first.time - ct_globalTimer
+      next = ct_first.time - ct_globalTimer[0]
       if (next < executed + down) {
         down = next - executed
       }
@@ -2234,7 +2281,7 @@
     if (down < 0) {
       down = 0
     }
-    ct_idledCycles = ct_idledCycles + down
+    ct_idledCycles[0] = ct_idledCycles[0] + down
     downcount[0] -= down
     if (downcount[0] === 0) {
       downcount[0] = -1
@@ -2345,8 +2392,8 @@
       return
     }
     ct_slicelength = Do_s32(p, ct_slicelength)
-    ct_globalTimer = Do_s64(p, ct_globalTimer)
-    ct_idledCycles = Do_s64(p, ct_idledCycles)
+    ct_globalTimer[0] = Do_s64(p, ct_globalTimer[0])
+    ct_idledCycles[0] = Do_s64(p, ct_idledCycles[0])
     if (s >= 2) {
       ct_lastGlobalTimeTicks = Do_s64(p, ct_lastGlobalTimeTicks)
       ct_lastGlobalTimeUs = Do_s64(p, ct_lastGlobalTimeUs)
@@ -2556,6 +2603,7 @@
   var hle_currentFunc = null
   var hle_splitEatCycles = 0
   var hle_unimplemented = {} // name: calls, for the tools
+  var hle_placesOf = {} // argument types: what hle_argPlaces made of them
 
   function RegisterHLEModule(name, table) {
     var funcs = []
@@ -2589,13 +2637,18 @@
 
   // Where each argument comes from: general registers a0..t3, then the stack.
   // 64-bit pairs start at an even register. Floats have their own registers.
+  // The functions with the same types share the lists.
   function hle_argPlaces(types) {
+    var places = hle_placesOf[types]
     var kinds = []
     var regs = []
     var r = 0
     var f = 0
     var i
     var kind
+    if (places) {
+      return places
+    }
     for (i = 0; i < types.length; i++) {
       kind = "ixpsfXI".indexOf(types.charAt(i))
       kinds.push(kind === 2 ? 1 : kind)
@@ -2610,7 +2663,9 @@
         r = r + (kind > 4 ? 2 : 1)
       }
     }
-    return { kinds: kinds, regs: regs }
+    places = { kinds: kinds, regs: regs }
+    hle_placesOf[types] = places
+    return places
   }
 
   // eslint-disable-next-line no-unused-vars
@@ -3072,8 +3127,6 @@
   function hle_callFunc(info) {
     var k = info.kinds
     var r = info.regs
-    var args
-    var i
     switch (k.length) {
       case 0:
         return info.func()
@@ -3093,6 +3146,42 @@
           hle_arg(k[1], r[1]),
           hle_arg(k[2], r[2]),
           hle_arg(k[3], r[3])
+        )
+    }
+    return hle_callLongFunc(info, k, r)
+  }
+
+  // For five arguments (sceKernelWaitEventFlag) or more.
+  function hle_callLongFunc(info, k, r) {
+    var args
+    var i
+    switch (k.length) {
+      case 5:
+        return info.func(
+          hle_arg(k[0], r[0]),
+          hle_arg(k[1], r[1]),
+          hle_arg(k[2], r[2]),
+          hle_arg(k[3], r[3]),
+          hle_arg(k[4], r[4])
+        )
+      case 6:
+        return info.func(
+          hle_arg(k[0], r[0]),
+          hle_arg(k[1], r[1]),
+          hle_arg(k[2], r[2]),
+          hle_arg(k[3], r[3]),
+          hle_arg(k[4], r[4]),
+          hle_arg(k[5], r[5])
+        )
+      case 7:
+        return info.func(
+          hle_arg(k[0], r[0]),
+          hle_arg(k[1], r[1]),
+          hle_arg(k[2], r[2]),
+          hle_arg(k[3], r[3]),
+          hle_arg(k[4], r[4]),
+          hle_arg(k[5], r[5]),
+          hle_arg(k[6], r[6])
         )
     }
     args = []
@@ -7619,18 +7708,77 @@
     ReadMatrix(r, n, reg)
   }
 
-  // vfpu_dot of four lanes of s from i and of t from j.
-  function vfpu_dotAt(s, i, t, j) {
-    return vfpu_dot_bits(
-      s[i],
-      s[i + 1],
-      s[i + 2],
-      s[i + 3],
-      t[j],
-      t[j + 1],
-      t[j + 2],
-      t[j + 3]
-    )
+  // vfpu_dot of four lanes of vi_s from i and of vi_t from j, to vi_d[d].
+  // JS: this is vfpu_dot_bits, written again since its eight integers, and the
+  // result, are put in boxes for a call when they are not small.
+  function vfpu_dotAt(d, i, j) {
+    var x0 = vi_s[i]
+    var x1 = vi_s[i + 1]
+    var x2 = vi_s[i + 2]
+    var x3 = vi_s[i + 3]
+    var y0 = vi_t[j]
+    var y1 = vi_t[j + 1]
+    var y2 = vi_t[j + 2]
+    var y3 = vi_t[j + 3]
+    var ex = (x0 >> 23) & 255
+    var ey = (y0 >> 23) & 255
+    var special = (ex + 1) | (ey + 1)
+    var e0 = ex !== 0 && ey !== 0 ? ex + ey : 0
+    var e1
+    var e2
+    var e3
+    var ehi
+    var val = 0
+    var m
+    var lz
+    var q
+    ex = (x1 >> 23) & 255
+    ey = (y1 >> 23) & 255
+    special |= (ex + 1) | (ey + 1)
+    e1 = ex !== 0 && ey !== 0 ? ex + ey : 0
+    ex = (x2 >> 23) & 255
+    ey = (y2 >> 23) & 255
+    special |= (ex + 1) | (ey + 1)
+    e2 = ex !== 0 && ey !== 0 ? ex + ey : 0
+    ex = (x3 >> 23) & 255
+    ey = (y3 >> 23) & 255
+    special |= (ex + 1) | (ey + 1)
+    e3 = ex !== 0 && ey !== 0 ? ex + ey : 0
+    if ((special & 0x100) !== 0) {
+      vi_d[d] = vfpu_dot_special(x0, x1, x2, x3, y0, y1, y2, y3)
+      return
+    }
+    ehi = e0 > e1 ? e0 : e1
+    ehi = e2 > ehi ? e2 : ehi
+    ehi = e3 > ehi ? e3 : ehi
+    if (e0 !== 0) {
+      val = vfpu_dot_term(x0, y0, ehi - e0)
+    }
+    if (e1 !== 0) {
+      val = (val + vfpu_dot_term(x1, y1, ehi - e1)) | 0
+    }
+    if (e2 !== 0) {
+      val = (val + vfpu_dot_term(x2, y2, ehi - e2)) | 0
+    }
+    if (e3 !== 0) {
+      val = (val + vfpu_dot_term(x3, y3, ehi - e3)) | 0
+    }
+    // Drops the extra bits, and rounds to 24 bits, to the nearest even.
+    m = (val < 0 ? -val : val) >>> 2
+    if (m === 0) {
+      vi_d[d] = val & 0x80000000
+      return
+    }
+    lz = clz32(m)
+    m = m << lz
+    q = m >>> 8
+    q = (q + (((m & 0xff) + (q & 1) + 0x7f) >> 8)) | 0
+    m = (ehi - 120 - lz) * 0x800000 + q
+    if (m < 0x00800000) {
+      vi_d[d] = val & 0x80000000
+      return
+    }
+    vi_d[d] = (val & 0x80000000) | (m >= 0x7f800000 ? 0x7f800000 : m)
   }
 
   function Int_VPFX(op) {
@@ -7827,7 +7975,7 @@
           ApplySwizzleS(vi_s, b * 4, 4)
           ApplySwizzleT(vi_t, a * 4, 4)
         }
-        vi_d[a * 4 + b] = vfpu_dotAt(vi_s, b * 4, vi_t, a * 4)
+        vfpu_dotAt(a * 4 + b, b * 4, a * 4)
       }
     }
     // The D prefix only applies to the last element.
@@ -8301,9 +8449,9 @@
     EatPrefixes()
   }
 
-  // The end of the instructions with one lane as the result.
-  function vfpu_writeSingle(op, d) {
-    vi_d[0] = d
+  // The end of the instructions that are one dot, of vi_s and vi_t.
+  function vfpu_writeSingle(op) {
+    vfpu_dotAt(0, 0, 0)
     ApplyPrefixD(vi_d, 0, 1)
     WriteVector(vi_d, 0, 1, op & 0x7f)
     EatPrefixes()
@@ -8315,7 +8463,7 @@
     ApplySwizzleS(vi_s, 0, 4)
     vfpu_readZero(vi_t, n, (op >> 16) & 0x7f)
     ApplySwizzleT(vi_t, 0, 4)
-    vfpu_writeSingle(op, vfpu_dotAt(vi_s, 0, vi_t, 0))
+    vfpu_writeSingle(op)
   }
 
   function Int_VHdp(op) {
@@ -8336,7 +8484,7 @@
       4,
       0
     )
-    vfpu_writeSingle(op, vfpu_dotAt(vi_s, 0, vi_t, 0))
+    vfpu_writeSingle(op)
   }
 
   function Int_Vbfy(op) {
@@ -8499,7 +8647,7 @@
       0
     )
     vi_s[1] ^= 0x80000000
-    vfpu_writeSingle(op, vfpu_dotAt(vi_s, 0, vi_t, 0))
+    vfpu_writeSingle(op)
   }
 
   // vfad and vavg are dots with constants.
@@ -8517,7 +8665,7 @@
       4,
       0
     )
-    vfpu_writeSingle(op, vfpu_dotAt(vi_s, 0, vi_t, 0))
+    vfpu_writeSingle(op)
   }
 
   // An abs in the T prefix changes the constant.
@@ -8671,7 +8819,7 @@
       add |= (1 << (12 + i)) | (i === ins ? 1 << (i * 2) : 0)
     }
     ApplyPrefixST(vi_t, 0, VFPURewritePrefix(VFPU_CTRL_TPREFIX, remove, add), 4, 0)
-    vi_d[ins] = vfpu_dotAt(vi_s, ins * 4, vi_t, 0)
+    vfpu_dotAt(ins, ins * 4, 0)
     vfpu_lastLanePrefixD(sz)
     ApplyPrefixD(vi_d, 0, sz)
     WriteVector(vi_d, 0, sz, op & 0x7f)
@@ -9027,12 +9175,12 @@
       if (n === V_Triple) {
         vi_d[0] = vfpu_dot_bits(s0, s1, s2, s3, 0, t2, t1 ^ sign, 0)
         vi_d[1] = vfpu_dot_bits(s0, s1, s2, s3, t2 ^ sign, 0, t0, 0)
-        vi_d[2] = vfpu_dotAt(vi_s, 0, vi_t, 0)
+        vfpu_dotAt(2, 0, 0)
       } else if (n === V_Quad) {
         vi_d[0] = vfpu_dot_bits(s0, s1, s2, s3, t3, t2, t1 ^ sign, t0)
         vi_d[1] = vfpu_dot_bits(s0, s1, s2, s3, t2 ^ sign, t3, t0, t1)
         vi_d[2] = vfpu_dot_bits(s0, s1, s2, s3, t1, t0 ^ sign, t3, t2)
-        vi_d[3] = vfpu_dotAt(vi_s, 0, vi_t, 0)
+        vfpu_dotAt(3, 0, 0)
       } else {
         // A pair only has a value if a swizzle or a constant puts one in z.
         vi_d[0] = 0
@@ -9190,6 +9338,11 @@
   var jit_batch = null // the regions that are being compiled
   var jit_heap = null
   var jit_off = false // new Function is not allowed
+  // The words of the regions, one after another. When it is full another one is
+  // made, and the regions of the old one keep it.
+  var JIT_CODE_SIZE = 0x4000
+  var jit_code = new Int32Array(0)
+  var jit_codeEnd = 0
   // Code was invalidated under regions that wait for a call to end: they have to
   // be left at once, and R[REG_PC] has where to go on.
   var jit_unwind = false
@@ -9217,6 +9370,10 @@
       ["HU16", HEAPU16],
       ["H32", HEAP32],
       ["HF32", HEAPF32],
+      // The ones that are used most, by one letter: the browser keeps the text.
+      ["U", HEAPU8],
+      ["W", HEAP32],
+      ["X", HEAPF32],
       ["F0", i_f32],
       ["I0", i_s32],
       ["fr", fround],
@@ -9335,12 +9492,23 @@
   }
 
   function mips_ClearJitCache() {
+    var region
+    var i
     if (jit_heap !== HEAP) {
       jit_blockAt = null
       jit_heap = null
       return
     }
     mips_InvalidateICacheRange(0, 0x3fffffff)
+    // jit_revive is going to drop these, because of the mode of the FPU: their
+    // code does not have to wait for it, since it may never come.
+    for (i = 1; i < jit_regions.length; i++) {
+      region = jit_regions[i]
+      if (region !== null && region.stale && region.hasModes !== fpu_hasModes) {
+        region.func = null
+        region.code = null
+      }
+    }
   }
 
   // Compares the code of a stale region with the memory. If it is still the same
@@ -9360,14 +9528,15 @@
     jit_addToPages(region)
   }
 
-  // region.code has pairs: where a run of words starts in the heap and how many
-  // there are, followed by the words.
+  // region.code has, from codeStart to codeEnd, pairs: where a run of words starts
+  // in the heap and how many there are, followed by the words.
   function jit_codeIsSame(region) {
     var code = region.code
-    var i = 0
+    var last = region.codeEnd
+    var i = region.codeStart
     var at
     var end
-    while (i < code.length) {
+    while (i < last) {
       at = code[i]
       end = i + 2 + code[i + 1]
       for (i = i + 2; i < end; i = i + 1, at = at + 1) {
@@ -9381,10 +9550,10 @@
 
   function jit_addToPages(region) {
     var code = region.code
-    var i = 0
+    var i = region.codeStart
     var page
     var last
-    while (i < code.length) {
+    while (i < region.codeEnd) {
       page = (code[i] - (RAM_START >> 2)) >> 10
       last = (code[i] + code[i + 1] - 1 - (RAM_START >> 2)) >> 10
       for (; page <= last; page++) {
@@ -9669,8 +9838,9 @@
       mode: JIT_MODE_USUAL, // of the FPU
       hasModes: false, // fpu_hasModes when it was compiled
       stale: false,
-      code: null,
-      instructions: 0,
+      code: null, // the array with its words
+      codeStart: 0,
+      codeEnd: 0,
       func: null,
       stub: jit_makeStub(pc),
     }
@@ -9768,7 +9938,8 @@
       order: -1, // in reverse postorder
       idom: null,
       header: false, // of a loop
-      loops: null, // by order: the loops where it is
+      loops: 0, // the loops where it is, a bit for the order of each header
+      loops2: 0, // and those from 32 on: a region has less than 64 nodes
       children: null, // of the dominator tree
       labeled: false,
       use: 0, // general registers, and the four special ones
@@ -9814,8 +9985,47 @@
     return at >>> 0 < g_MemorySize && jit_blockAt[at >> 2] !== 0
   }
 
-  // Reads the instructions of a new node, to its end or to another node.
-  function jit_scan(node, owner) {
+  // What jit_collect knows of each pc, as numbers of its list of nodes: for a pc,
+  // the node that has the instruction, and for the key of a node | 2, that node, or
+  // -1 if it can not be compiled. It is a hash table with open addressing (0 is a
+  // free place), always the same one. The limits of a region put less than 800
+  // keys in it.
+  var JIT_TABLE_BITS = 11
+  var jit_tableKeys = new Int32Array(1 << JIT_TABLE_BITS)
+  var jit_tableValues = new Int32Array(1 << JIT_TABLE_BITS)
+  var jit_tableFree = new Int32Array(1 << JIT_TABLE_BITS) // zeros
+
+  // Where a key is, or the free place for it.
+  function jit_tableFind(key) {
+    var at = imul(key, 0x9e3779b1) >>> (32 - JIT_TABLE_BITS)
+    key = key | 0
+    while (jit_tableKeys[at] !== key && jit_tableKeys[at] !== 0) {
+      at = (at + 1) & ((1 << JIT_TABLE_BITS) - 1)
+    }
+    return at
+  }
+
+  function jit_tableHas(key) {
+    return jit_tableKeys[jit_tableFind(key)] !== 0
+  }
+
+  function jit_tableSet(key, value) {
+    var at = jit_tableFind(key)
+    jit_tableKeys[at] = key
+    jit_tableValues[at] = value
+  }
+
+  // The node with a key, or null.
+  function jit_nodeOf(list, key) {
+    var at = jit_tableFind(key | 2)
+    return jit_tableKeys[at] === 0 || jit_tableValues[at] < 0
+      ? null
+      : list[jit_tableValues[at]]
+  }
+
+  // Reads the instructions of a new node, to its end or to another node. number is
+  // the one that it will have in the list.
+  function jit_scan(node, number) {
     var pc = node.pc
     var op
     var next
@@ -9825,7 +10035,7 @@
     for (;;) {
       if (
         (pc - RAM_START) >>> 0 >= g_MemorySize - 8 ||
-        (owner[pc] !== undefined && pc !== node.pc) ||
+        (pc !== node.pc && jit_tableHas(pc)) ||
         node.ops.length >= JIT_MAX_NODE_OPS
       ) {
         node.end = JIT_END_JUMP
@@ -9839,7 +10049,7 @@
           node.a = pc
           break
         }
-        owner[pc] = node
+        jit_tableSet(pc, number)
         node.ops.push(op)
         pc = pc + 4
         if (jit_changesMode(op)) {
@@ -9851,7 +10061,7 @@
       node.a = pc
       top = op >>> 26
       if (kind === INT_KIND_END && top === 0 && (op & 63) === 12) {
-        owner[pc] = node
+        jit_tableSet(pc, number)
         node.end = JIT_END_SYSCALL
         node.syscall = op
         node.a = pc + 4
@@ -9869,8 +10079,8 @@
         (next & 0xfc00003f) === 0x0d
       ) {
         // beql or bnel over a break, the check of a division: drops both.
-        owner[pc] = node
-        owner[pc + 4] = node
+        jit_tableSet(pc, number)
+        jit_tableSet(pc + 4, number)
         node.ops.push(0, 0)
         pc = pc + 8
         continue
@@ -9895,7 +10105,7 @@
         node.delay = next
         jit_scanBranch(node, op, pc)
       }
-      owner[pc] = node
+      jit_tableSet(pc, number)
       pc = pc + 8
       break
     }
@@ -9976,9 +10186,6 @@
   // Finds the nodes that can be reached from entry and that have run. Returns
   // null if not even the first instruction can be compiled.
   function jit_collect(entry) {
-    var nodes = {}
-    var owner = {}
-    var skip = {}
     var work = [entry]
     var first = 0
     var weight = 0
@@ -9986,7 +10193,10 @@
     var node
     var second
     var key
+    var number
+    var at
     var i
+    jit_tableKeys.set(jit_tableFree)
     while (
       first < work.length &&
       list.length < JIT_MAX_NODES &&
@@ -9994,35 +10204,38 @@
     ) {
       key = work[first]
       first = first + 1
-      if (nodes[key] || skip[key]) {
+      if (jit_tableHas(key | 2)) {
         continue
       }
-      node = owner[key]
-      if (node !== undefined) {
+      at = jit_tableFind(key)
+      if (jit_tableKeys[at] !== 0) {
+        number = jit_tableValues[at]
+        node = list[number]
         if (
           key - node.pc >= node.words * 4 ||
           (key - node.pc) >> 2 > node.ops.length
         ) {
-          skip[key] = true
+          jit_tableSet(key | 2, -1)
           continue
         }
         second = jit_split(node, key)
         for (i = 0; i < second.words; i++) {
-          if (owner[key + i * 4] === node) {
-            owner[key + i * 4] = second
+          at = jit_tableFind(key + i * 4)
+          if (jit_tableKeys[at] !== 0 && jit_tableValues[at] === number) {
+            jit_tableValues[at] = list.length
           }
         }
-        nodes[key] = second
+        jit_tableSet(key | 2, list.length)
         list.push(second)
         continue
       }
       node = jit_newNode(key)
-      jit_scan(node, owner)
+      jit_scan(node, list.length)
       if (node.end === JIT_END_STOP && node.ops.length === 0) {
-        skip[key] = true
+        jit_tableSet(key | 2, -1)
         continue
       }
-      nodes[key] = node
+      jit_tableSet(key | 2, list.length)
       list.push(node)
       weight = weight + (node.ops.length + 2)
       for (i = 0; i < node.ops.length; i++) {
@@ -10036,7 +10249,7 @@
         second.ops.push(node.delay)
         second.end = JIT_END_JUMP
         second.a = node.a
-        nodes[second.key] = second
+        jit_tableSet(second.key | 2, list.length)
         list.push(second)
         node.likely = int_cycles[int_index(node.delay)]
         node.delay = null
@@ -10080,12 +10293,12 @@
         node.end === JIT_END_CALL
       ) {
         if (!node.pending) {
-          node.toA = nodes[node.a] || null
-          node.toB = node.end === JIT_END_BRANCH ? nodes[node.b] || null : null
+          node.toA = jit_nodeOf(list, node.a)
+          node.toB = node.end === JIT_END_BRANCH ? jit_nodeOf(list, node.b) : null
         }
       }
     }
-    return { entry: nodes[entry], list: list }
+    return { entry: jit_nodeOf(list, entry), list: list }
   }
 
   // Whether a node ends with a prefix that no instruction used. Then what follows
@@ -10195,7 +10408,8 @@
       list[i].idom = null
       list[i].preds = []
       list[i].header = false
-      list[i].loops = {}
+      list[i].loops = 0
+      list[i].loops2 = 0
       list[i].children = []
       list[i].labeled = false
     }
@@ -10246,15 +10460,28 @@
     return a
   }
 
+  // Whether a node is in the loop of the header with that order.
+  function jit_inLoop(node, order) {
+    return (((order < 32 ? node.loops : node.loops2) >>> (order & 31)) & 1) !== 0
+  }
+
+  function jit_addLoop(node, order) {
+    if (order < 32) {
+      node.loops |= 1 << order
+    } else {
+      node.loops2 |= 1 << (order - 32)
+    }
+  }
+
   // The natural loop of a branch from node back to header.
   function jit_markLoop(header, node) {
     var stack = [node]
     var i
-    header.loops[header.order] = true
+    jit_addLoop(header, header.order)
     while (stack.length !== 0) {
       node = stack.pop()
-      if (!node.loops[header.order]) {
-        node.loops[header.order] = true
+      if (!jit_inLoop(node, header.order)) {
+        jit_addLoop(node, header.order)
         for (i = 0; i < node.preds.length; i++) {
           stack.push(node.preds[i])
         }
@@ -10276,7 +10503,7 @@
     }
     node.labeled = forward > 1
     for (i = 0; i < node.order; i++) {
-      if (parent.loops[i] && !node.loops[i]) {
+      if (jit_inLoop(parent, i) && !jit_inLoop(node, i)) {
         parent = order[i]
         node.labeled = true
         break
@@ -10488,6 +10715,10 @@
   var jit_modeChecks = [] // where they go in jit_out
   var jit_normal = null // the floats that can not be denormals with flush to zero
   var jit_unused = {}
+  // What a piece leaves out while only stores use its variable: they do it too.
+  // "fr", the rounding to a float, or "+" and "|0", which make a NaN and a 0 of the
+  // undefined of an address past the end.
+  var jit_loose = {}
   var jit_temps = []
   var jit_region = null
   var jit_calls = null
@@ -10505,7 +10736,21 @@
   //   s, t, d: the prefixes
   var jit_state = null
 
+  // The states are used again by the next region, or each node would leave some
+  // 5 KB for the garbage collector. The ones from jit_statesUsed on are empty.
+  var jit_states = []
+  var jit_statesUsed = 0
+
+  // An empty one, until the end of jit_translate.
   function jit_newState() {
+    if (jit_statesUsed === jit_states.length) {
+      jit_states.push(jit_makeState())
+    }
+    jit_statesUsed = jit_statesUsed + 1
+    return jit_states[jit_statesUsed - 1]
+  }
+
+  function jit_makeState() {
     var s = {
       c: [],
       b: [],
@@ -10533,8 +10778,28 @@
     return s
   }
 
+  function jit_clearState(s) {
+    var i
+    for (i = 1; i < 32; i++) {
+      s.c[i] = null
+      s.b[i] = null
+      s.k[i] = null
+    }
+    for (i = 0; i < 160; i++) {
+      s.x[i] = null
+      s.dirty[i] = false
+    }
+    s.fc = null
+    s.cc = null
+    s.hi = null
+    s.s = 0xe4
+    s.t = 0xe4
+    s.d = 0
+  }
+
   function jit_copyState(from) {
     var s = jit_newState()
+    var v
     var i
     for (i = 0; i < 32; i++) {
       s.c[i] = from.c[i]
@@ -10542,16 +10807,14 @@
       s.k[i] = from.k[i]
     }
     // The values are copied since a conversion in one branch is not done in the
-    // other.
+    // other. Those that have both forms have none to do, and are the same object:
+    // a piece that one branch uses stays in the code for both.
     for (i = 0; i < 160; i++) {
-      if (from.x[i] !== null) {
-        s.x[i] = jit_value(
-          from.x[i].f,
-          from.x[i].i,
-          from.x[i].fPiece,
-          from.x[i].iPiece
-        )
+      v = from.x[i]
+      if (v !== null && (v.f === null || v.i === null)) {
+        v = jit_value(v.f, v.i, v.fPiece, v.iPiece)
       }
+      s.x[i] = v
     }
     s.fc = from.fc
     s.cc = from.cc
@@ -10568,10 +10831,21 @@
     jit_out.push("")
   }
 
+  // The names of the variables: a letter and a number in base 36. They are short,
+  // and the same ones in every region, since the browser keeps the source. With
+  // its digits in capitals none is a word of the language or one of jit_names.
+  var jit_tempNames = { b: [], c: [], i: [], t: [] }
+  var jit_tempCount = { b: 0, c: 0, i: 0, t: 0 }
+
   function jit_temp(letter) {
-    var name = letter + jit_temps.length
-    jit_temps.push(name)
-    return name
+    var names = jit_tempNames[letter]
+    var n = jit_tempCount[letter]
+    if (n === names.length) {
+      names.push(letter + n.toString(36).toUpperCase())
+    }
+    jit_tempCount[letter] = n + 1
+    jit_temps.push(names[n])
+    return names[n]
   }
 
   // A load that is left out if nobody marks it as used.
@@ -10621,20 +10895,73 @@
       jit_emit("I0[0]=" + i + ";" + v.f + "=F0[0];")
     } else if (v.fPiece !== 0) {
       delete jit_unused[v.fPiece]
+      jit_tighten(v.fPiece)
       v.fPiece = 0
     }
     return v.f
   }
 
+  // The same, for a store in an array of floats, which rounds. JS: fround is a call,
+  // and V8 puts its result in a box, until the code is optimized.
+  function jit_storedFloat(v) {
+    if (v.f === null) {
+      return jit_f(v)
+    }
+    if (v.fPiece !== 0) {
+      delete jit_unused[v.fPiece]
+    }
+    return v.f
+  }
+
+  // The same, for an operand of + - * / or sqrt, or for < <= > >=: they make a NaN
+  // of undefined too, but need the rounding. JS: V8 has + as a product by 1, whose
+  // result is in one more box until the code is optimized.
+  function jit_term(v) {
+    return jit_loose[v.fPiece] === "+" ? jit_storedFloat(v) : jit_f(v)
+  }
+
+  // Puts back what a piece leaves out: its variable has another use.
+  function jit_tighten(piece) {
+    var what = jit_loose[piece]
+    var text
+    var at
+    if (what !== undefined) {
+      text = jit_out[piece]
+      at = text.indexOf("=") + 1
+      what =
+        what === "|0"
+          ? text.slice(at, -1) + "|0;"
+          : what === "+"
+            ? "+" + text.slice(at)
+            : "fr(" + text.slice(at, -1) + ");"
+      jit_out[piece] = text.slice(0, at) + what
+      delete jit_loose[piece]
+    }
+  }
+
   function jit_i(v) {
     var f
     if (v.i === null) {
-      f = jit_f(v)
+      f = jit_storedFloat(v)
       v.i = jit_temp("i")
       jit_emit("F0[0]=" + f + ";" + v.i + "=I0[0];")
     } else if (v.iPiece !== 0) {
       delete jit_unused[v.iPiece]
+      jit_tighten(v.iPiece)
       v.iPiece = 0
+    }
+    return v.i
+  }
+
+  // The same, for a store in an array of integers, which makes a 0 of undefined.
+  // JS: the bits of most floats take a box in V8 until the code is optimized, and
+  // the result of |0 is another one.
+  function jit_storedBits(v) {
+    if (v.i === null) {
+      return jit_i(v)
+    }
+    if (v.iPiece !== 0) {
+      delete jit_unused[v.iPiece]
     }
     return v.i
   }
@@ -10649,6 +10976,14 @@
     var name = jit_temp("t")
     jit_emit(name + "=" + text + ";")
     return jit_value(name, null)
+  }
+
+  // The result of an operation, that has to be rounded to a float.
+  function jit_newRounded(text) {
+    var v = jit_newFloat(text)
+    v.fPiece = jit_out.length - 1
+    jit_loose[v.fPiece] = "fr"
+    return v
   }
 
   function jit_newBits(text) {
@@ -10693,9 +11028,13 @@
   function jit_store(n) {
     var v = jit_state.x[n]
     if (jit_hasFloat(v)) {
-      jit_emit((n < 32 ? "F[" + n : "V[" + (n - 32)) + "]=" + jit_f(v) + ";")
+      jit_emit(
+        (n < 32 ? "F[" + n : "V[" + (n - 32)) + "]=" + jit_storedFloat(v) + ";"
+      )
     } else {
-      jit_emit((n < 32 ? "FI[" + n : "VI[" + (n - 32)) + "]=" + jit_i(v) + ";")
+      jit_emit(
+        (n < 32 ? "FI[" + n : "VI[" + (n - 32)) + "]=" + jit_storedBits(v) + ";"
+      )
     }
     jit_state.dirty[n] = false
   }
@@ -10709,10 +11048,16 @@
     }
   }
 
+  // The variables of the general registers in the code, by number (the first one
+  // is not used): one letter, since they are most of the text, and the browser
+  // keeps it. None is in jit_names, nor d, n and p, that the code has too.
+  var jit_gpr = "?abcefghijklmoqrstuvwxyz$_ABELMN".split("")
+  var jit_returnTarget = jit_gpr[MIPS_REG_RA] + "&-4" // of a jr ra
+
   // A general register, as an operand.
   function jit_r(r) {
     var c = jit_state.c[r]
-    return c === null ? "r" + r : jit_literal(c)
+    return c === null ? jit_gpr[r] : jit_literal(c)
   }
 
   // Forgets what was known of a register that changes.
@@ -10730,18 +11075,42 @@
     }
   }
 
+  // What reads a register that has a constant (jit_state.c) gets the number, and
+  // not the variable, so only the code of the next nodes may need the variable. If
+  // the register changes again in the same node, as after nearly every lui, or if
+  // no node comes next, the piece that set it is taken out. jit_constants has a bit
+  // for each register set to a constant in this node, and jit_constantAt the place
+  // of its piece.
+  var jit_constants = 0
+  var jit_constantAt = new Int32Array(32)
+
+  function jit_dropConstants() {
+    var r
+    for (r = 1; r < 32; r++) {
+      if (((jit_constants >>> r) & 1) !== 0) {
+        jit_out[jit_constantAt[r]] = ""
+      }
+    }
+    jit_constants = 0
+  }
+
   function jit_set(r, text) {
     if (r !== 0) {
-      jit_emit("r" + r + "=" + text + ";")
+      if (((jit_constants >>> r) & 1) !== 0) {
+        jit_out[jit_constantAt[r]] = ""
+        jit_constants &= ~(1 << r)
+      }
+      jit_emit(jit_gpr[r] + "=" + text + ";")
       jit_changed(r)
     }
   }
 
   function jit_setConstant(r, n) {
     if (r !== 0) {
-      jit_emit("r" + r + "=" + n + ";")
-      jit_changed(r)
+      jit_set(r, n)
       jit_state.c[r] = n
+      jit_constants |= 1 << r
+      jit_constantAt[r] = jit_out.length - 1
     }
   }
 
@@ -10761,7 +11130,7 @@
     if (c !== null) {
       jit_setConstant(rd, c)
     } else if (rd !== rs && rd !== 0) {
-      jit_set(rd, "r" + rs)
+      jit_set(rd, jit_gpr[rs])
       jit_state.b[rd] = b
     }
   }
@@ -10786,10 +11155,11 @@
       // negative.
       b = { name: jit_temp("b"), offset: imm }
       jit_state.b[rs] = b
-      jit_emit(b.name + "=" + jit_plus("r" + rs, imm) + "&1073741823;")
+      // Numbers as short as they can be: the parser turns -1>>>2 into 0x3fffffff.
+      jit_emit(b.name + "=" + jit_plus(jit_gpr[rs], imm) + "&-1>>>2;")
       if (rs !== MIPS_REG_SP) {
         // 0x04200000 to 0x047fffff. The stack is never there.
-        jit_emit("if(" + b.name + "-69206016>>>0<6291456)" + b.name + "&=69206015;")
+        jit_emit("if(" + b.name + "-(33<<21)>>>0<3<<21)" + b.name + "&=69206015;")
       }
     }
     return jit_plus(b.name, imm - b.offset)
@@ -10807,7 +11177,7 @@
   function jit_fullAddress(rs, imm) {
     return jit_state.c[rs] !== null
       ? String((jit_state.c[rs] + imm) | 0)
-      : "r" + rs + (imm < 0 ? imm : "+" + imm) + "|0"
+      : jit_gpr[rs] + (imm < 0 ? imm : "+" + imm) + "|0"
   }
 
   // Loads and stores by their opcode, 32 to 43.
@@ -10833,11 +11203,11 @@
       case 33:
         return "H16[" + jit_index(rs, imm, 1) + "]|0"
       case 36:
-        return "HU8[" + jit_index(rs, imm, 0) + "]|0"
+        return "U[" + jit_index(rs, imm, 0) + "]|0"
       case 37:
         return "HU16[" + jit_index(rs, imm, 1) + "]|0"
     }
-    return "H32[" + jit_index(rs, imm, 2) + "]|0"
+    return "W[" + jit_index(rs, imm, 2) + "]|0"
   }
 
   function jit_storeWord(top, rs, imm, text) {
@@ -10853,10 +11223,10 @@
     }
     jit_emit(
       (top === 40
-        ? "HU8[" + jit_index(rs, imm, 0)
+        ? "U[" + jit_index(rs, imm, 0)
         : top === 41
           ? "HU16[" + jit_index(rs, imm, 1)
-          : "H32[" + jit_index(rs, imm, 2)) +
+          : "W[" + jit_index(rs, imm, 2)) +
         "]=" +
         text +
         ";"
@@ -10866,6 +11236,8 @@
   // A float register from memory.
   function jit_loadFloat(n, rs, imm) {
     var index
+    var piece
+    var bits
     var f
     var i
     if (!jit_fast) {
@@ -10875,25 +11247,21 @@
     index = jit_index(rs, imm, 2)
     f = jit_temp("t")
     i = jit_temp("i")
-    jit_write(
-      n,
-      jit_value(
-        f,
-        i,
-        jit_emitUnused(f, "+HF32[" + index + "]"),
-        jit_emitUnused(i, "H32[" + index + "]|0")
-      )
-    )
+    piece = jit_emitUnused(f, "X[" + index + "]")
+    jit_loose[piece] = "+"
+    bits = jit_emitUnused(i, "W[" + index + "]")
+    jit_loose[bits] = "|0"
+    jit_write(n, jit_value(f, i, piece, bits))
   }
 
   function jit_storeFloat(n, rs, imm) {
     var v = jit_read(n)
     var text
     if (jit_fast && jit_hasFloat(v)) {
-      text = jit_f(v)
-      jit_emit("HF32[" + jit_index(rs, imm, 2) + "]=" + text + ";")
+      text = jit_storedFloat(v)
+      jit_emit("X[" + jit_index(rs, imm, 2) + "]=" + text + ";")
     } else {
-      jit_storeWord(43, rs, imm, jit_i(v))
+      jit_storeWord(43, rs, imm, jit_storedBits(v))
     }
   }
 
@@ -10976,7 +11344,7 @@
             i +
             "]=" +
             (jit_state === null || jit_state.c[i] === null
-              ? "r" + i
+              ? jit_gpr[i]
               : jit_state.c[i]) +
             ";"
         )
@@ -11055,7 +11423,7 @@
         } else if (imm === 0) {
           jit_move(rt, rs)
         } else {
-          jit_set(rt, "r" + rs + (imm < 0 ? imm : "+" + imm) + "|0")
+          jit_set(rt, jit_gpr[rs] + (imm < 0 ? imm : "+" + imm) + "|0")
         }
         return
       case 10: // slti
@@ -11150,7 +11518,7 @@
       case 56: // sc
         if (jit_fast) {
           a = jit_index(rs, imm, 2)
-          jit_emit("if(R[37]!==0)H32[" + a + "]=" + jit_r(rt) + ";")
+          jit_emit("if(R[37]!==0)W[" + a + "]=" + jit_r(rt) + ";")
         } else {
           a = jit_fullAddress(rs, imm)
           jit_emit("if(R[37]!==0)SW32(" + a + "," + jit_r(rt) + ");")
@@ -11181,7 +11549,7 @@
         a +
         "&3)<<3;"
     )
-    return jit_fast ? "H32[" + a + ">>2]" : "SR32(" + a + "&-4)"
+    return jit_fast ? "W[" + a + ">>2]" : "SR32(" + a + "&-4)"
   }
 
   function jit_opSpecial(op, rs, rt, rd, sa) {
@@ -11198,7 +11566,7 @@
         } else if (sa === 0) {
           jit_move(rd, rt)
         } else {
-          jit_set(rd, "r" + rt + "<<" + sa)
+          jit_set(rd, jit_gpr[rt] + "<<" + sa)
         }
         return
       case 2: // srl, rotr
@@ -11435,7 +11803,7 @@
         }
         jit_set(rd, x + ">>>8&16711935|(" + x + "&16711935)<<8") // wsbh
         if ((sa & 1) !== 0) {
-          jit_set(rd, "r" + rd + ">>>16|r" + rd + "<<16") // wsbw
+          jit_set(rd, jit_gpr[rd] + ">>>16|" + jit_gpr[rd] + "<<16") // wsbw
         }
         return
     }
@@ -11445,7 +11813,7 @@
   // From a float to an int32: past the limits it is the limit, and NaN is the
   // largest. x is a variable.
   function jit_saturate(x) {
-    return x + "<2147483648?" + x + ">-2147483648?" + x + "|0:-2147483648:2147483647"
+    return x + "<2147483648?" + x + ">1<<31?" + x + "|0:1<<31:-1>>>1"
   }
 
   // Half to the even one.
@@ -11505,7 +11873,7 @@
     var v
     var t
     if (mode === JIT_MODE_USUAL) {
-      return jit_newFloat("fr(" + a + sign + b + ")")
+      return jit_newRounded(a + sign + b)
     }
     if (mode === JIT_MODE_ANY) {
       jit_emit("F0[0]=" + a + ";F0[1]=" + b + ";" + jit_mathNames[sign] + "();")
@@ -11527,7 +11895,7 @@
   // An integer, divided by a power of two.
   function jit_fromInt(x, scale) {
     if (jit_mode() !== JIT_MODE_ANY) {
-      return jit_newFloat("fr(" + x + (scale === 1 ? "" : "*" + scale) + ")")
+      return jit_newRounded(x + (scale === 1 ? "" : "*" + scale))
     }
     jit_emit("I0[0]=" + x + ";FC();")
     return jit_newFloat("F0[0]" + (scale === 1 ? "" : "*" + scale))
@@ -11561,7 +11929,7 @@
           fs,
           jit_state.c[rt] !== null
             ? jit_constant(jit_state.c[rt])
-            : jit_newBits("r" + rt)
+            : jit_newBits(jit_gpr[rt])
         )
         return
       case 6: // ctc1
@@ -11581,37 +11949,37 @@
     }
     switch (op & 63) {
       case 0: // add.s
-        a = jit_f(jit_read(fs))
-        b = jit_f(jit_read(rt))
+        a = jit_term(jit_read(fs))
+        b = jit_term(jit_read(rt))
         jit_write(fd, jit_math(a, "+", b))
         return
       case 1: // sub.s
-        a = jit_f(jit_read(fs))
-        b = jit_f(jit_read(rt))
+        a = jit_term(jit_read(fs))
+        b = jit_term(jit_read(rt))
         jit_write(fd, jit_math(a, "-", b))
         return
       case 2: // mul.s
-        a = jit_f(jit_read(fs))
-        b = jit_f(jit_read(rt))
+        a = jit_term(jit_read(fs))
+        b = jit_term(jit_read(rt))
         v = jit_math(a, "*", b)
         jit_checkNaN(v)
         jit_write(fd, v)
         return
       case 3: // div.s
-        a = jit_operand(jit_f(jit_read(fs)))
-        b = jit_operand(jit_f(jit_read(rt)))
+        a = jit_operand(jit_term(jit_read(fs)))
+        b = jit_operand(jit_term(jit_read(rt)))
         v = jit_math(a, "/", b)
         jit_checkNaN(v)
         jit_emit("if(" + b + "===0||(R[35]&32768)!==0)DIV0(" + a + "," + b + ");")
         jit_write(fd, v)
         return
       case 4: // sqrt.s
-        a = jit_f(jit_read(fs))
+        a = jit_term(jit_read(fs))
         if (jit_mode() === JIT_MODE_ANY) {
           jit_emit("F0[0]=" + a + ";FQ();")
           v = jit_newFloat("F0[0]")
         } else {
-          v = jit_newFloat("fr(sq(" + jit_operand(a) + "))")
+          v = jit_newRounded("sq(" + jit_operand(a) + ")")
         }
         jit_checkNaN(v)
         jit_write(fd, v)
@@ -11665,14 +12033,14 @@
 
   function jit_checkNaN(v) {
     if (jit_nanIsNegative) {
-      jit_emit("if(" + v.f + "!==" + v.f + "){I0[0]=2143289344;" + v.f + "=F0[0]}")
+      jit_emit("if(" + v.f + "!==" + v.f + "){I0[0]=511<<22;" + v.f + "=F0[0]}")
     }
   }
 
   function jit_abs(v) {
     return jit_value(
       v.f === null ? null : "ab(" + v.f + ")",
-      v.i === null ? null : "(" + v.i + "&2147483647)",
+      v.i === null ? null : "(" + v.i + "&-1>>>1)",
       v.fPiece,
       v.iPiece
     )
@@ -11681,7 +12049,7 @@
   function jit_negate(v) {
     return jit_value(
       v.f === null ? null : "(-" + v.f + ")",
-      v.i === null ? null : "(" + v.i + "^-2147483648)",
+      v.i === null ? null : "(" + v.i + "^1<<31)",
       v.fPiece,
       v.iPiece
     )
@@ -11697,8 +12065,15 @@
       jit_emit("fc=0;")
       return
     }
-    a = jit_operand(jit_f(jit_read(fs)))
-    b = jit_operand(jit_f(jit_read(ft)))
+    if ((op & 7) < 3) {
+      a = jit_f(jit_read(fs))
+      b = jit_f(jit_read(ft))
+    } else {
+      a = jit_term(jit_read(fs))
+      b = jit_term(jit_read(ft))
+    }
+    a = jit_operand(a)
+    b = jit_operand(b)
     switch (op & 7) {
       case 1: // un
         text = "(" + a + "!==" + a + "||" + b + "!==" + b + ")"
@@ -11797,20 +12172,21 @@
   }
 
   // The code that leaves the region from the end of a node. target is an
-  // expression.
-  function jit_exit(node, target) {
+  // expression, and left one for downcount.
+  function jit_exit(node, target, left) {
     jit_storeRegisters(node.modOut, node.modOut2)
     if (node.pending) {
       jit_storePrefixes()
-      jit_emit("D[0]=d;return PFX(" + target + ")")
-    } else if (node.end === JIT_END_STOP || target === "r31&-4") {
-      jit_emit("D[0]=d;return " + target)
+      jit_emit("D[0]=" + left + ";return PFX(" + target + ")")
+    } else if (node.end === JIT_END_STOP || target === jit_returnTarget) {
+      jit_emit("D[0]=" + left + ";return " + target)
     } else {
-      jit_emit("D[0]=d;return " + jit_callTo(target))
+      jit_emit("D[0]=" + left + ";return " + jit_callTo(target))
     }
   }
 
-  // A call to the region of a target: right to its function if there is one.
+  // A call to the region of a target: right to its function if there is one. It
+  // goes after "return " or "p=".
   function jit_callTo(target) {
     var v = 0
     var at = Number(target) - RAM_START // NaN if it is not a constant
@@ -11828,7 +12204,7 @@
         v = v.id
       }
       if (v > 0) {
-        return "(n<" + JIT_MAX_DEPTH + "?G[" + v + "](n+1|0):" + target + ")"
+        return "n<" + JIT_MAX_DEPTH + "?G[" + v + "](n+1|0):" + target
       }
     }
     return "J(" + target + ",n)"
@@ -11837,12 +12213,12 @@
   // Calls a function, and goes on after it if that is where it returns to. It
   // may also stop halfway: at an event, at code that is not compiled, or because
   // another thread goes on.
-  function jit_callNode(node, target) {
+  function jit_callNode(node, target, left) {
     var to = node.toA
     var names = ["lo=R[33];", "hi=R[34];", "fc=R[36];", "cc=C[3];"]
     var i
     jit_storeRegisters(node.modOut, node.modOut2)
-    jit_emit("D[0]=d;p=" + jit_callTo(target) + ";if(p!==" + node.a)
+    jit_emit("D[0]=" + left + ";p=" + jit_callTo(target) + ";if(p!==" + node.a)
     // It may have changed the mode of the FPU: filled in later.
     jit_emitMode()
     jit_emit(")return p;d=D[0];")
@@ -11851,7 +12227,7 @@
     }
     for (i = 1; i < 32; i++) {
       if (((to.liveIn >>> i) & 1) !== 0) {
-        jit_emit("r" + i + "=R[" + i + "];")
+        jit_emit(jit_gpr[i] + "=R[" + i + "];")
       }
     }
     for (i = 0; i < 4; i++) {
@@ -11859,16 +12235,24 @@
         jit_emit(names[i])
       }
     }
-    jit_state = jit_newState()
-    node.state = jit_state
+    // Nothing is known after it. jit_state is node.state, that only to can read.
+    jit_clearState(jit_state)
     jit_goto(node, to, node.a)
+  }
+
+  // Whether the code goes on from the end of a node with its variables. If not, it
+  // leaves the region, or loads after a call the ones that it needs.
+  function jit_keepsVariables(node) {
+    return (
+      node.end === JIT_END_BRANCH || (node.end === JIT_END_JUMP && node.toA !== null)
+    )
   }
 
   // Goes from the end of a node to another one, or to the pc of an exit.
   function jit_goto(node, to, key) {
     if (to === null) {
       // The delay slot of a likely branch is always in the region.
-      jit_exit(node, String(key))
+      jit_exit(node, String(key), "d")
     } else if (to.order <= node.order) {
       jit_emit("continue L" + to.order)
     } else if (to.labeled) {
@@ -11966,12 +12350,14 @@
     var cycles = jit_cycles(node)
     var condition = null
     var target = null
+    var left = "d"
     var name
     var uses
     jit_state =
       node.preds.length === 1 && !node.header
         ? jit_copyState(node.preds[0].state)
         : jit_newState()
+    jit_constants = 0
     jit_ops(node)
     if (node.end === JIT_END_BRANCH) {
       condition = jit_condition(op)
@@ -12008,7 +12394,7 @@
         if (jit_state.c[rs] !== null) {
           target = String(jit_state.c[rs] & ~3)
         } else {
-          target = "r" + rs + "&-4"
+          target = jit_gpr[rs] + "&-4"
           jit_def = 0
           if (node.delay !== null) {
             jit_registers(node.delay)
@@ -12039,12 +12425,22 @@
     jit_finishHi()
     jit_flush(0, 159)
     if (cycles !== 0) {
-      jit_emit("d=d-" + cycles + "|0;")
+      left = "d-" + cycles + "|0"
+    }
+    if (!jit_keepsVariables(node)) {
+      jit_dropConstants()
+    } else if (cycles !== 0) {
+      jit_emit("d=" + left + ";")
+      left = "d"
     }
     node.state = jit_state
     switch (node.end) {
       case JIT_END_JUMP:
-        jit_goto(node, node.toA, node.a)
+        if (node.toA === null) {
+          jit_exit(node, String(node.a), left)
+        } else {
+          jit_goto(node, node.toA, node.a)
+        }
         break
       case JIT_END_BRANCH:
         // The one that takes less goes inside the if.
@@ -12063,13 +12459,13 @@
         }
         break
       case JIT_END_LEAVE:
-        jit_exit(node, target)
+        jit_exit(node, target, left)
         break
       case JIT_END_CALL:
         if (node.toA === null) {
-          jit_exit(node, target)
+          jit_exit(node, target, left)
         } else {
-          jit_callNode(node, target)
+          jit_callNode(node, target, left)
         }
         break
       case JIT_END_SYSCALL:
@@ -12078,7 +12474,9 @@
         jit_emit(
           "R[32]=" +
             (target === null ? node.a : target) +
-            ";D[0]=d;return SYS(" +
+            ";D[0]=" +
+            left +
+            ";return SYS(" +
             node.syscall +
             ")"
         )
@@ -12090,9 +12488,9 @@
           jit_changesMode(node.ops[node.ops.length - 1])
         ) {
           jit_storeRegisters(node.modOut, node.modOut2)
-          jit_emit("D[0]=d;return MODES(" + node.a + ")")
+          jit_emit("D[0]=" + left + ";return MODES(" + node.a + ")")
         } else {
-          jit_exit(node, String(node.a))
+          jit_exit(node, String(node.a), left)
         }
         break
     }
@@ -12108,7 +12506,7 @@
     for (i = 0; i < node.children.length; i++) {
       child = node.children[i]
       if (child.labeled) {
-        if (node.header && !child.loops[node.order]) {
+        if (node.header && !jit_inLoop(child, node.order)) {
           outer.push(child)
         } else {
           inner.push(child)
@@ -12168,7 +12566,12 @@
     jit_modeChecks = []
     jit_normal = { 1: region.mode === JIT_MODE_FLUSH }
     jit_unused = {}
+    jit_loose = {}
     jit_temps = []
+    jit_tempCount.b = 0
+    jit_tempCount.c = 0
+    jit_tempCount.i = 0
+    jit_tempCount.t = 0
     jit_region = region
     jit_calls = calls
     jit_fast = g_Config.bFastMemory
@@ -12183,10 +12586,10 @@
       first |= region.order[i].use | region.order[i].def
       second |= region.order[i].use2 | region.order[i].def2
     }
+    // Without a name: V8 would keep one string for each. The parentheses make it
+    // compile the function at once, and not when it is first called.
     text =
-      "(function b" +
-      region.pc.toString(16) +
-      "(n){var d=D[0];if(d<" +
+      "(function(n){var d=D[0];if(d<" +
       entry.cycles +
       ")return END(" +
       region.pc +
@@ -12203,7 +12606,7 @@
     for (i = 1; i < 32; i++) {
       if (((first >>> i) & 1) !== 0) {
         list.push(
-          "r" + i + (((entry.liveIn >>> i) & 1) !== 0 ? "=R[" + i + "]" : "=0")
+          jit_gpr[i] + (((entry.liveIn >>> i) & 1) !== 0 ? "=R[" + i + "]" : "=0")
         )
       }
     }
@@ -12231,32 +12634,51 @@
       text = text + ("var " + list.join(",") + ";")
     }
     text = text + (jit_out.join("") + "})")
-    region.code = jit_codeOf(region)
+    jit_codeOf(region)
     region.entry = null
     region.list = null
     region.order = null
+    while (jit_statesUsed !== 0) {
+      jit_statesUsed = jit_statesUsed - 1
+      jit_clearState(jit_states[jit_statesUsed])
+    }
     return text
   }
 
   // The words that were read, to know later if they changed.
   function jit_codeOf(region) {
     var order = region.order
-    var code = []
+    var size = 0
     var node
+    var at
     var i
     var j
-    region.instructions = 0
     for (i = 0; i < order.length; i++) {
       node = order[i]
       if ((node.key & 1) === 0 && node.words > 0) {
-        code.push((node.pc & MEM_MASK) >> 2, node.words)
-        for (j = 0; j < node.words; j++) {
-          code.push(HEAP32[((node.pc & MEM_MASK) >> 2) + j])
-        }
-        region.instructions = region.instructions + node.words
+        size = size + (node.words + 2)
       }
     }
-    return new Int32Array(code)
+    if (jit_code.length - jit_codeEnd < size) {
+      jit_code = new Int32Array(Math.max(JIT_CODE_SIZE, size))
+      jit_codeEnd = 0
+    }
+    region.code = jit_code
+    region.codeStart = jit_codeEnd
+    for (i = 0; i < order.length; i++) {
+      node = order[i]
+      if ((node.key & 1) === 0 && node.words > 0) {
+        at = (node.pc & MEM_MASK) >> 2
+        jit_code[jit_codeEnd] = at
+        jit_code[jit_codeEnd + 1] = node.words
+        jit_codeEnd = jit_codeEnd + 2
+        for (j = 0; j < node.words; j++) {
+          jit_code[jit_codeEnd + j] = HEAP32[at + j]
+        }
+        jit_codeEnd = jit_codeEnd + node.words
+      }
+    }
+    region.codeEnd = jit_codeEnd
   }
 
   //### jitvfpu.js ##########################################################
@@ -12746,6 +13168,14 @@
       }
     }
 
+    // vfpu_cos_bits. JS: it returns the variable VFPU_NAN or an integer, and then
+    // the browser puts the integers that are not small in a box. Here the NaN is a
+    // constant.
+    function cosine(bits) {
+      var angle = vfpu_sin_reduce(bits)
+      return angle < 0 ? 0x7f800001 : vfpu_cos_from_reduced(angle, angle >> 24 !== 0)
+    }
+
     // The angle is not one of the registers of the result.
     function vrot(n, d, s, sineLane, cosineLane, negate) {
       var sine = vfpu_sin_bits(regsI[s]) ^ (negate << 31)
@@ -12754,7 +13184,7 @@
         regsI[VREGS[d + i]] = i === sineLane || sineLane === cosineLane ? sine : 0
       }
       if (cosineLane < n) {
-        regsI[VREGS[d + cosineLane]] = vfpu_cos_bits(regsI[s])
+        regsI[VREGS[d + cosineLane]] = cosine(regsI[s])
       }
     }
 
@@ -12794,7 +13224,7 @@
       [
         "VU19",
         function (d, s) {
-          regsI[d] = vfpu_cos_bits(regsI[s])
+          regsI[d] = cosine(regsI[s])
         },
       ],
       [
@@ -12985,6 +13415,31 @@
     }
   }
 
+  // sv.s and each lane of sv.q. JS: one that is not in a variable goes from V to
+  // the memory: "H32[a]=" "i=" "VI[n];", where the piece in the middle is left out
+  // if nothing else uses the variable.
+  function jit_storeLane(n, rs, imm) {
+    var index
+    var f
+    var i
+    var fPiece
+    var iPiece
+    if (!jit_fast || jit_state.x[n] !== null) {
+      jit_storeFloat(n, rs, imm)
+      return
+    }
+    index = jit_index(rs, imm, 2)
+    f = jit_temp("t")
+    i = jit_temp("i")
+    fPiece = jit_emitUnused(f, "V[" + (n - 32) + "]")
+    jit_emit("H32[" + index + "]=")
+    iPiece = jit_out.length
+    jit_unused[iPiece] = i
+    jit_emit(i + "=")
+    jit_emit("VI[" + (n - 32) + "];")
+    jit_state.x[n] = jit_value(f, i, fPiece, iPiece)
+  }
+
   // One VFPU instruction.
   function jit_vfpu(op, top, rs, rt, imm) {
     var n = GetVecSize(op)
@@ -13000,7 +13455,7 @@
         jit_loadFloat(32 + voffset[rt | ((op & 3) << 5)], rs, imm & ~3)
         return
       case 58: // sv.s
-        jit_storeFloat(32 + voffset[rt | ((op & 3) << 5)], rs, imm & ~3)
+        jit_storeLane(32 + voffset[rt | ((op & 3) << 5)], rs, imm & ~3)
         return
       case 54: // lv.q
         t = jit_vector(4, rt | ((op & 1) << 5))
@@ -13011,7 +13466,7 @@
       case 62: // sv.q
         t = jit_vector(4, rt | ((op & 1) << 5))
         for (i = 0; i < 4; i++) {
-          jit_storeFloat(32 + VFPU_VREGS[t + i], rs, (imm & ~3) + i * 4)
+          jit_storeLane(32 + VFPU_VREGS[t + i], rs, (imm & ~3) + i * 4)
         }
         return
       case 53: // lvl.q, lvr.q
@@ -13103,7 +13558,7 @@
         n,
         jit_state.c[rt] !== null
           ? jit_constant(jit_state.c[rt])
-          : jit_newBits("r" + rt)
+          : jit_newBits(jit_gpr[rt])
       )
     }
     return true
@@ -13135,7 +13590,7 @@
       return false
     }
     for (i = 0; i < n; i++) {
-      values.push(jit_math(jit_f(a[i]), sign, jit_f(b[i])))
+      values.push(jit_math(jit_term(a[i]), sign, jit_term(b[i])))
     }
     jit_destination(n, vd, values, jit_state.d)
     return true
@@ -13159,12 +13614,12 @@
     jit_emit(index + "=" + jit_index(rs, imm & ~3, 2) + ";")
     for (i = 0; i < 4; i++) {
       lane = 32 + VFPU_VREGS[t + (right ? i : 3 - i)]
-      v = "[" + index + (right ? "+" : "-") + i + "]"
+      v = "[" + index + (i === 0 ? "" : (right ? "+" : "-") + i) + "]"
       if (top === 61) {
         texts.push(
           jit_hasFloat(jit_read(lane))
-            ? "HF32" + v + "=" + jit_f(jit_read(lane)) + ";"
-            : "H32" + v + "=" + jit_i(jit_read(lane)) + ";"
+            ? "HF32" + v + "=" + jit_storedFloat(jit_read(lane)) + ";"
+            : "H32" + v + "=" + jit_storedBits(jit_read(lane)) + ";"
         )
       } else if (i === 0) {
         jit_write(lane, jit_newBits("H32" + v + "|0"))
@@ -13244,9 +13699,9 @@
         if (a === null) {
           return false
         }
-        b = jit_f(jit_read(32 + voffset[vt]))
+        b = jit_term(jit_read(32 + voffset[vt]))
         for (i = 0; i < n; i++) {
-          values.push(jit_math(jit_f(a[i]), "*", b))
+          values.push(jit_math(jit_term(a[i]), "*", b))
         }
         jit_destination(n, vd, values, jit_state.d)
         return true
@@ -13257,7 +13712,9 @@
         a = jit_source(3, vs, 0xe4)
         b = jit_source(3, vt, 0xe4)
         for (i = 0; i < 3; i++) {
-          values.push(jit_math(jit_f(a[(i + 1) % 3]), "*", jit_f(b[(i + 2) % 3])))
+          values.push(
+            jit_math(jit_term(a[(i + 1) % 3]), "*", jit_term(b[(i + 2) % 3]))
+          )
         }
         jit_destination(3, vd, values, jit_state.d)
         return true
@@ -13453,8 +13910,7 @@
             "=" +
             (type === 18 ? "ce(" : type === 19 ? "fl(" : "(") +
             y +
-            "*" +
-            Math.pow(2, kind) +
+            (kind === 0 ? "" : "*" + Math.pow(2, kind)) +
             ");"
         )
         if (type === 16) {
@@ -13716,16 +14172,16 @@
           minus = other < i
           values.push(
             jit_math(
-              jit_f(a[minus ? other : i]),
+              jit_term(a[minus ? other : i]),
               minus ? "-" : "+",
-              jit_f(a[minus ? i : other])
+              jit_term(a[minus ? i : other])
             )
           )
         }
         break
       case 4: // vocp
         for (i = 0; i < n; i++) {
-          values.push(jit_math("1", "-", jit_f(a[i])))
+          values.push(jit_math("1", "-", jit_term(a[i])))
         }
         break
       case 5: // vsocp
@@ -13733,7 +14189,7 @@
           return false
         }
         for (i = 0; i < n; i++) {
-          values.push(jit_saturateLane(jit_math("1", "-", jit_f(a[i])), 1))
+          values.push(jit_saturateLane(jit_math("1", "-", jit_term(a[i])), 1))
           values.push(jit_saturateLane(a[i], 1))
         }
         jit_destination(n * 2, vd, values, jit_state.d & 0xf00)
@@ -13823,12 +14279,12 @@
     }
     if (type < 20 || (type === 28 && kind === 0)) {
       // vmscl, vmmov
-      scale = type < 20 ? jit_f(jit_read(32 + voffset[vt])) : null
+      scale = type < 20 ? jit_term(jit_read(32 + voffset[vt])) : null
       for (i = 0; i < n * 4; i++) {
         if ((i & 3) < n) {
           values[i] = jit_read(32 + VFPU_MREGS[s + i])
           if (scale !== null) {
-            values[i] = jit_math(jit_f(values[i]), "*", scale)
+            values[i] = jit_math(jit_term(values[i]), "*", scale)
           }
         }
       }
@@ -14324,7 +14780,8 @@
 
   // --- Core/FileLoaders/LocalFileLoader.cpp ---
 
-  // The bytes of a File of the page, or null if they can not be read.
+  // The bytes of a File of the page as a text, for LocalFile_PutText, or null if
+  // they can not be read.
   //
   // JS: without workers, a request is the only way to get them at once, and it
   // only gives text. The byte put before them keeps the browser from taking the
@@ -14334,8 +14791,6 @@
     var request = new XMLHttpRequest()
     var url = ""
     var text = ""
-    var bytes
-    var i
     try {
       url = window.URL.createObjectURL(new Blob(["0", part]))
       request.open("GET", url, false)
@@ -14348,14 +14803,17 @@
     if (url) {
       window.URL.revokeObjectURL(url)
     }
-    if (text.length !== size + 1) {
-      return null
-    }
-    bytes = new Uint8Array(size)
+    return text.length === size + 1 ? text : null
+  }
+
+  // Fills out with the bytes of that text, from one of them on.
+  function LocalFile_PutText(text, position, out) {
+    var first = position + 1
+    var size = Math.min(out.length, text.length - first)
+    var i
     for (i = 0; i < size; i++) {
-      bytes[i] = text.charCodeAt(i + 1)
+      out[i] = text.charCodeAt(first + i)
     }
-    return bytes
   }
 
   // --- Core/FileLoaders/CachingFileLoader.cpp ---
@@ -14402,58 +14860,66 @@
     return this.filesize_
   }
 
-  // The bytes, that nobody writes in later: fewer than asked for at the end, or if
-  // the file can not be read.
+  // The bytes: fewer than asked for at the end, or if the file can not be read. Who
+  // keeps them for later takes a copy: the memory of a block is used again.
   CachingFileLoader.prototype.View = function (absolutePos, bytes) {
     var start = Math.min(Math.max(0, absolutePos), this.filesize_)
     var end = Math.min(start + bytes, this.filesize_)
     var first = Math.floor(start / CACHING_BLOCK_SIZE)
-    var last = Math.floor((end - 1) / CACHING_BLOCK_SIZE)
+    var pos = first * CACHING_BLOCK_SIZE
     var out
     var block
-    var pos
-    var i
     if (end <= start) {
       return new Uint8Array(0)
     }
-    if (first === last) {
-      block = this.ReadFromCache(first, last)
-      pos = first * CACHING_BLOCK_SIZE
-      out = block ? block.subarray(start - pos, end - pos) : new Uint8Array(0)
-    } else {
+    if (end > pos + CACHING_BLOCK_SIZE) {
       out = new Uint8Array(end - start)
-      for (i = first; i <= last; i++) {
-        block = this.ReadFromCache(i, last)
-        pos = i * CACHING_BLOCK_SIZE
-        if (!block) {
-          return out.subarray(0, Math.max(0, pos - start))
-        }
-        if (i === first) {
-          out.set(block.subarray(start - pos), 0)
-        } else {
-          out.set(i === last ? block.subarray(0, end - pos) : block, pos - start)
-        }
+      return out.subarray(0, this.ReadAt(start, end - start, out, 0))
+    }
+    block = this.ReadFromCache(first, first)
+    out = block ? block.subarray(start - pos, end - pos) : new Uint8Array(0)
+    this.StartReadAhead(first + 1)
+    return out
+  }
+
+  // From the blocks to their place, without a buffer in between.
+  CachingFileLoader.prototype.ReadAt = function (absolutePos, bytes, out, outPos) {
+    var start = Math.min(Math.max(0, absolutePos), this.filesize_)
+    var end = Math.min(start + bytes, this.filesize_)
+    var last = Math.floor((end - 1) / CACHING_BLOCK_SIZE)
+    var done = 0
+    var block
+    var from
+    var n
+    var i
+    if (end <= start) {
+      return 0
+    }
+    for (i = Math.floor(start / CACHING_BLOCK_SIZE); i <= last; i++) {
+      block = this.ReadFromCache(i, last)
+      if (!block) {
+        return done
       }
+      from = start + done - i * CACHING_BLOCK_SIZE
+      n = Math.min(CACHING_BLOCK_SIZE - from, end - start - done)
+      out.set(block.subarray(from, from + n), (outPos || 0) + done)
+      done = done + n
     }
     this.StartReadAhead(last + 1)
-    return out
+    return done
   }
 
   // A block. If it is not there, it is read with those that follow it up to last.
   // After an error it waits a little to ask again: a compressed game asks for each
   // sector, and thousands of requests that fail would stop the page.
   CachingFileLoader.prototype.ReadFromCache = function (i, last) {
-    var count
-    var bytes
+    var size
+    var text
     if (!this.blocks_[i] && Date.now() >= this.retryTime_) {
-      count = this.CountToRead(i, last)
-      bytes = LocalFile_Read(
-        this.file_,
-        i * CACHING_BLOCK_SIZE,
-        this.SizeOfBlocks(i, count)
-      )
-      if (bytes) {
-        this.SaveIntoCache(i, bytes)
+      size = this.SizeOfBlocks(i, this.CountToRead(i, last))
+      text = LocalFile_Read(this.file_, i * CACHING_BLOCK_SIZE, size)
+      if (text) {
+        this.SaveIntoCache(i, size, null, text)
       } else {
         this.retryTime_ = Date.now() + CACHING_RETRY_MS
         this.reportedError_ = true
@@ -14485,16 +14951,21 @@
     return Math.min(count * CACHING_BLOCK_SIZE, this.filesize_ - start)
   }
 
-  CachingFileLoader.prototype.SaveIntoCache = function (first, bytes) {
+  // What was read is in bytes, or in the text of a request.
+  CachingFileLoader.prototype.SaveIntoCache = function (first, size, bytes, text) {
     var i = first
+    var block
     var pos
-    for (pos = 0; pos < bytes.length; pos = pos + CACHING_BLOCK_SIZE) {
+    for (pos = 0; pos < size; pos = pos + CACHING_BLOCK_SIZE) {
       if (!this.blocks_[i]) {
-        this.MakeCacheSpace()
         // A copy, so that a block does not keep in memory all that was read with it.
-        this.blocks_[i] = new Uint8Array(
-          bytes.subarray(pos, pos + CACHING_BLOCK_SIZE)
-        )
+        block = this.MakeCacheSpace()
+        if (bytes) {
+          block.set(bytes.subarray(pos, pos + CACHING_BLOCK_SIZE))
+        } else {
+          LocalFile_PutText(text, pos, block)
+        }
+        this.blocks_[i] = block
         this.generation_ = this.generation_ + 1
         this.generations_[i] = this.generation_
         this.cached_.push(i)
@@ -14503,12 +14974,14 @@
     }
   }
 
-  // Takes out the block that was not used for the longest time.
+  // The memory for one more block. When there are enough it is that of the block
+  // that was not used for the longest time, which is taken out.
   CachingFileLoader.prototype.MakeCacheSpace = function () {
     var oldest = 0
+    var block
     var i
     if (this.cached_.length < CACHING_MAX_BLOCKS_CACHED) {
-      return
+      return new Uint8Array(CACHING_BLOCK_SIZE)
     }
     for (i = 1; i < this.cached_.length; i++) {
       if (
@@ -14517,9 +14990,11 @@
         oldest = i
       }
     }
+    block = this.blocks_[this.cached_[oldest]]
     this.blocks_[this.cached_[oldest]] = null
     this.cached_[oldest] = this.cached_[this.cached_.length - 1]
     this.cached_.pop()
+    return block
   }
 
   // Reads what comes next while the game goes on, so that it is there when the
@@ -14547,7 +15022,7 @@
       that.aheadRunning_ = false
       // Safari fills with zeros what it could not read.
       if (event.loaded === size) {
-        that.SaveIntoCache(i, new Uint8Array(reader.result))
+        that.SaveIntoCache(i, size, new Uint8Array(reader.result), "")
       }
     }
     // The game gets the error, if it asks for these bytes.
@@ -14575,7 +15050,7 @@
   function Identify_File(fileLoader) {
     var T = IdentifiedFileType
     var extension = fileLoader.GetFileExtension()
-    var head = fileLoader.View(0, 0x28)
+    var head = new Uint8Array(fileLoader.View(0, 0x28))
     // JS: a compressed image is known by its first bytes too. The page does not
     // give a name.
     var isDiscImage =
@@ -16075,6 +16550,8 @@
       }
     } catch (e) {
       ERROR_LOG("SaveState", "%s", e.message)
+      // zstd_decompress stopped half way: do not keep the file.
+      zstd_src = null
     }
     if (!out) {
       throw new Error(bad)
@@ -20744,8 +21221,8 @@
   var currentThread = 0
   var currentThreadPtr = null
   // When the running thread last changed, so each thread can be billed for the
-  // time it actually ran (nt.runForClocks).
-  var lastContextSwitchUs = 0
+  // time it actually ran (nt.runForClocks). In a typed array as ct_globalTimer.
+  var lastContextSwitchUs = new Float64Array(1)
   var idleThreadHackAddr = 0
   var threadReturnHackAddr = 0
   var hleReturnHackAddr = 0
@@ -20970,7 +21447,7 @@
     g_inCbCount = 0
     currentCallbackThreadID = 0
     readyCallbacksCount = 0
-    lastContextSwitchUs = 0
+    lastContextSwitchUs[0] = 0
     g_startThreadHandoff = 0
     g_inMipsCallReturn = false
     idleThreadHackAddr = kernelMemory.Alloc(blockSize, false, "threadrethack")
@@ -21190,7 +21667,7 @@
 
     if (p.mode === MODE_READ) {
       // Only on load: a save must not change what the game can observe.
-      lastContextSwitchUs = CoreTiming_GetGlobalTimeUs()
+      lastContextSwitchUs[0] = CoreTiming_GetGlobalTimeUs()
     }
     p.EndSection()
   }
@@ -23506,10 +23983,10 @@
     // thread, so bill it to that thread's runForClocks before we change over:
     // Crazy Taxi: Fare Wars samples its mp3 thread's run time to tell whether
     // the playback is wedged.
-    if (cur && nowUs > lastContextSwitchUs) {
-      cur.nt.runForClocks = cur.nt.runForClocks + (nowUs - lastContextSwitchUs)
+    if (cur && nowUs > lastContextSwitchUs[0]) {
+      cur.nt.runForClocks = cur.nt.runForClocks + (nowUs - lastContextSwitchUs[0])
     }
-    lastContextSwitchUs = nowUs
+    lastContextSwitchUs[0] = nowUs
 
     if (cur) {
       // It might just have been deleted.
@@ -28270,6 +28747,10 @@
   // Thread -> TLSPL uids (an array) for thread end.
   var tlsplThreadEndChecks = {}
 
+  // The memory of the user is still zeros: nothing has run since
+  // __KernelMemoryInit, and no program has been loaded.
+  var kernelmemory_userIsZero = false
+
   var SCE_KERNEL_HASCOMPILEDSDKVERSION = 0x1000
   var SCE_KERNEL_HASCOMPILERVERSION = 0x2000
 
@@ -28572,14 +29053,6 @@
     p.EndSection()
   }
 
-  function kernelmemory_zero(start, end) {
-    var i
-    end = end >>> 2
-    for (i = start >>> 2; i < end; i++) {
-      HEAP32[i] = 0
-    }
-  }
-
   function __KernelMemoryInit() {
     kernelMemory.Init(
       PSP_GetKernelMemoryBase(),
@@ -28597,8 +29070,21 @@
       false
     )
 
-    kernelmemory_zero(PSP_GetKernelMemoryBase(), PSP_GetKernelMemoryEnd())
-    kernelmemory_zero(PSP_GetUserMemoryBase(), PSP_GetUserMemoryEnd())
+    // JS: a new memory is zeros already, and a page that nobody writes takes no
+    // memory of the computer. After a sceKernelLoadExec it has to be cleared.
+    if (!memory_isNew) {
+      Memory_Memset(
+        PSP_GetKernelMemoryBase(),
+        0,
+        PSP_GetKernelMemoryEnd() - PSP_GetKernelMemoryBase()
+      )
+      Memory_Memset(
+        PSP_GetUserMemoryBase(),
+        0,
+        PSP_GetUserMemoryEnd() - PSP_GetUserMemoryBase()
+      )
+    }
+    memory_isNew = false
     INFO_LOG("sceKernel", "Kernel and user memory pools initialized")
 
     kernelmemory_flags = 0
@@ -28629,6 +29115,7 @@
     // lwmutex, suspend intr, etc.) Allocating this block is necessary to have
     // the same memory semantics as real firmware.
     userMemory.AllocAt(PSP_GetUserMemoryBase(), 0x4000, "usersystemlib")
+    kernelmemory_userIsZero = true
   }
 
   function __KernelMemoryDoState(p) {
@@ -34934,6 +35421,7 @@
     __KernelLoadReset()
 
     module = __KernelLoadModule(data, filename, result)
+    kernelmemory_userIsZero = false
     if (!module || module.isFake) {
       if (module) {
         module.Cleanup()
@@ -37192,6 +37680,8 @@
     var exportsLibraries
     var phdrEnd
     var shdrEnd
+    var isZero
+    var written = 0
     var i
     var p
     var s
@@ -37326,6 +37816,12 @@
       this.entryPoint = (this.entryPoint + this.vaddr) >>> 0
     }
 
+    // JS: the first program finds zeros in the block that it got. What its segments
+    // leave empty is not written again, since a page that nobody writes takes no
+    // memory of the computer.
+    isZero = kernelmemory_userIsZero && memblock === userMemory
+    kernelmemory_userIsZero = false
+
     // First, the bytes.
     baseAddress = this.bRelocate ? this.vaddr : 0
     for (i = 0; i < this.segments.length; i++) {
@@ -37346,7 +37842,16 @@
         ERROR_LOG("Loader", "Bad ELF segment at %08x", this.segmentVAddr[i])
         continue
       }
-      Memory_Memset(this.segmentVAddr[i] + p.filesz, 0, p.memsz - p.filesz)
+      n = this.segmentVAddr[i] + p.filesz
+      if (
+        !isZero ||
+        n < written ||
+        n < this.vaddr ||
+        this.segmentVAddr[i] + p.memsz > this.vaddr + this.totalSize
+      ) {
+        Memory_Memset(n, 0, p.memsz - p.filesz)
+      }
+      written = Math.max(written, n)
       Memory_MemcpyFrom(
         this.segmentVAddr[i],
         data.subarray(p.offset, p.offset + p.filesz)
@@ -41266,6 +41771,7 @@
     decryptedSize = magic
       ? DecompressKL4E(out, data)
       : inflate(16 + MAX_WBITS, data, 0, data.length, out, 0, maxElfSize)
+    kl4e_in = null
     if (decryptedSize < 0) {
       ERROR_LOG(
         "sceModule",
@@ -45376,21 +45882,32 @@
       return this.filesize
     },
     ReadBytes: function (position, size, pointer, offset) {
-      var bytes = this.fileLoader.View(position, size)
+      var isAddress = typeof pointer === "number"
+      var out = isAddress ? HEAPU8 : pointer
+      var start = isAddress ? Memory_Offset(pointer) + offset : offset
       var end = position + size
-      var next = position + bytes.length
+      var bytes
+      var got
+      var next
       var part
-      fs_put(pointer, offset, bytes)
-      if (bytes.length === size) {
+      if (start + size <= out.length) {
+        got = this.fileLoader.ReadAt(position, size, out, start)
+      } else {
+        bytes = this.fileLoader.View(position, size)
+        got = bytes.length
+        fs_put(pointer, offset, bytes)
+      }
+      if (got === size) {
         return true
       }
+      next = position + got
       DEBUG_LOG("FileSystem", "Could not read %d bytes", size)
       // Only the first and the last sector, if they are not whole, are read into a
       // buffer that was cleared. The others that are not there stay as they were.
       part = position % ISO_SECTOR ? alignUp(position, ISO_SECTOR) : position
       part = Math.min(end, part)
       if (next < part) {
-        iso_putZeros(pointer, offset + bytes.length, part - next)
+        iso_putZeros(pointer, offset + got, part - next)
         next = part
       }
       part = Math.max(end - (end % ISO_SECTOR), next)
@@ -45448,7 +45965,8 @@
       throw new Error("Invalid " + name + " header (index table is truncated).")
     }
     // Not a Uint32Array over the file: the index may not be aligned there.
-    this.index = fileLoader.View(24, indexBytes)
+    this.index = new Uint8Array(indexBytes)
+    fileLoader.ReadAt(24, indexBytes, this.index, 0)
     lastIndexPos = (iso_u32(this.index, this.numFrames * 4) & 0x7fffffff) >>> 0
     if (this.framePos(lastIndexPos) > fileLoader.FileSize()) {
       throw new Error(
@@ -50906,19 +51424,24 @@
     return out
   }
 
-  // { name: Uint8Array }, with those of the page in front of ours.
+  // { name: Uint8Array }, with those of the page in front of ours. Nobody writes in
+  // them: flash0: and PGF use the same buffer, that has zeros at the end for PGF.
   function flash0_GetFonts() {
     var fonts = {}
     var given = g_Config.fonts || {}
     var name
+    var packed
+    var size
+    var out
     if (!flash0_fonts) {
       flash0_fonts = {}
       for (name in flash0_fontData) {
         if (flash0_fontData.hasOwnProperty(name)) {
-          flash0_fonts[name] = inflateRaw(
-            flash0_decodeBase64(flash0_fontData[name][1]),
-            flash0_fontData[name][0]
-          )
+          packed = flash0_decodeBase64(flash0_fontData[name][1])
+          size = flash0_fontData[name][0]
+          out = new Uint8Array(pgf_wordCount(size) * 4)
+          inflate(-MAX_WBITS, packed, 0, packed.length, out, 0, size)
+          flash0_fonts[name] = out.subarray(0, size)
         }
       }
       flash0_fontData = null
@@ -63658,6 +64181,7 @@
     var name = this.inFileNames[this.readFiles]
     var inputFileName = "disc0:/PSP_GAME/INSDIR/" + name
     var outputFileName = this.GetGameDataInstallFileName(name)
+    var system
 
     this.currentInputFile = pspFileSystem_OpenFile(inputFileName, FILEACCESS_READ)
     if (this.currentInputFile < 0) {
@@ -63682,6 +64206,16 @@
     }
 
     this.currentInputBytesLeft = pspFileSystem_GetFileInfo(inputFileName).size
+
+    // JS: the memory stick is in memory. With room for the whole file it does not grow
+    // while it is written, with a copy each time.
+    system = pspFileSystem_GetHandleOwner(this.currentOutputFile)
+    if (system && this.currentInputBytesLeft > 0) {
+      fs_reserve(
+        system.entries[this.currentOutputFile].node,
+        this.currentInputBytesLeft
+      )
+    }
   }
 
   PSPGamedataInstallDialog.prototype.CopyCurrentFileData = function () {
@@ -64505,7 +65039,6 @@
   var ppge_FONT_SAMPLE_WIDTH = 556.1
   var ppge_fontStretch = 1
   var ppge_fontReady = false
-  var ppge_fontStyle = null
   var PPGE_MAX_TEXT_LENGTH = 4096
 
   var ppge_textDrawerInited = false
@@ -64522,19 +65055,45 @@
     )
   }
 
+  // JS: gives the browser the font as bytes. With a rule of CSS it would keep the
+  // base64 too, in the text of the style and in the address. False: it can not.
+  function ppge_AddFontFace() {
+    var Face = window["FontFace"]
+    var fonts = document["fonts"]
+    var face
+    if (!Face || !fonts || !fonts["add"]) {
+      return false
+    }
+    try {
+      face = new Face("PPGe Roboto", flash0_decodeBase64(ppge_fontData).buffer)
+      if (face["status"] === "error") {
+        return false
+      }
+      fonts["add"](face)
+    } catch (err) {
+      return false
+    }
+    return true
+  }
+
   function ppge_LoadFont() {
-    if (typeof document === "undefined" || ppge_fontStyle) {
+    var style
+    if (typeof document === "undefined" || ppge_fontData === null) {
       return
     }
-    ppge_fontStyle = document.createElement("style")
-    ppge_fontStyle.appendChild(
-      document.createTextNode(
-        '@font-face { font-family: "PPGe Roboto"; src: url("data:font/ttf;base64,' +
-          ppge_fontData +
-          '") format("truetype"); }'
+    if (!ppge_AddFontFace()) {
+      style = document.createElement("style")
+      style.appendChild(
+        document.createTextNode(
+          '@font-face { font-family: "PPGe Roboto"; src: url("data:font/ttf;base64,' +
+            ppge_fontData +
+            '") format("truetype"); }'
+        )
       )
-    )
-    document.getElementsByTagName("head")[0].appendChild(ppge_fontStyle)
+      document.getElementsByTagName("head")[0].appendChild(style)
+    }
+    // The page has it now: it is not used again, not even by another game.
+    ppge_fontData = null
     // Measuring makes the browser load it.
     ppge_HasTextDrawer()
   }
@@ -66507,6 +67066,7 @@
     this.glyphs = []
     this.shadowGlyphs = []
     this.charmap = null
+    this.charmapBits = null // that of the file, until loadTables
     this.charPointers = null
     this.firstGlyph = 0
     // Set from old saved states, where shadowGlyphs is per glyph.
@@ -66571,6 +67131,11 @@
     return Math.floor((length * bpe + 31) / 32) * 4
   }
 
+  // The words of a file of that size, with the slack of fontData.
+  function pgf_wordCount(dataSize) {
+    return ((dataSize + 3) >> 2) + (PGF_FONT_DATA_PADDING >> 2)
+  }
+
   function pgf_getTable(words, word, bpe, length) {
     var table = new Int32Array(length)
     var base = word * 32
@@ -66581,11 +67146,32 @@
     return table
   }
 
+  // The glyph of each character, 65535 without one. JS: in 16 bits if they fit.
+  function pgf_readCharmap(h, words) {
+    var length = h.charMapLength
+    var table =
+      h.charPointerLength > 65536 ? new Int32Array(length) : new Uint16Array(length)
+    var bpe = h.charMapBpe
+    var i
+    var v
+    for (i = 0; i < length; i++) {
+      v = pgf_getBits(bpe, words, bpe * i)
+      table[i] = v >>> 0 >= h.charPointerLength ? 65535 : v
+    }
+    return table
+  }
+
   // data is a Uint8Array. fixConverterMetrics: make up the metrics that a
-  // ttf2pgf font lacks, for the ones standing in for the firmware's.
-  PGF.prototype.ReadPtr = function (data, fixConverterMetrics) {
+  // ttf2pgf font lacks, for the ones standing in for the firmware's. shared: nobody
+  // will write in data, and it is not copied if its buffer has the slack.
+  PGF.prototype.ReadPtr = function (data, fixConverterMetrics, shared) {
     var dataSize = data.length
-    var words = new Int32Array(((dataSize + 3) >> 2) + (PGF_FONT_DATA_PADDING >> 2))
+    var wordCount = pgf_wordCount(dataSize)
+    var inPlace =
+      shared && data.byteOffset === 0 && data.buffer.byteLength >= wordCount * 4
+    var words = inPlace
+      ? new Int32Array(data.buffer, 0, wordCount)
+      : new Int32Array(wordCount)
     var bytes = new Uint8Array(words.buffer)
     var h
     var word = PGF_HEADER_SIZE >> 2
@@ -66598,7 +67184,9 @@
     var shadowMap
     var shorts
     var i
-    bytes.set(data)
+    if (!inPlace) {
+      bytes.set(data)
+    }
     h = pgf_readHeader(bytes, words)
     this.header = h
     if (dataSize < PGF_HEADER_SIZE) {
@@ -66672,14 +67260,9 @@
     this.charmapCompressionTable2 = shorts.subarray(word * 2, (word + len2) * 2)
     word = word + len2
 
-    this.charmap = pgf_getTable(words, word, h.charMapBpe, h.charMapLength)
+    this.charmapBits = words.subarray(word, word + (charMapSize >> 2))
     word = word + (charMapSize >> 2)
-    this.charPointers = pgf_getTable(
-      words,
-      word,
-      h.charPointerBpe,
-      h.charPointerLength
-    )
+    this.charPointers = words.subarray(word, word + (charPointerSize >> 2))
     word = word + (charPointerSize >> 2)
     if (word * 4 >= dataSize) {
       return false
@@ -66688,12 +67271,6 @@
     this.fontData = words.subarray(word)
     this.fontDataSize = dataSize - word * 4
     this.firstGlyph = h.firstGlyph
-    for (i = 0; i < h.charMapLength; i++) {
-      if (this.charmap[i] >>> 0 >= h.charPointerLength) {
-        this.charmap[i] = 65535
-      }
-    }
-    this.glyphs = new Array(h.charPointerLength)
 
     // One shadow for each shadow ID. The map holds a character for each, and
     // the bitmap of the shadow is stored right after the glyph of that one.
@@ -66703,6 +67280,16 @@
       this.shadowGlyphs.push(shadowMap[i])
     }
     return true
+  }
+
+  // JS: the tables that a font needs once it is opened. The library reads the 18
+  // fonts of the system when it starts, and most games open one or two.
+  PGF.prototype.loadTables = function () {
+    if (this.charmapBits) {
+      this.charmap = pgf_readCharmap(this.header, this.charmapBits)
+      this.charmapBits = null
+      this.glyphs = new Array(this.header.charPointerLength)
+    }
   }
 
   var pgf_glyphFields = [
@@ -66792,6 +67379,7 @@
     var bytes = new Uint8Array(PGF_HEADER_SIZE)
     var size
     var words
+    var charmap
     s = p.Section("PGF", 3, 1)
     if (!s) {
       return
@@ -66810,7 +67398,7 @@
       words = ((size + 3) >> 2) + (PGF_FONT_DATA_PADDING >> 2)
       this.fontData = new Int32Array(words)
       this.fontDataSize = size
-      this.charPointers = new Int32Array(0)
+      this.charPointers = null // the state has all the glyphs
       this.fixConverterMetrics_ = false
     }
     if (size) {
@@ -66835,7 +67423,10 @@
     )
     // charmap_compr: nothing uses it.
     pgf_doInts(p, new Int32Array(this.header.revision === 3 ? 28 : 4))
-    this.charmap = pgf_doInts(p, this.charmap || new Int32Array(0))
+    charmap = pgf_doInts(p, new Int32Array(this.charmap || 0))
+    if (p.mode !== MODE_WRITE) {
+      this.charmap = charmap
+    }
     this.glyphs = this.doGlyphs(p, false, s)
     this.shadowGlyphs = this.doGlyphs(p, true, s)
     this.firstGlyph = Do_s32(p, this.firstGlyph)
@@ -66845,21 +67436,26 @@
     p.EndSection()
   }
 
-  PGF.prototype.validPointer = function (index) {
-    return (
-      index >= 0 &&
-      index < this.charPointers.length &&
-      this.charPointers[index] >= 0 &&
-      this.charPointers[index] <= this.fontDataSize / 4
-    )
+  // The word of fontData where a glyph starts, below 0 if it is not right. JS:
+  // charPointers has the bits of the file: each one is read once, for its glyph.
+  PGF.prototype.charPointerAt = function (index) {
+    var bpe = this.header.charPointerBpe
+    var pointer
+    if (!this.charPointers || index < 0 || index >= this.header.charPointerLength) {
+      return -1
+    }
+    pointer = pgf_getBits(bpe, this.charPointers, bpe * index)
+    return pointer <= this.fontDataSize / 4 ? pointer : -1
   }
 
   PGF.prototype.glyphAt = function (index) {
     var glyph = this.glyphs[index]
+    var pointer
     if (!glyph) {
       glyph = pgf_newGlyph()
-      if (this.validPointer(index)) {
-        this.ReadCharGlyph(this.charPointers[index] * 32, glyph)
+      pointer = this.charPointerAt(index)
+      if (pointer >= 0) {
+        this.ReadCharGlyph(pointer * 32, glyph)
       }
       this.glyphs[index] = glyph
     }
@@ -66869,12 +67465,12 @@
   // The bitmap of the shadow with that ID, its direction and placement.
   PGF.prototype.shadowAt = function (id) {
     var glyph = this.shadowGlyphs[id]
-    var index
+    var pointer
     if (typeof glyph === "number") {
-      index = this.GlyphIndex(glyph)
+      pointer = this.charPointerAt(this.GlyphIndex(glyph))
       glyph = pgf_newGlyph()
-      if (this.validPointer(index)) {
-        this.ReadShadowGlyph(this.charPointers[index] * 32, glyph)
+      if (pointer >= 0) {
+        this.ReadShadowGlyph(pointer * 32, glyph)
       }
       this.shadowGlyphs[id] = glyph
     }
@@ -67755,8 +68351,8 @@
   }
 
   // data is a Uint8Array, null for one that comes from a saved state; entry, one of
-  // fontRegistry, for the internal fonts.
-  function Font(data, entry) {
+  // fontRegistry, for the internal fonts; shared, whether nobody will write in data.
+  function Font(data, entry, shared) {
     var s = font_newStyle()
     var h
     this.pgf_ = new PGF()
@@ -67767,7 +68363,7 @@
       this.valid_ = false
       return
     }
-    this.valid_ = this.pgf_.ReadPtr(data, !!entry)
+    this.valid_ = this.pgf_.ReadPtr(data, !!entry, !!shared)
     if (entry) {
       s.fontH = entry[0] / 64
       s.fontV = entry[1] / 64
@@ -67856,6 +68452,7 @@
         return
       }
       this.font_ = internalFonts[index]
+      this.font_.pgf_.loadTables()
     }
     this.handle_ = Do_u32(p, this.handle_)
     this.open_ = s >= 2 ? Do_bool(p, this.open_) : this.fontLibID_ !== -1
@@ -68243,6 +68840,7 @@
       return null
     }
     if (this.fontRefCount_[index] === 0) {
+      font.pgf_.loadTables()
       loadedFont = new LoadedFont(font, mode, this.id_, this.fonts_[index])
       fontMap[loadedFont.handle_] = loadedFont
     } else {
@@ -68341,6 +68939,25 @@
     return font.open_ || allowClosed ? font : null
   }
 
+  // The bytes of a font of flash0:, or null. JS: those of the file, not a copy: the
+  // array of flash0_GetFonts until somebody writes in it (fs_reserve). The file is
+  // opened because the handles are counted.
+  function font_readFlash0(filename) {
+    var handle = pspFileSystem_OpenFile(
+      filename,
+      FILEACCESS_READ | FILEACCESS_PPSSPP_QUIET
+    )
+    var node
+    var data
+    if (handle < 0) {
+      return null
+    }
+    node = pspFileSystem_GetHandleOwner(handle).entries[handle].node
+    pspFileSystem_CloseFile(handle)
+    data = node.data || new Uint8Array(0)
+    return node.size === data.length ? data : data.subarray(0, node.size)
+  }
+
   // The fonts come from the folder of the game, then from the memory stick
   // (PSP/flash0/font), or flash0:/font, and then from flash0fonts.js.
   // JS: PPSSPP also takes the real fonts out of the firmware updater of the
@@ -68376,16 +68993,15 @@
       entry = fontRegistry[i]
       data = pspFileSystem_ReadEntireFile(gameFontPath + entry[6], true)
       if (!data) {
-        data = pspFileSystem_ReadEntireFile(
-          (overrides ? fontOverridePath : nandFontPath) + entry[6],
-          true
-        )
+        data = overrides
+          ? pspFileSystem_ReadEntireFile(fontOverridePath + entry[6], true)
+          : font_readFlash0(nandFontPath + entry[6])
       }
       if (!data && assets.hasOwnProperty(entry[6])) {
         data = assets[entry[6]]
       }
       if (data) {
-        internalFonts.push(new Font(data, entry))
+        internalFonts.push(new Font(data, entry, data === assets[entry[6]]))
       } else if (!entry[10]) {
         WARN_LOG("sceFont", "Font file not found: %s", entry[6])
       }
@@ -72157,6 +72773,7 @@
   var webaudio_read = 0
   var webaudio_frac = 0 // of a frame, when the context has another rate
   var webaudio_block = WA_BLOCK
+  var webaudio_need = 0 // the frames of the ring that a block reads
   var webaudio_next = 0 // the frame of the context where the next block goes
   var webaudio_started = false // blocks are following one another
   var webaudio_low = WA_LOW_MS
@@ -72212,6 +72829,8 @@
       webaudio_gain.connect(webaudio_ctx.destination)
       rate = webaudio_ctx.sampleRate
       webaudio_block = WA_BLOCK * Math.max(1, Math.round(rate / 48000))
+      // With those of its fade.
+      webaudio_need = Math.ceil((webaudio_block + WA_FADE) * (WA_RATE / rate)) + 4
       webaudio_buffers = []
       for (i = 0; i < WA_BUFFERS; i++) {
         webaudio_buffers.push(
@@ -72424,19 +73043,22 @@
   // Schedules all the blocks that there is sound for.
   function webaudio_schedule() {
     var ctx = webaudio_ctx
-    var rate = ctx.sampleRate
-    var now = ctx.currentTime
-    var step = WA_RATE / rate
-    // The frames of the ring that a block reads, with those of its fade.
-    var need = Math.ceil((webaudio_block + WA_FADE) * step) + 4
+    var need = webaudio_need
     var available = webaudio_write - webaudio_read
+    var rate
+    var now
+    var step
     var lead
     var jump
     var gap
 
+    // 7 of every 8 calls end here: nothing is asked of the context before.
     if (available < need) {
       return
     }
+    rate = ctx.sampleRate
+    now = ctx.currentTime
+    step = WA_RATE / rate
 
     // A slow computer pushes the sound of a frame every 30 or 50 ms: what is
     // scheduled must last more than that.
@@ -72840,7 +73462,11 @@
   }
 
   // The voices that play an ATRAC3 context of sceAtrac.
-  var SASATRAC3_QUEUE_SIZE = 0x10000 // samples: BufferQueue has 0x20000 bytes
+  //
+  // JS: in samples. BufferQueue has 0x20000 bytes, but never more than 10257 samples
+  // in it: a frame (2048 at most) is only added while there are fewer than those of
+  // one call, which are at most the 8210 of mixTemp_.
+  var SASATRAC3_QUEUE_SIZE = 0x4000
 
   function SasAtrac3() {
     this.contextAddr_ = 0
@@ -74492,7 +75118,7 @@
   function SasReverb() {
     var n = (SASREVERB_UPSAMPLE_HISTORY + SASREVERB_MAX_INPUT_FRAMES) * 2
     var i
-    this.workspace_ = new Int16Array(SASREVERB_BUFSIZE)
+    this.workspace_ = null // made by the first SetPreset that is not -1
     this.data_ = {}
     for (i = 0; i < SASREVERB_FIELDS.length; i++) {
       this.data_[SASREVERB_FIELDS[i]] = 0
@@ -74514,12 +75140,19 @@
   }
 
   SasReverb.prototype.SetPreset = function (preset) {
+    var start
     if (preset >= -1 && preset < sasreverb_presets.length) {
       this.preset_ = preset
     }
     if (this.preset_ !== -1) {
-      this.pos_ = SASREVERB_BUFSIZE - sasreverb_presets[this.preset_][0]
-      fillArray(this.workspace_, 0)
+      start = SASREVERB_BUFSIZE - sasreverb_presets[this.preset_][0]
+      this.pos_ = start
+      if (!this.workspace_) {
+        this.workspace_ = new Int16Array(SASREVERB_BUFSIZE)
+      }
+      // sasreverb_wrap never leaves the ring of the preset, so what is before it is
+      // neither read nor written.
+      fillArray(this.workspace_, 0, start)
       fillArray(this.wet_, 0, 0, SASREVERB_UPSAMPLE_HISTORY * 2)
       fillArray(this.sendEven_, 0, 0, SASREVERB_UPSAMPLE_HISTORY * 2)
       fillArray(this.sendOdd_, 0, 0, SASREVERB_UPSAMPLE_HISTORY * 2)
@@ -74566,8 +75199,12 @@
     d.vWALL = sasreverb_s16(-(this.feedback_ << 8))
   }
 
+  // Forwards, as the two parts can overlap.
   function sasreverb_moveHistory(a, count) {
-    a.set(a.subarray(count * 2, (count + SASREVERB_UPSAMPLE_HISTORY) * 2))
+    var i
+    for (i = 0; i < SASREVERB_UPSAMPLE_HISTORY * 2; i++) {
+      a[i] = a[count * 2 + i]
+    }
   }
 
   // Writes count * 2 frames at 44 kHz from the count newest frames in wet. Even
@@ -83090,6 +83727,8 @@
   // Atrac3Standalone.cpp. ATRAC3 and ATRAC3+. jointStereo is all that counts in
   // the extra data of an ATRAC3 stream.
   function Atrac3Audio(audioType, channels, blockAlign, jointStereo) {
+    var samples =
+      audioType === PSP_CODEC_AT3PLUS ? ATRAC3P_FRAME_SAMPLES : AT3_SAMPLES_PER_FRAME
     this.audioType_ = audioType
     this.channels_ = channels < 1 ? 1 : channels > 2 ? 2 : channels
     this.blockAlign_ = blockAlign
@@ -83114,7 +83753,8 @@
         this.codecFailed_ = true
       }
     }
-    this.buffers_ = [new Float32Array(4096), new Float32Array(4096)]
+    // JS: a frame of each channel. PPSSPP has 4096 floats, that are not used.
+    this.buffers_ = [new Float32Array(samples), new Float32Array(samples)]
   }
 
   Atrac3Audio.prototype.IsOK = function () {
@@ -91307,6 +91947,7 @@
     this.closed = true
     this.CloseDecoder()
     this.units = []
+    this.pool = []
     if (this.timer) {
       clearTimeout(this.timer)
       this.timer = 0
@@ -91315,6 +91956,23 @@
       this.failing = true
       this.FailPending()
     }
+  }
+
+  // JS: with no video left, what all of them share goes too (up to 1 MB). The next
+  // one makes it again, once, when it makes its decoder. A canvas of no size gives
+  // its pixels back without waiting for the garbage collector.
+  function avc_FreeBuffers() {
+    if (avc_streams.length) {
+      return
+    }
+    avc_black = null
+    if (avc_canvas) {
+      avc_canvas.width = 0
+      avc_canvas.height = 0
+    }
+    csc_scratch = null
+    csc_row = null
+    g_untileScratch = null
   }
 
   // Nobody waits any more, whoever it was.
@@ -91382,6 +92040,7 @@
     this.stream.Close()
     this.pictures = []
     this.decoded = []
+    avc_FreeBuffers()
   }
 
   AvcDecoder.prototype.Queue = function (picture) {
@@ -101191,13 +101850,16 @@
   var gpu_interruptRunning = false
   var gpu_state = GPUSTATE_RUNNING // gpuState
   var gpu_isbreak = false
-  var gpu_drawCompleteTicks = 0
-  var gpu_busyTicks = 0
+  // JS: the four that hold ticks are arrays of one number: a variable makes an
+  // object for each big number that it gets, and these change with every piece of a
+  // list.
+  var gpu_drawCompleteTicks = new Float64Array(1)
+  var gpu_busyTicks = new Float64Array(1)
   var gpu_downcount = 0
-  var gpu_startingTicks = 0
+  var gpu_startingTicks = new Float64Array(1)
   var gpu_cycleLastPC = 0
   var gpu_cyclesExecuted = 0
-  var gpu_paceListStartTicks = 0
+  var gpu_paceListStartTicks = new Float64Array(1)
   var gpu_interruptsEnabled = false
   var gpu_displayResized = false
   var gpu_renderResized = false
@@ -101932,8 +102594,8 @@
     gpu_currentList = null
     gpu_interruptRunning = false
     gpu_isbreak = false
-    gpu_drawCompleteTicks = 0
-    gpu_busyTicks = 0
+    gpu_drawCompleteTicks[0] = 0
+    gpu_busyTicks[0] = 0
     gpu_interruptsEnabled = true
     gpu_videos = []
   }
@@ -102285,7 +102947,7 @@
       if (__IsInInterrupt()) {
         return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT
       }
-      if (gpu_drawCompleteTicks > CoreTiming_GetTicks()) {
+      if (gpu_drawCompleteTicks[0] > CoreTiming_GetTicks()) {
         __GeWaitCurrentThread(GPU_SYNC_DRAW, 1, "GeDrawSync")
       } else {
         for (i = 0; i < GPU_DISPLAY_LIST_MAX_COUNT; ++i) {
@@ -102519,12 +103181,12 @@
       gpu_dlQueue.push(id)
       // This can come from the finish callback of what was the last list, so
       // we're not done after all.
-      gpu_drawCompleteTicks = Infinity
+      gpu_drawCompleteTicks[0] = Infinity
     } else {
       dl.state = PSP_GE_DL_STATE_RUNNING
       gpu_currentList = dl
       gpu_dlQueue.unshift(id)
-      gpu_drawCompleteTicks = Infinity
+      gpu_drawCompleteTicks[0] = Infinity
       gpu_runList = true
     }
     gpuStats.perFrame.numEnqueue = gpuStats.perFrame.numEnqueue + 1
@@ -102595,7 +103257,7 @@
         list.state = PSP_GE_DL_STATE_RUNNING
         list.signal = PSP_GE_SIGNAL_NONE
         // We have a list now, so it's not complete.
-        gpu_drawCompleteTicks = Infinity
+        gpu_drawCompleteTicks[0] = Infinity
       } else {
         list.state = PSP_GE_DL_STATE_QUEUED
         list.signal = PSP_GE_SIGNAL_NONE
@@ -102747,13 +103409,13 @@
   function gpu_ProcessDLQueue() {
     var listIndex
     var list
-    gpu_startingTicks = CoreTiming_GetTicks()
+    gpu_startingTicks[0] = CoreTiming_GetTicks()
     gpu_cyclesExecuted = 0
     // Still busy with earlier work (e.g. the part of a list before its stall
     // address): run the list now, but account for its time from when the GE gets
     // free.
-    if (gpu_startingTicks < gpu_busyTicks) {
-      gpu_cyclesExecuted = gpu_busyTicks - gpu_startingTicks
+    if (gpu_startingTicks[0] < gpu_busyTicks[0]) {
+      gpu_cyclesExecuted = gpu_busyTicks[0] - gpu_startingTicks[0]
     }
     while (gpu_dlQueue.length !== 0) {
       listIndex = gpu_dlQueue[0]
@@ -102773,7 +103435,7 @@
         gstate_Save(list.context)
       }
       if (!list.started) {
-        gpu_paceListStartTicks = gpu_startingTicks + gpu_cyclesExecuted
+        gpu_paceListStartTicks[0] = gpu_startingTicks[0] + gpu_cyclesExecuted
       }
       list.started = true
       gstate_c.offsetAddr = list.offsetAddr
@@ -102828,9 +103490,9 @@
             // That was all the drawing there is though, and this is when it was
             // done. A sceGeDrawSync that comes after this, but before we get to
             // deliver the interrupt, shouldn't wait.
-            gpu_drawCompleteTicks = gpu_startingTicks + gpu_cyclesExecuted
-            gpu_busyTicks = Math.max(gpu_busyTicks, gpu_drawCompleteTicks)
-            __GeTriggerSync(GPU_SYNC_DRAW, 1, gpu_drawCompleteTicks)
+            gpu_drawCompleteTicks[0] = gpu_startingTicks[0] + gpu_cyclesExecuted
+            gpu_busyTicks[0] = Math.max(gpu_busyTicks[0], gpu_drawCompleteTicks[0])
+            __GeTriggerSync(GPU_SYNC_DRAW, 1, gpu_drawCompleteTicks[0])
           }
           return
         }
@@ -102842,9 +103504,9 @@
           // Resume work on this same display list later. The GE is still busy with
           // what it has done so far, so the next run starts after that, not when
           // the stall is lifted.
-          gpu_busyTicks = Math.max(
-            gpu_busyTicks,
-            gpu_startingTicks + gpu_cyclesExecuted
+          gpu_busyTicks[0] = Math.max(
+            gpu_busyTicks[0],
+            gpu_startingTicks[0] + gpu_cyclesExecuted
           )
         }
         return
@@ -102858,9 +103520,9 @@
       }
     }
     gpu_currentList = null
-    gpu_drawCompleteTicks = gpu_startingTicks + gpu_cyclesExecuted
-    gpu_busyTicks = Math.max(gpu_busyTicks, gpu_drawCompleteTicks)
-    __GeTriggerSync(GPU_SYNC_DRAW, 1, gpu_drawCompleteTicks)
+    gpu_drawCompleteTicks[0] = gpu_startingTicks[0] + gpu_cyclesExecuted
+    gpu_busyTicks[0] = Math.max(gpu_busyTicks[0], gpu_drawCompleteTicks[0])
+    __GeTriggerSync(GPU_SYNC_DRAW, 1, gpu_drawCompleteTicks[0])
   }
 
   // Runs the word again as if it had just come (ExecuteOp).
@@ -102868,13 +103530,15 @@
     var cmd = op >>> 24
     var flags = gpu_cmdFlags[cmd]
     if (flags & FLAG_EXECUTE || (diff !== 0 && flags & FLAG_EXECUTEONCHANGE)) {
-      gpu_ExecuteCmd(cmd, op, diff)
+      gpu_ExecuteCmd(cmd, op & 0x00ffffff, diff)
     } else if (diff !== 0) {
       gstate_c.dirty |= gpu_cmdDirty[cmd]
     }
   }
 
   // The commands with a function. The numbers are those of ge_constants.h.
+  // JS: op comes without the command: whole, those from 0x40 on don't fit in the 31
+  // bits of a small number, and each call would make an object for it.
   function gpu_ExecuteCmd(cmd, op, diff) {
     switch (cmd) {
       case 0x01: // VADDR
@@ -103031,7 +103695,7 @@
       }
       list.pc = pc
       gpu_downcount = dc
-      gpu_ExecuteCmd(cmd, op, diff)
+      gpu_ExecuteCmd(cmd, op & 0x00ffffff, diff)
       dc = gpu_downcount
       if (list.pc !== pc) {
         pc = list.pc
@@ -103162,7 +103826,11 @@
   function gpu_TriggerInterrupt(list) {
     if (
       list.interruptsEnabled &&
-      __GeTriggerInterrupt(list.id, list.pc, gpu_startingTicks + gpu_cyclesExecuted)
+      __GeTriggerInterrupt(
+        list.id,
+        list.pc,
+        gpu_startingTicks[0] + gpu_cyclesExecuted
+      )
     ) {
       list.pendingInterrupt = true
       return true
@@ -103295,10 +103963,10 @@
     if (__DisplayLimitTo30FPS()) {
       // Make the GE look slow enough that the frame misses the next vblank. Games
       // that drop to 30fps when they can't make 60 then do.
-      doneTicks = gpu_startingTicks + gpu_cyclesExecuted
+      doneTicks = gpu_startingTicks[0] + gpu_cyclesExecuted
       gpu_cyclesExecuted =
         gpu_cyclesExecuted +
-        (__DisplayPaceFrameEnd(gpu_paceListStartTicks, doneTicks) - doneTicks)
+        (__DisplayPaceFrameEnd(gpu_paceListStartTicks[0], doneTicks) - doneTicks)
     }
     // With an interrupt, the context is restored once the finish callback has run,
     // which gets to see the state the list left behind. See gpu_InterruptEnd.
@@ -103319,8 +103987,8 @@
       list.started = false
     }
     list.state = PSP_GE_DL_STATE_COMPLETED
-    list.waitUntilTicks = gpu_startingTicks + gpu_cyclesExecuted
-    gpu_busyTicks = Math.max(gpu_busyTicks, list.waitUntilTicks)
+    list.waitUntilTicks = gpu_startingTicks[0] + gpu_cyclesExecuted
+    gpu_busyTicks[0] = Math.max(gpu_busyTicks[0], list.waitUntilTicks)
     __GeTriggerSync(GPU_SYNC_LIST, list.id, list.waitUntilTicks)
   }
 
@@ -103549,7 +104217,8 @@
   // Execute_WorldMtxNum and the other four: the number of a matrix, almost always
   // followed by its data, which is loaded here. mask: of the index. size: of the
   // matrix. dst: the matrix as Int32. dirty: 0 for the bones, which don't flush
-  // since the skinning is always done when decoding.
+  // since the skinning is always done when decoding. The number of a matrix is the
+  // command before its data.
   function gpu_LoadMtx(op, mask, size, dst, dataCmd, dirty) {
     var list = gpu_currentList
     var num = op & mask
@@ -103560,7 +104229,7 @@
     var src
     var word
     if (!list) {
-      gstate[op >>> 24] = (op & 0xff000000) | num
+      gstate[dataCmd - 1] = ((dataCmd - 1) << 24) | num
       return
     }
     pc = list.pc
@@ -103591,7 +104260,7 @@
         gstate_c.dirty |= dirty
       }
     }
-    gstate[op >>> 24] = (op & 0xff000000) | (num + n)
+    gstate[dataCmd - 1] = ((dataCmd - 1) << 24) | (num + n)
     // Skip over the loaded data, it's done now.
     list.pc = pc + n * 4
     gpu_UpdatePC(list.pc, list.pc)
@@ -103612,7 +104281,7 @@
     if (num <= 16 || numCmd !== GE_CMD_PROJMATRIXNUMBER) {
       gstate[numCmd] = (numCmd << 24) | (num & 0x00ffffff)
     }
-    gstate[op >>> 24] = op & 0xff000000
+    gstate[numCmd + 1] = (numCmd + 1) << 24
   }
 
   // a: 4x3, b: 4x4. First a, then b.
@@ -103888,8 +104557,8 @@
     gpu_interruptRunning = Do_bool(p, gpu_interruptRunning)
     gpu_state = Do_s32(p, gpu_state)
     gpu_isbreak = Do_bool(p, gpu_isbreak)
-    gpu_drawCompleteTicks = gpu_doTicks(p, gpu_drawCompleteTicks)
-    gpu_busyTicks = gpu_doTicks(p, gpu_busyTicks)
+    gpu_drawCompleteTicks[0] = gpu_doTicks(p, gpu_drawCompleteTicks[0])
+    gpu_busyTicks[0] = gpu_doTicks(p, gpu_busyTicks[0])
     if (s >= 5) {
       gpu_doMatrixVisible(p)
     }
@@ -103900,7 +104569,7 @@
     // Which slot (and so which id) the next list gets.
     gpu_nextListID = s >= 8 ? Do_s32(p, gpu_nextListID) : 0
     if (p.mode === MODE_READ) {
-      gpu_paceListStartTicks = 0
+      gpu_paceListStartTicks[0] = 0
       if (gpu_nextListID < 0 || gpu_nextListID > GPU_DISPLAY_LIST_MAX_COUNT) {
         gpu_nextListID = 0
       }
@@ -104033,7 +104702,7 @@
   // A cached self-texturing copy goes stale where later draws write (see
   // BindFramebufferAsColorTexture). Tracks those draws, and the ones about to be
   // flushed with a draw that takes a copy. Only with SelfTextureCopyTracksDraws.
-  // scanned: the bounds of the vertices are in de_minX...
+  // scanned: the bounds of the vertices are in de_range.
   function gpu_NoteSelfTextureDraw(vfb, scanned) {
     var hasCopy = framebufferManager_HasSelfTextureCopy()
     var selfTexture = false
@@ -104667,6 +105336,11 @@
     gpu_ExecuteCurve(op, true)
   }
 
+  // JS: one of each, used again for every curve. gpu_ExecuteCurve and Init set all
+  // that changes.
+  var gpu_splineSurface = null
+  var gpu_bezierSurface = null
+
   function gpu_ExecuteCurve(op, isSpline) {
     var vfb = null
     var vertType = gstate[0x12]
@@ -104722,13 +105396,19 @@
     }
 
     if (isSpline) {
-      surface = new SplineSurface()
+      if (!gpu_splineSurface) {
+        gpu_splineSurface = new SplineSurface()
+      }
+      surface = gpu_splineSurface
       surface.type_u = (op >> 16) & 3
       surface.type_v = (op >> 18) & 3
       surface.num_patches_u = numU - 3
       surface.num_patches_v = numV - 3
     } else {
-      surface = new BezierSurface()
+      if (!gpu_bezierSurface) {
+        gpu_bezierSurface = new BezierSurface()
+      }
+      surface = gpu_bezierSurface
       surface.num_patches_u = ((numU - 1) / 3) | 0
       surface.num_patches_v = ((numV - 1) / 3) | 0
     }
@@ -104912,11 +105592,12 @@
     }
   }
 
-  // How many bytes there are from a to where its 2 MB of VRAM end.
+  // How many bytes there are from a to where its 2 MB of VRAM end. Elsewhere, more
+  // than there is memory (and no more than a small number of V8 holds).
   function gpu_MirrorRoom(a) {
     return (a & 0x3f800000) === VRAM_START
       ? VRAM_SIZE - (a & (VRAM_SIZE - 1))
-      : 0x7fffffff
+      : 0x3fffffff
   }
 
   // memmove between addresses of the PSP. The mirrors of VRAM are not next to each
@@ -105816,7 +106497,11 @@
     return result
   }
 
-  function sceGeListUpdateStallAddr(listID, stallAddress) {
+  // JS: the stall address is read here, without its high bits (gpu_UpdateStall takes
+  // them out): as an argument, one of uncached memory (0x48...) is a new object in
+  // each of thousands of calls a second.
+  function sceGeListUpdateStallAddr(listID) {
+    var stallAddress = R[MIPS_REG_A1] & 0x0fffffff
     var result
     // Advance() might cause an interrupt, so defer the Advance but do it ASAP.
     // Final Fantasy Type-0 has a graphical artifact without this (timing issue.)
@@ -106009,7 +106694,7 @@
     [0xe47e40e4, sceGeEdramGetAddr, "sceGeEdramGetAddr", "x", ""],
     [0xab49e76a, sceGeListEnQueue, "sceGeListEnQueue", "x", "xxip"],
     [0x1c0d95a6, sceGeListEnQueueHead, "sceGeListEnQueueHead", "x", "xxip"],
-    [0xe0d68148, sceGeListUpdateStallAddr, "sceGeListUpdateStallAddr", "i", "xx"],
+    [0xe0d68148, sceGeListUpdateStallAddr, "sceGeListUpdateStallAddr", "i", "x"],
     [0x03444eb4, sceGeListSync, "sceGeListSync", "x", "xx"],
     [0xb287bd61, sceGeDrawSync, "sceGeDrawSync", "x", "x"],
     [0xb448ec0d, sceGeBreak, "sceGeBreak", "i", "xx"],
@@ -106423,7 +107108,7 @@
     if (!this.pos) {
       ERROR_LOG("G3D", "Vertices without position found (and ignored): (%08x)", fmt)
     }
-    this.jitted_ = VertexDecoder_Compile(this)
+    this.jitted_ = null
   }
 
   // dst: a VertexBuffer, from the byte dstOff on. startPtr: an address, or an
@@ -106483,6 +107168,11 @@
           gstate_boneMatrix
         )
       }
+    } else if (vtx_canCompile) {
+      // JS: compiled here, the first time. Many are only asked for their sizes:
+      // those of draws that are culled, of bounding boxes and of curves.
+      this.jitted_ = VertexDecoder_Compile(this)
+      this.DecodeVerts(dst, dstOff, startPtr, uvScale, count, host)
     } else {
       VertexDecoder_DecodeSteps(
         this,
@@ -108474,6 +109164,7 @@
     var numVerts = swt_numVerts
     var poly = swt_poly
     var tri = swt_tri
+    var provoking = swt_hasProvoking ? swt_provoking : null
     var clipped = 0
     var i
     var j
@@ -108511,7 +109202,9 @@
           inds[indsOut + out] = tri[0]
           inds[indsOut + out + 1] = tri[1]
           inds[indsOut + out + 2] = tri[2]
-          swt_provoking[(out / 3) | 0] = tri[2]
+          if (provoking !== null) {
+            provoking[(out / 3) | 0] = tri[2]
+          }
           out = out + 3
         }
         continue
@@ -108577,8 +109270,10 @@
       inds[indsOut + out] = poly[0]
       inds[indsOut + out + 1] = poly[1]
       inds[indsOut + out + 2] = poly[2]
-      swt_provoking[(out / 3) | 0] = tri[2]
-      swt_provoking[((out / 3) | 0) + 1] = tri[2]
+      if (provoking !== null) {
+        provoking[(out / 3) | 0] = tri[2]
+        provoking[((out / 3) | 0) + 1] = tri[2]
+      }
       out = out + (len === 4 ? 6 : 3)
     }
     swt_numVerts = numVerts
@@ -108587,7 +109282,8 @@
     return out
   }
   // JS: which vertex gives its color to each triangle that comes out, for de_UnshareFlat.
-  // Those of a triangle that was clipped do not have its last vertex.
+  // Those of a triangle that was clipped do not have its last vertex. It is only asked
+  // with swt_likeHardware (WebGL 1), and only then it is made.
   var swt_provoking = new Uint16Array(0)
   var swt_hasProvoking = false
   var swt_poly = new Int32Array(4)
@@ -108708,6 +109404,10 @@
   var swt_spriteBefore = new Int32Array(4)
   var swt_spriteAfter = new Int32Array(4)
   var swt_spriteReversed = false
+  // How far from its left, right, top and bottom edges it is cut.
+  // JS: these are in arrays, and the functions below take offsets, because V8 makes an
+  // object of each number that is not a small integer and goes in or out of a function.
+  var swt_cuts = new Float64Array(4)
   var swt_cutX = new Float64Array(4)
   var swt_cutU = new Float64Array(4)
   var swt_cutY = new Float64Array(4)
@@ -108744,8 +109444,13 @@
     )
   }
 
-  // Whether a color changes evenly over the sprite, so that it can be cut.
-  function swt_EvenColor(c0, c1, c2, c3) {
+  // Whether a color changes evenly over the sprite, so that it can be cut. The
+  // arguments are where the four are in C.
+  function swt_EvenColor(C, tl, tr, bl, br) {
+    var c0 = C[tl]
+    var c1 = C[tr]
+    var c2 = C[bl]
+    var c3 = C[br]
     var shift
     if (c0 === c1 && c0 === c2 && c0 === c3) {
       return true
@@ -108872,8 +109577,8 @@
       return C[a + 8] === C[c + 8] && C[a + 9] === C[c + 9]
     }
     return (
-      swt_EvenColor(C[tl + 8], C[tr + 8], C[bl + 8], C[br + 8]) &&
-      swt_EvenColor(C[tl + 9], C[tr + 9], C[bl + 9], C[br + 9])
+      swt_EvenColor(C, tl + 8, tr + 8, bl + 8, br + 8) &&
+      swt_EvenColor(C, tl + 9, tr + 9, bl + 9, br + 9)
     )
   }
 
@@ -108918,18 +109623,27 @@
     return 0
   }
 
-  // How far from the edge at the vertex a, towards b, the sprite has to be cut: from 0
-  // to 0.5, half of it. size: the pixels from a to b.
-  function swt_CutAt(T, a, b, size) {
-    var limit = Math.min(0.5, 0.5 / size)
-    var edge = T[a + 4] * gstate_c.curTextureWidth
-    var length = T[b + 4] * gstate_c.curTextureWidth - edge
+  // Leaves in swt_cuts[side] how far from the edge at the vertex a, towards b, the sprite
+  // has to be cut: from 0 to 0.5, half of it. edges: those of swt_SharedEdges, which are
+  // not cut.
+  function swt_CutAt(T, a, b, side, edges) {
+    var axis = side >> 1
+    var limit
+    var edge
+    var length
     var cut
+    swt_cuts[side] = 0
+    if (edges & (1 << side)) {
+      return
+    }
+    limit = Math.min(0.5, 0.5 / Math.abs(T[b + axis] - T[a + axis]))
+    edge = T[a + 4] * gstate_c.curTextureWidth
+    length = T[b + 4] * gstate_c.curTextureWidth - edge
     if (length === 0) {
       edge = T[a + 5] * gstate_c.curTextureHeight
       length = T[b + 5] * gstate_c.curTextureHeight - edge
       if (length === 0) {
-        return 0
+        return
       }
     }
     // The center of the first texel is far enough. The 1/16 is for an edge that was
@@ -108938,12 +109652,14 @@
       length > 0
         ? Math.floor(edge + 0.0625) + 0.5 - edge
         : edge - Math.ceil(edge - 0.0625) + 0.5
-    return cut <= 0 ? 0 : Math.min(limit, cut / Math.abs(length))
+    swt_cuts[side] = cut <= 0 ? 0 : Math.min(limit, cut / Math.abs(length))
   }
 
   // Leaves the places of the cuts, from 0 to 1, in pos, and what they sample in tex.
-  // Returns how many there are.
-  function swt_MakeCuts(pos, tex, first, last) {
+  // Returns how many there are. side: the first of the two in swt_cuts.
+  function swt_MakeCuts(pos, tex, side) {
+    var first = swt_cuts[side]
+    var last = swt_cuts[side + 1]
     var n = 1
     pos[0] = 0
     tex[0] = first
@@ -108962,14 +109678,19 @@
     return n + 1
   }
 
-  function swt_MixColor(c0, c1, c2, c3, s, t) {
+  // Writes at C[d] the color of the vertex at swt_cutX[col], swt_cutY[row], from those
+  // at the four corners.
+  function swt_MixColor(C, d, tl, tr, bl, br, col, row) {
+    var c0 = C[tl]
+    var c1 = C[tr]
+    var c2 = C[bl]
+    var c3 = C[br]
+    var s = swt_cutX[col]
+    var t = swt_cutY[row]
     var out = 0
     var shift
     var a
     var b
-    if (c0 === c1 && c0 === c2 && c0 === c3) {
-      return c0
-    }
     for (shift = 0; shift < 32; shift = shift + 8) {
       a = (c0 >>> shift) & 0xff
       a = a + (((c1 >>> shift) & 0xff) - a) * s
@@ -108977,7 +109698,12 @@
       b = b + (((c3 >>> shift) & 0xff) - b) * s
       out |= Math.floor(a + (b - a) * t + 0.5) << shift
     }
-    return out
+    C[d] = out
+  }
+
+  function swt_SameColor(C, tl, tr, bl, br) {
+    var c = C[tl]
+    return c === C[tr] && c === C[bl] && c === C[br]
   }
 
   // Reads the triangles at result.indsStart and writes the new ones after them. Returns
@@ -109007,10 +109733,6 @@
     var br
     var w
     var h
-    var left
-    var right
-    var top
-    var bottom
     var cols
     var rows
     var r
@@ -109020,6 +109742,8 @@
     var d
     var c0
     var c1
+    var same0
+    var same1
 
     found = swt_FindSprite(T, C, inds, start, stop, numVerts, flat, quad)
     reversed = swt_spriteReversed
@@ -109054,22 +109778,25 @@
       tr = quad[1]
       bl = quad[2]
       br = quad[3]
-      w = T[tr] - T[tl]
-      h = T[bl + 1] - T[tl + 1]
-      left = edges & 1 ? 0 : swt_CutAt(T, tl, tr, w)
-      right = edges & 2 ? 0 : swt_CutAt(T, tr, tl, w)
-      top = edges & 4 ? 0 : swt_CutAt(T, tl, bl, h)
-      bottom = edges & 8 ? 0 : swt_CutAt(T, bl, tl, h)
+      swt_CutAt(T, tl, tr, 0, edges)
+      swt_CutAt(T, tr, tl, 1, edges)
+      swt_CutAt(T, tl, bl, 2, edges)
+      swt_CutAt(T, bl, tl, 3, edges)
 
-      if (left + right + top + bottom === 0) {
+      if (swt_cuts[0] + swt_cuts[1] + swt_cuts[2] + swt_cuts[3] === 0) {
         for (c = 0; c < 6; c++) {
           inds[out + c] = inds[i + c]
         }
         out = out + 6
       } else {
         cuts = cuts + 1
-        cols = swt_MakeCuts(swt_cutX, swt_cutU, left, right)
-        rows = swt_MakeCuts(swt_cutY, swt_cutV, top, bottom)
+        cols = swt_MakeCuts(swt_cutX, swt_cutU, 0)
+        rows = swt_MakeCuts(swt_cutY, swt_cutV, 2)
+        w = T[tr] - T[tl]
+        h = T[bl + 1] - T[tl + 1]
+        // The usual sprite has one color, and there is nothing to mix.
+        same0 = flat || swt_SameColor(C, tl + 8, tr + 8, bl + 8, br + 8)
+        same1 = flat || swt_SameColor(C, tl + 9, tr + 9, bl + 9, br + 9)
         c0 = C[inds[i + 2] * TV_WORDS + 8]
         c1 = C[inds[i + 2] * TV_WORDS + 9]
         d = next * TV_WORDS
@@ -109083,12 +109810,16 @@
             T[d + 3] = T[tl + 3]
             T[d + 6] = T[tl + 6]
             T[d + 7] = T[tl + 7]
-            C[d + 8] = flat
-              ? c0
-              : swt_MixColor(C[tl + 8], C[tr + 8], C[bl + 8], C[br + 8], s, t)
-            C[d + 9] = flat
-              ? c1
-              : swt_MixColor(C[tl + 9], C[tr + 9], C[bl + 9], C[br + 9], s, t)
+            if (same0) {
+              C[d + 8] = c0
+            } else {
+              swt_MixColor(C, d + 8, tl + 8, tr + 8, bl + 8, br + 8, c, r)
+            }
+            if (same1) {
+              C[d + 9] = c1
+            } else {
+              swt_MixColor(C, d + 9, tl + 9, tr + 9, bl + 9, br + 9, c, r)
+            }
             s = swt_cutU[c]
             t = swt_cutV[r]
             T[d + 4] =
@@ -109297,10 +110028,11 @@
         // The culling and clipping don't happen in the shader here.
         out = indsStart + vertexCount
         if (gstate_isDepthClipEnabled() || swt_likeHardware) {
-          if (swt_provoking.length < indsSize) {
-            swt_provoking = new Uint16Array(indsSize)
+          swt_hasProvoking = swt_likeHardware
+          // Each triangle comes out as two at most.
+          if (swt_hasProvoking && swt_provoking.length * 3 < vertexCount * 2) {
+            swt_provoking = new Uint16Array(Math.max(vertexCount, 4096))
           }
-          swt_hasProvoking = true
           drawIndexCount = ClipTrianglesAgainstNearPlane(
             T,
             transformed.S32,
@@ -110308,10 +111040,19 @@
       : GEBezierEvalColor(p0, p1, p2, p3, param.k)
   }
 
+  // JS: kept as the weights are, instead of made for each curve. Nothing writes in them.
+  var spl_paramsGE = {}
+
   function spl_ParamsGE(surface, tess, numPatches, type) {
-    var params = []
+    // A spline has at least one patch, so the keys are not the same.
+    var key = surface.isSpline ? tess | (numPatches << 8) | (type << 16) : tess
+    var params = spl_paramsGE[key]
     var count = surface.isSpline ? tess * numPatches : tess
     var i
+    if (params) {
+      return params
+    }
+    params = spl_paramsGE[key] = []
     for (i = 0; i <= count; i++) {
       params.push(
         surface.isSpline
@@ -110321,6 +111062,11 @@
     }
     return params
   }
+
+  // The control columns of the patch, and the two tangents of a vertex.
+  var spl_columns = new Float64Array(0)
+  var spl_tangentU = new Float64Array(3)
+  var spl_tangentV = new Float64Array(3)
 
   // JS: TessellateSplineGE and TessellateBezierGE in one: a spline is like one patch of
   // many segments. Each control column at the vertex's v, then the row of those at its
@@ -110340,13 +111086,13 @@
       surface.type_v
     )
     var numColumns = spline ? surface.num_points_u : 4
-    var columns = new Float64Array(numColumns * SPL_COLUMN_WORDS)
+    var columns = spl_columns
     var patches_u = spline ? 1 : surface.num_patches_u
     var patches_v = spline ? 1 : surface.num_patches_v
     var pitch = surface.num_points_u * SPL_POINT_WORDS
     var W = SPL_COLUMN_WORDS
-    var tu = [0, 0, 0]
-    var tv = [0, 0, 0]
+    var tu = spl_tangentU
+    var tv = spl_tangentV
     var patch_u
     var patch_v
     var iu
@@ -110361,6 +111107,9 @@
     var o
     var color
     var bc
+    if (columns.length < numColumns * W) {
+      columns = spl_columns = new Float64Array(numColumns * W)
+    }
     for (patch_u = 0; patch_u < patches_u; patch_u++) {
       for (patch_v = 0; patch_v < patches_v; patch_v++) {
         base = spline ? 0 : surface.GetPointIndex(patch_u, patch_v) * SPL_POINT_WORDS
@@ -110540,8 +111289,8 @@
   function spl_SplineWeights(tess, count, type) {
     var key = tess | (count << 8) | (type << 16)
     var w = spl_splineWeights[key]
-    var knots = []
-    var divs = []
+    var knots
+    var divs
     var n = count - 3
     var i
     var j
@@ -110565,6 +111314,8 @@
       return w
     }
     w = spl_splineWeights[key] = new Float32Array((tess * n + 1) * 8)
+    knots = []
+    divs = []
     spl_CalcKnots(n, type, knots, divs)
     for (i = 0; i < n; i++) {
       div = divs[i]
@@ -110608,6 +111359,7 @@
   function drawEngine_ClearSplineBezierWeights() {
     spl_bezierWeights = {}
     spl_splineWeights = {}
+    spl_paramsGE = {}
   }
 
   // The four columns that a row of vertices is made from: pos, its derivative along v,
@@ -111147,11 +111899,21 @@
     return bufw
   }
 
+  // JS: hashes of 32 bits. A variable of the emulator, an argument or a result
+  // with one of them makes the browser allocate a number each time, and there are
+  // some for each texture that is applied.
+  var texHash = new Int32Array(3)
+  var TEXHASH_RESULT = 0 // of TextureHash and ComputeTextureHash
+  var TEXHASH_CLUT = 1 // clutHash_
+  var TEXHASH_KEY = 2 // the low half of the key that TexCacheMap.Find looks for
+
   // The hash of a texture or a palette: XXH32 of words * 4 bytes.
   //
   // JS: PPSSPP uses XXH3, which needs 64-bit products. It stopped using
   // StableQuickTexHash because of its collisions (#8249), and here that is slower
   // too: 9.8 GB/s, against 12 GB/s (Node 22, 64 KB).
+  //
+  // JS: the result goes to texHash[TEXHASH_RESULT], as a signed integer.
   function TextureHash(src32, pos, words) {
     var a = 606290984
     var b = -2048144777
@@ -111185,7 +111947,7 @@
     }
     h = imul(h ^ (h >>> 15), -2048144777)
     h = imul(h ^ (h >>> 13), -1028477379)
-    return (h ^ (h >>> 16)) >>> 0
+    texHash[TEXHASH_RESULT] = h ^ (h >>> 16)
   }
 
   // Common/Data/Convert/ColorConv.cpp. The formats are named as there: RGBA8888
@@ -111346,6 +112108,19 @@
   var texSrc16 = null
   var texSrc32 = null
   var texSrc = 0
+
+  // JS: when the game is closed. texSrc would keep its whole memory alive too.
+  function TextureDecoder_Release() {
+    texOut8 = null
+    texOut16 = null
+    texOut32 = null
+    texTmp8 = null
+    texTmp16 = null
+    texTmp32 = null
+    texSrc8 = null
+    texSrc16 = null
+    texSrc32 = null
+  }
 
   function SetTextureSourceTemp() {
     texSrc8 = texTmp8
@@ -112368,7 +113143,9 @@
     return (h ^ (h >>> 15)) & (TEXMAP_BUCKETS - 1)
   }
 
-  TexCacheMap.prototype.Find = function (hi, lo) {
+  // JS: the low half of the key is in texHash[TEXHASH_KEY].
+  TexCacheMap.prototype.Find = function (hi) {
+    var lo = texHash[TEXHASH_KEY]
     var entry = this.buckets[this.Bucket(hi, lo)]
     while (entry !== null && (entry.keyHi !== hi || entry.keyLo !== lo)) {
       entry = entry.next
@@ -112563,8 +113340,9 @@
   var textureCache_nullTexture = null
 
   // The palette: clutBufRaw32 and the others are in texturedecoder.js.
+  // JS: without the number of the command, which would not fit in a small integer.
+  // clutHash_ is texHash[TEXHASH_CLUT].
   var textureCache_clutLastFormat = -1
-  var textureCache_clutHash = 0
   var textureCache_clutTotalBytes = 0
   var textureCache_clutMaxBytes = 0
   // The framebuffer that the palette was loaded from, or -1.
@@ -112601,6 +113379,7 @@
     textureCache_Clear(true)
     clutTextureCache_Clear()
     textureCache_Reset()
+    TextureDecoder_Release()
     if (gl) {
       glc_DeleteTexture(textureCache_nullTexture)
     }
@@ -112617,7 +113396,7 @@
     textureCache_clearNextFrame = false
     textureCache_boundEntry = null
     textureCache_clutLastFormat = -1
-    textureCache_clutHash = 0
+    texHash[TEXHASH_CLUT] = 0
     textureCache_clutTotalBytes = 0
     textureCache_clutMaxBytes = 0
     textureCache_clutRenderAddress = -1
@@ -112970,6 +113749,7 @@
 
   // The hash of a texture ------------------------------------------------------
 
+  // JS: the result goes to texHash[TEXHASH_RESULT].
   function ComputeTextureHash(addr, bufw, h, swizzled, entry) {
     var format = entry.format
     // Swizzled CLUT4 glyph atlases can fill below the visible UV range while
@@ -112980,6 +113760,7 @@
     var sizeInRAM
     var pos
     var fits
+    var first
     if (h === 512 && maxSeenV < 512 && maxSeenV !== 0) {
       h = maxSeenV
     }
@@ -112993,7 +113774,8 @@
     }
     sizeInRAM = (textureBitsPerPixel[format] * bufw * h) >> 3
     if (!Memory_IsValidRange(addr, sizeInRAM)) {
-      return 0
+      texHash[TEXHASH_RESULT] = 0
+      return
     }
     gpuStats.perFrame.numTextureDataBytesHashed =
       gpuStats.perFrame.numTextureDataBytesHashed + sizeInRAM
@@ -113002,21 +113784,18 @@
       // JS: the next mirror of VRAM isn't after it in the heap.
       fits = VRAM_START + VRAM_SIZE - pos
       if (sizeInRAM > fits) {
-        return (
-          (TextureHash(HEAPU32, pos >> 2, fits >> 2) ^
-            imul(
-              TextureHash(
-                HEAPU32,
-                VRAM_START >> 2,
-                Math.min(sizeInRAM - fits, VRAM_SIZE) >> 2
-              ),
-              0x9e3779b1
-            )) >>>
-          0
+        TextureHash(HEAPU32, pos >> 2, fits >> 2)
+        first = texHash[TEXHASH_RESULT]
+        TextureHash(
+          HEAPU32,
+          VRAM_START >> 2,
+          Math.min(sizeInRAM - fits, VRAM_SIZE) >> 2
         )
+        texHash[TEXHASH_RESULT] = first ^ imul(texHash[TEXHASH_RESULT], 0x9e3779b1)
+        return
       }
     }
-    return TextureHash(HEAPU32, pos >> 2, sizeInRAM >> 2)
+    TextureHash(HEAPU32, pos >> 2, sizeInRAM >> 2)
   }
 
   // TODO: This should use information from the through mode bbox check.
@@ -113175,7 +113954,7 @@
       // The shader looks the index up with integer ops, which GLSL 1.00 doesn't
       // have.
       if (isClut8Or4 && glcaps.bitwiseOps && g_CompatFlags.TextureCLUTInShader) {
-        if (textureCache_clutLastFormat !== gstate[GE_CMD_CLUTFORMAT]) {
+        if (textureCache_clutLastFormat !== (gstate[GE_CMD_CLUTFORMAT] & 0xffffff)) {
           // We update here because the clut format can be specified after the
           // load.
           textureCache_UpdateCurrentClut(
@@ -113191,14 +113970,14 @@
         gstate_c.curTextureYOffset = 0
         hasClutGPU = true
       } else {
-        if (textureCache_clutLastFormat !== gstate[GE_CMD_CLUTFORMAT]) {
+        if (textureCache_clutLastFormat !== (gstate[GE_CMD_CLUTFORMAT] & 0xffffff)) {
           textureCache_UpdateCurrentClut(
             gstate_getClutPaletteFormat(),
             gstate_getClutIndexStartPos()
           )
         }
         // Ugh, this xors in the control bits of clutformat... silly.
-        cluthash = textureCache_clutHash ^ gstate[GE_CMD_CLUTFORMAT]
+        cluthash = texHash[TEXHASH_CLUT] ^ gstate[GE_CMD_CLUTFORMAT]
       }
     }
     keyHi = texaddr & 0x3fffffff
@@ -113207,7 +113986,8 @@
     maxLevel = gstate_getTextureMaxLevel()
     swizzled = gstate_isTextureSwizzled()
 
-    entry = cache.Find(keyHi, keyLo)
+    texHash[TEXHASH_KEY] = keyLo
+    entry = cache.Find(keyHi)
 
     // Note: It's necessary to reset needshadertexclamp, for otherwise
     // DIRTY_TEXCLAMP won't get set later.
@@ -113285,9 +114065,10 @@
         textureCache_UpdateMaxSeenV(entry, gstate_isModeThrough())
         // A video texture is new every frame by definition, so hashing it only
         // confirms what the VIDEO flag already said.
-        newFullHash = isVideo
-          ? 0
-          : ComputeTextureHash(entry.addr, entry.bufw, h, swizzled, entry)
+        if (!isVideo) {
+          ComputeTextureHash(entry.addr, entry.bufw, h, swizzled, entry)
+        }
+        newFullHash = isVideo ? 0 : texHash[TEXHASH_RESULT]
         if (!isVideo && newFullHash === entry.fullhash) {
           // The texture didn't change after checking the hash, so we can just use
           // it as-is.
@@ -113312,11 +114093,12 @@
 
         // Take it out of the cache, since we're about to throw it away.
         cache.Remove(entry)
-        oldHash = entry.fullhash | 0
+        oldHash = entry.fullhash
+        texHash[TEXHASH_KEY] = cluthash
 
         // Start by throwing the old entry into the secondary cache - but only if
         // not video. If it's video, just drop it.
-        if (!isVideo && second.Find(oldHash, cluthash) === null) {
+        if (!isVideo && second.Find(oldHash) === null) {
           // Not yet in the secondary, put it there.
           second.Insert(oldHash, cluthash, entry)
           textureCache_LimitSecondCache()
@@ -113330,7 +114112,7 @@
         // pull it out from the secondary cache and move it to the main cache.
         // Without a hash there is nothing to look up by, and a frame that will
         // never recur has nothing to gain from the secondary cache anyway.
-        entry = isVideo ? null : second.Find(newFullHash | 0, cluthash)
+        entry = isVideo ? null : second.Find(newFullHash)
         if (
           entry !== null &&
           entry.MatchesProperties(dim, texFormat, maxLevel, constLevel)
@@ -113431,7 +114213,8 @@
     textureCache_UpdateMaxSeenV(entry, gstate_isModeThrough())
 
     if (!isPPGE && !isVideo) {
-      entry.fullhash = ComputeTextureHash(entry.addr, entry.bufw, h, swizzled, entry)
+      ComputeTextureHash(entry.addr, entry.bufw, h, swizzled, entry)
+      entry.fullhash = texHash[TEXHASH_RESULT]
     }
 
     textureCache_BuildTexture(entry)
@@ -113492,7 +114275,7 @@
         textureCache_BindAsClutTexture(
           clutTextureCache_GetClutTexture(
             gstate_getClutPaletteFormat(),
-            textureCache_clutHash
+            texHash[TEXHASH_CLUT]
           ).texture,
           false
         )
@@ -114161,7 +114944,7 @@
         entry.source === source &&
         entry.address === source.fb_address &&
         entry.bindSeq === source.colorBindSeq &&
-        entry.clutHash === textureCache_clutHash &&
+        entry.clutHash === texHash[TEXHASH_CLUT] &&
         entry.clutMode === clutMode &&
         entry.texFormat === texFormat
       ) {
@@ -114199,7 +114982,7 @@
     entry.source = source
     entry.address = source.fb_address
     entry.bindSeq = source.colorBindSeq
-    entry.clutHash = textureCache_clutHash
+    entry.clutHash = texHash[TEXHASH_CLUT]
     entry.clutMode = clutMode
     entry.texFormat = texFormat
     entry.frame = textureCache_depalPassFrame
@@ -114340,7 +115123,7 @@
     if (staticClut) {
       clutTexture = clutTextureCache_GetClutTexture(
         clutFormat,
-        textureCache_clutHash
+        texHash[TEXHASH_CLUT]
       )
       smoothedDepal = CanUseSmoothDepal(fbFormat, clutTexture)
     } else {
@@ -114789,7 +115572,8 @@
       textureCache_clutTotalBytes + clutBase * (is32 ? 4 : 2),
       textureCache_clutMaxBytes
     )
-    textureCache_clutHash = TextureHash(clutBufRaw32, 0, clutExtendedBytes >> 2) | 0
+    TextureHash(clutBufRaw32, 0, clutExtendedBytes >> 2)
+    texHash[TEXHASH_CLUT] = texHash[TEXHASH_RESULT]
     if (!is32) {
       ReverseColors(
         clutBufConverted32,
@@ -114798,7 +115582,7 @@
         textureCache_clutMaxBytes >> 2
       )
     }
-    textureCache_clutLastFormat = gstate[GE_CMD_CLUTFORMAT]
+    textureCache_clutLastFormat = gstate[GE_CMD_CLUTFORMAT] & 0xffffff
   }
 
   // ClutTextureCache: palettes as textures of 512x1, for the shaders.
@@ -120259,6 +121043,11 @@
     v = glc_CompileShader(gl.VERTEX_SHADER, vs)
     f = glc_CompileShader(gl.FRAGMENT_SHADER, fs)
     program = glc_LinkProgram(v, f, attribs)
+    if (program) {
+      // Or they live, with their text, as long as the program.
+      gl.detachShader(program, v)
+      gl.detachShader(program, f)
+    }
     gl.deleteShader(v)
     gl.deleteShader(f)
     return program
@@ -120646,9 +121435,6 @@
   var fbm_samplers = null // WebGL 2: [nearest, linear]
   var fbm_samplerBound = -1
 
-  // The pixels on their way from or to GL.
-  var fbm_convBuf = null
-  var fbm_convBuf32 = null
   var fbm_lut = [null, null, null]
 
   // The second result of EstimateDrawingSize and FindDisplayVFB.
@@ -122559,10 +123345,14 @@
     return false
   }
 
-  // The table from a 16-bit format to RGBA8 (Common/Data/Convert/ColorConv.cpp).
+  // The tables from a 16-bit format to RGBA8 (Common/Data/Convert/ColorConv.cpp):
+  // the first 256 values are for the low byte of a color, the others for the high
+  // one. Every bit of the result is a copy of one of the color, or always 1, so
+  // the color is one value | the other.
   // JS: PPSSPP leaves the 565 to the GPU, which may round it 1/255 apart.
   function fbm_GetTable(format) {
     var t = fbm_lut[format]
+    var n
     var i
     var r
     var g
@@ -122571,8 +123361,9 @@
     if (t) {
       return t
     }
-    t = fbm_lut[format] = new Uint32Array(65536)
-    for (i = 0; i < 65536; i++) {
+    t = fbm_lut[format] = new Int32Array(512)
+    for (n = 0; n < 512; n++) {
+      i = n < 256 ? n : (n - 256) << 8
       if (format === GE_FORMAT_4444) {
         r = (i & 15) * 17
         g = ((i >> 4) & 15) * 17
@@ -122594,20 +123385,16 @@
         }
         b = (b << 3) | (b >> 2)
       }
-      t[i] = (r | (g << 8) | (b << 16) | (a << 24)) >>> 0
+      t[n] = r | (g << 8) | (b << 16) | (a << 24)
     }
     return t
   }
 
-  function fbm_EnsureConvBuf(bytes) {
-    if (!fbm_convBuf || fbm_convBuf.length < bytes) {
-      fbm_convBuf = new Uint8Array(alignUp(bytes, 65536))
-      fbm_convBuf32 = new Uint32Array(fbm_convBuf.buffer)
-    }
-  }
+  // The pixels on their way from or to GL go in the buffer of the texture decoder
+  // (texOut8, texOut32): nobody keeps anything there from one call to the next.
 
   // The pixels of the memory as RGBA8, w * h of them, one row after the other. It
-  // is a view of the memory when that is already so, and of a shared buffer
+  // is a view of the memory when that is already so, and of the shared buffer
   // otherwise. Depth keeps its two bytes in R and G.
   function fbm_ConvertPixels(srcAddr, format, stride, w, h) {
     var o = Memory_Offset(srcAddr)
@@ -122615,6 +123402,7 @@
     var n = VRAM_START + VRAM_SIZE
     var out
     var table
+    var c
     var s
     var x
     var y
@@ -122626,8 +123414,8 @@
     if (format === GE_FORMAT_8888 && stride === w) {
       return HEAPU8.subarray(o, o + w * h * 4)
     }
-    fbm_EnsureConvBuf(w * h * 4)
-    out = fbm_convBuf32
+    TextureDecoder_ReserveOut(w * h * 4)
+    out = texOut32
     if (format === GE_FORMAT_8888) {
       for (y = 0; y < h; y++) {
         s = (o >> 2) + y * stride
@@ -122651,13 +123439,14 @@
       for (y = 0; y < h; y++) {
         s = (o >> 1) + y * stride
         for (x = 0; x < w; x++) {
-          out[n] = table[HEAPU16[s]]
+          c = HEAPU16[s]
+          out[n] = table[c & 255] | table[256 + (c >> 8)]
           n = n + 1
           s = s + 1
         }
       }
     }
-    return fbm_convBuf.subarray(0, w * h * 4)
+    return texOut8.subarray(0, w * h * 4)
   }
 
   // A texture with those pixels: { tex, w, h }. It is only good until the frame
@@ -124378,9 +125167,9 @@
     var xp
     var yp
     var c
-    fbm_EnsureConvBuf(w * h * 4)
-    glc_ReadPixels(fbo, x, y, w, h, fbm_convBuf)
-    src = fbm_convBuf32
+    TextureDecoder_ReserveOut(w * h * 4)
+    glc_ReadPixels(fbo, x, y, w, h, texOut8)
+    src = texOut32
     if (format === GE_FORMAT_8888) {
       dest32 = dest === HEAPU8 ? HEAPU32 : new Uint32Array(dest.buffer)
       for (yp = 0; yp < h; yp++) {
@@ -124507,6 +125296,7 @@
 
   function framebufferManager_ReadFramebufferToMemory(vfb, x, y, w, h, channel) {
     var whole
+    var bytes
     if (!vfb || !vfb.fbo) {
       return
     }
@@ -124536,7 +125326,10 @@
       if (vfb.readbackShadowValid && fbm_ReadFromShadow(vfb, x, y, w, h)) {
         return
       }
-      vfb.readbackShadow = new Uint8Array(vfb.FbStrideInBytes() * vfb.bufferHeight)
+      bytes = vfb.FbStrideInBytes() * vfb.bufferHeight
+      if (!vfb.readbackShadow || vfb.readbackShadow.length !== bytes) {
+        vfb.readbackShadow = new Uint8Array(bytes)
+      }
       framebufferManager_ReadbackFramebuffer(
         vfb,
         0,
@@ -125541,19 +126334,19 @@
       1,
       false
     )
-    fbm_EnsureConvBuf(destW * destH * 4)
+    TextureDecoder_ReserveOut(destW * destH * 4)
     glc_ReadPixels(
       blitFBO,
       Math.floor(x * scaleX),
       Math.floor(y * scaleY),
       destW,
       destH,
-      fbm_convBuf
+      texOut8
     )
     for (yp = 0; yp < destH; yp++) {
       o = (Memory_Offset(address) >> 1) + yp * stride
       for (xp = 0; xp < destW; xp++) {
-        HEAPU16[o] = fbm_convBuf32[n] & 0xffff
+        HEAPU16[o] = texOut32[n] & 0xffff
         o = o + 1
         n = n + 1
       }
@@ -125757,6 +126550,7 @@
   var de_vertexRings = []
   var de_indexRings = []
   var de_zeroCpuLitBuffer = null
+  var de_zeroCpuLitVerts = 0 // how many vertices it is for
 
   function StreamRing(size) {
     this.size = size
@@ -125767,8 +126561,8 @@
   }
 
   // target: gl.ARRAY_BUFFER or gl.ELEMENT_ARRAY_BUFFER. data: a Uint8Array, for
-  // size bytes from its start. The buffer stays bound.
-  function de_Upload(target, data, size) {
+  // size bytes from start on. The buffer stays bound.
+  function de_Upload(target, data, start, size) {
     var isIndex = target === 0x8893
     var rings = isIndex ? de_indexRings : de_vertexRings
     var c = Math.max(32 - clz32(size - 1), DE_MIN_CLASS)
@@ -125806,9 +126600,9 @@
       gl.bufferData(target, ring.size, 0x88e8) // DYNAMIC_DRAW
     }
     if (glcaps.webgl2) {
-      gl.bufferSubData(target, 0, data, 0, size)
+      gl.bufferSubData(target, 0, data, start, size)
     } else {
-      gl.bufferSubData(target, 0, data.subarray(0, size))
+      gl.bufferSubData(target, 0, data.subarray(start, start + size))
     }
   }
 
@@ -126090,7 +126884,8 @@
       de_decoded = new VertexBuffer(VERTEX_BUFFER_MAX * 2 * 36)
       de_decIndex = new Uint16Array(DE_INDEX_BUFFER_COUNT)
       de_transformed = new VertexBuffer(VERTEX_BUFFER_MAX * 40)
-      de_transformedExpanded = new VertexBuffer(3 * VERTEX_BUFFER_MAX * 40)
+      // JS: 3 times this in the C++, but no draw expands to more than DE_VERTS_MAX.
+      de_transformedExpanded = new VertexBuffer(VERTEX_BUFFER_MAX * 40)
       de_bboxCorners = new VertexBuffer(1026 * 36)
       de_bboxTemp = new VertexBuffer(1026 * 36)
       de_bboxVerts = new Float32Array(1024 * 3)
@@ -126138,6 +126933,7 @@
     de_vertexRings = []
     de_indexRings = []
     de_zeroCpuLitBuffer = null
+    de_zeroCpuLitVerts = 0
     drawEngine_fboTexBound = false
   }
 
@@ -126498,8 +127294,10 @@
   var de_boxInside = 0
   var de_boxOutsideZ = false
   var de_boxBehindNear = false
-  var de_boxMinZ = 0
-  var de_boxMaxZ = 0
+  // The least and the most.
+  // JS: in an array, since a variable of the file that takes a number which is not a
+  // small integer makes an object for it, here two for each draw.
+  var de_boxZ = new Float64Array(2)
 
   // H: the array to read, from p on, every stride elements, multiplied by scale.
   // I: the indices (null: none), from ip on.
@@ -126619,8 +127417,8 @@
     de_boxInside = inside
     de_boxOutsideZ = outsideZ
     de_boxBehindNear = anyBehind
-    de_boxMinZ = minZ
-    de_boxMaxZ = maxZ
+    de_boxZ[0] = minZ
+    de_boxZ[1] = maxZ
   }
 
   // This culls collections of points against the six planes, and computes the min and
@@ -126727,8 +127525,8 @@
     drawEngine_behindNear = de_boxBehindNear
 
     vpZOffset = gstate_getViewportZCenter()
-    minProjZ = fround(de_boxMinZ + vpZOffset)
-    maxProjZ = fround(de_boxMaxZ + vpZOffset)
+    minProjZ = fround(de_boxZ[0] + vpZOffset)
+    maxProjZ = fround(de_boxZ[1] + vpZOffset)
     // Of the vertices themselves, without what clipping makes.
     minVertexZ = minProjZ
     maxVertexZ = maxProjZ
@@ -126894,8 +127692,8 @@
       gstate_isDepthClipEnabled()
     )
     vpZOffset = gstate_getViewportZCenter()
-    minProjZ = de_boxMinZ + vpZOffset
-    maxProjZ = de_boxMaxZ + vpZOffset
+    minProjZ = de_boxZ[0] + vpZOffset
+    maxProjZ = de_boxZ[1] + vpZOffset
     if (gstate_isDepthClipEnabled() && de_boxBehindNear) {
       nearZ = vpZOffset - gstate_getViewportZScale()
       minProjZ = Math.min(minProjZ, nearZ)
@@ -126908,12 +127706,9 @@
 
   // The range of the positions of a draw in through mode. With rectangles, that of Z is
   // of every second vertex, since the Z for the whole rect is taken from the 2nd.
-  var de_minX = 0
-  var de_minY = 0
-  var de_minZ = 0
-  var de_maxX = 0
-  var de_maxY = 0
-  var de_maxZ = 0
+  // The least X, Y and Z, and the most.
+  // JS: in an array for the same reason as de_boxZ.
+  var de_range = new Float64Array(6)
 
   function de_ScanThrough(rects, vdata, idata, vertexCount, dec, vertType) {
     var pos = vertType & GE_VTYPE_POS_MASK
@@ -126987,12 +127782,12 @@
         }
       }
     }
-    de_minX = minX
-    de_minY = minY
-    de_minZ = minZ
-    de_maxX = maxX
-    de_maxY = maxY
-    de_maxZ = maxZ
+    de_range[0] = minX
+    de_range[1] = minY
+    de_range[2] = minZ
+    de_range[3] = maxX
+    de_range[4] = maxY
+    de_range[5] = maxZ
   }
 
   // The scissor, narrowed to the vertices with a pixel more on each side (for edge
@@ -127001,11 +127796,11 @@
     function near(f) {
       return Math.max(-4096, Math.min(4096, f))
     }
-    if (de_minX <= de_maxX && de_minY <= de_maxY) {
-      bounds.x1 = Math.max(bounds.x1, near(Math.floor(de_minX) - 1))
-      bounds.y1 = Math.max(bounds.y1, near(Math.floor(de_minY) - 1))
-      bounds.x2 = Math.min(bounds.x2, near(Math.ceil(de_maxX) + 1))
-      bounds.y2 = Math.min(bounds.y2, near(Math.ceil(de_maxY) + 1))
+    if (de_range[0] <= de_range[3] && de_range[1] <= de_range[4]) {
+      bounds.x1 = Math.max(bounds.x1, near(Math.floor(de_range[0]) - 1))
+      bounds.y1 = Math.max(bounds.y1, near(Math.floor(de_range[1]) - 1))
+      bounds.x2 = Math.min(bounds.x2, near(Math.ceil(de_range[3]) + 1))
+      bounds.y2 = Math.min(bounds.y2, near(Math.ceil(de_range[4]) + 1))
     } else {
       bounds.Clear()
     }
@@ -127036,14 +127831,14 @@
       vertType
     )
     if (
-      de_maxX < gstate_getScissorX1() ||
-      de_maxY < gstate_getScissorY1() ||
-      de_minX > gstate_getScissorX2() + 1 ||
-      de_minY > gstate_getScissorY2() + 1
+      de_range[3] < gstate_getScissorX1() ||
+      de_range[4] < gstate_getScissorY1() ||
+      de_range[0] > gstate_getScissorX2() + 1 ||
+      de_range[1] > gstate_getScissorY2() + 1
     ) {
       return false
     }
-    if (de_minZ === de_maxZ) {
+    if (de_range[2] === de_range[5]) {
       drawEngine_clipInfoFlags = flags | ClipInfoFlags_FlatZ
     }
     return true
@@ -127077,15 +127872,15 @@
     }
     de_ScanThrough(false, verts, inds, vertexCount, dec, vertType)
     if (
-      de_maxX <= gstate_getScissorX1() ||
-      de_maxY <= gstate_getScissorY1() ||
-      de_minX >= x2 ||
-      de_minY >= y2
+      de_range[3] <= gstate_getScissorX1() ||
+      de_range[4] <= gstate_getScissorY1() ||
+      de_range[0] >= x2 ||
+      de_range[1] >= y2
     ) {
       return false
     }
-    drawEngine_safeWidth = Math.min(Math.max(Math.ceil(de_maxX), 0), x2)
-    drawEngine_safeHeight = Math.min(Math.max(Math.ceil(de_maxY), 0), y2)
+    drawEngine_safeWidth = Math.min(Math.max(Math.ceil(de_range[3]), 0), x2)
+    drawEngine_safeHeight = Math.min(Math.max(Math.ceil(de_range[4]), 0), y2)
     return drawEngine_safeWidth > 0 && drawEngine_safeHeight > 0
   }
 
@@ -127106,6 +127901,10 @@
   var de_clipPos = new Float32Array(0)
   var de_vertClass = new Uint8Array(0)
   var de_clipInds = new Uint16Array(0)
+  // Where the two edges of a triangle cross the near plane, and always 0.
+  // JS: the functions take the place in here and not the number, which would make an
+  // object for each one.
+  var de_clipT = new Float64Array(3)
   var de_cpuLitDone = null
   // Per original vertex, its colors when lit on the CPU, for the vertices clipping
   // makes from it.
@@ -127114,21 +127913,22 @@
   var de_cpuLitStream = null
 
   // Where the edge from the inside vertex a crosses the near plane to the outside
-  // vertex b, like the software transform's clipper computes it.
-  function de_NearPlaneT(a, b) {
+  // vertex b, like the software transform's clipper computes it. Into de_clipT[t].
+  function de_NearPlaneT(a, b, t) {
     var P = de_clipPos
     var az = P[a * 4 + 2]
     var aw = P[a * 4 + 3]
     var denominator = fround(fround(P[b * 4 + 2] - az) + fround(P[b * 4 + 3] - aw))
-    var t = Math.abs(denominator) > 0.000001 ? fround(-az - aw) / denominator : 0
-    return t < 0 ? 0 : t > 1 ? 1 : fround(t)
+    var f = Math.abs(denominator) > 0.000001 ? fround(-az - aw) / denominator : 0
+    de_clipT[t] = f < 0 ? 0 : f > 1 ? 1 : fround(f)
   }
 
   function de_NearPointOutsideRange(a, b, t) {
     var P = de_clipPos
-    var x = P[a * 4] + (P[b * 4] - P[a * 4]) * t
-    var y = P[a * 4 + 1] + (P[b * 4 + 1] - P[a * 4 + 1]) * t
-    var w = P[a * 4 + 3] + (P[b * 4 + 3] - P[a * 4 + 3]) * t
+    var f = de_clipT[t]
+    var x = P[a * 4] + (P[b * 4] - P[a * 4]) * f
+    var y = P[a * 4 + 1] + (P[b * 4 + 1] - P[a * 4 + 1]) * f
+    var w = P[a * 4 + 3] + (P[b * 4 + 3] - P[a * 4 + 3]) * f
     var sx = (x * gstate_getViewportXScale()) / w + gstate_getViewportXCenter()
     var sy = (y * gstate_getViewportYScale()) / w + gstate_getViewportYCenter()
     return !(sx >= 0 && sy >= 0 && sx < 4096 && sy < 4096)
@@ -127139,8 +127939,10 @@
     return f < 0 ? -Math.floor(0.5 - f) : Math.floor(f + 0.5)
   }
 
-  // dst, a and b are offsets in bytes, in the VertexBuffers D (dst) and S.
+  // dst, a and b are offsets in bytes, in the VertexBuffers D (dst) and S. t: a place
+  // in de_clipT.
   function LerpComponent(fmt, D, dst, S, a, b, t) {
+    var f
     var A
     var O
     var n
@@ -127148,6 +127950,7 @@
     if (fmt === DEC_NONE) {
       return
     }
+    f = de_clipT[t]
     if (fmt <= DEC_FLOAT_4) {
       A = S.F32
       O = D.F32
@@ -127156,7 +127959,7 @@
       a = a >> 2
       b = b >> 2
       for (i = 0; i < n; i++) {
-        O[dst + i] = A[a + i] + fround(A[b + i] - A[a + i]) * t
+        O[dst + i] = A[a + i] + fround(A[b + i] - A[a + i]) * f
       }
       return
     }
@@ -127183,7 +127986,7 @@
       b = b >> 1
     }
     for (i = 0; i < n; i++) {
-      O[dst + i] = de_Round(A[a + i] + (A[b + i] - A[a + i]) * t)
+      O[dst + i] = de_Round(A[a + i] + (A[b + i] - A[a + i]) * f)
     }
   }
 
@@ -127325,7 +128128,8 @@
     }
   }
 
-  // The colors of the vertex being made at dst, from vertex a and b (outside) at t.
+  // The colors of the vertex being made at dst, from vertex a and b (outside) at
+  // de_clipT[t].
   function de_SetColors(dst, a, b, t) {
     var fmt = de_clipFmt
     var stride = de_clipStride
@@ -127333,7 +128137,7 @@
     if (de_clipFlat) {
       a = de_clipProvoking
       b = a
-      t = 0
+      t = 2
     }
     if (de_clipCpuLit) {
       de_LightVertex(a)
@@ -127445,7 +128249,7 @@
     for (i = 0; i < words; i++) {
       S[d + i] = S[s + i]
     }
-    de_SetColors(d * 4, v, v, 0)
+    de_SetColors(d * 4, v, v, 2)
     de_clipVertCount = de_clipVertCount + 1
     return de_clipVertCount - 1
   }
@@ -127489,8 +128293,6 @@
     var from1
     var to0
     var to1
-    var t0
-    var t1
     var made0
     var made1
     var a
@@ -127654,10 +128456,10 @@
         }
         from1 = from0
       }
-      t0 = de_NearPlaneT(from0, to0)
-      t1 = de_NearPlaneT(from1, to1)
-      made0 = rangeCulling && de_NearPointOutsideRange(from0, to0, t0)
-      made1 = rangeCulling && de_NearPointOutsideRange(from1, to1, t1)
+      de_NearPlaneT(from0, to0, 0)
+      de_NearPlaneT(from1, to1, 1)
+      made0 = rangeCulling && de_NearPointOutsideRange(from0, to0, 0)
+      made1 = rangeCulling && de_NearPointOutsideRange(from1, to1, 1)
 
       if (!canClip || de_clipVertCount + 3 > maxVerts) {
         // Leave the clipping to the GPU, culling only if every part would be culled:
@@ -127676,8 +128478,8 @@
         if (made0 || made1) {
           continue
         }
-        a = de_MakeVertex(from0, to0, t0)
-        b = de_MakeVertex(from1, to1, t1)
+        a = de_MakeVertex(from0, to0, 0)
+        b = de_MakeVertex(from1, to1, 1)
         out[o] = from0
         out[o + 1] = a
         out[o + 2] = b
@@ -127688,8 +128490,8 @@
       if (made1) {
         continue
       }
-      a = made0 ? 0 : de_MakeVertex(from0, to0, t0)
-      b = de_MakeVertex(from1, to1, t1)
+      a = made0 ? 0 : de_MakeVertex(from0, to0, 0)
+      b = de_MakeVertex(from1, to1, 1)
       // Keep the winding we were given.
       if (!made0) {
         out[o] = from0
@@ -128388,11 +129190,11 @@
       return
     }
 
-    de_Upload(0x8892, de_decoded.U8, de_clipNumVerts * fmt.stride)
+    de_Upload(0x8892, de_decoded.U8, 0, de_clipNumVerts * fmt.stride)
     mask = drawEngine_SetupDecFmtForDraw(fmt)
     if (de_clipCpuLit) {
       if (de_clipHasStream) {
-        de_Upload(0x8892, de_cpuLitStream.U8, de_clipNumVerts * 8)
+        de_Upload(0x8892, de_cpuLitStream.U8, 0, de_clipNumVerts * 8)
       } else {
         de_BindZeroCpuLit()
       }
@@ -128410,15 +129212,29 @@
     }
   }
 
-  // The stream for the lit draws that nothing was clipped of.
+  // The stream for the lit draws that nothing was clipped of. It grows when a draw
+  // needs it, and has twice the vertices of the draw: never less than the buffer of
+  // de_Upload with the vertices themselves, for an index past the last one.
   function de_BindZeroCpuLit() {
-    if (de_zeroCpuLitBuffer) {
+    var verts = de_zeroCpuLitVerts
+    if (
+      verts !== 0 &&
+      (verts >= de_clipNumVerts * 2 || verts === VERTEX_BUFFER_MAX)
+    ) {
       glc_BindArrayBuffer(de_zeroCpuLitBuffer)
       return
     }
+    verts = verts || 4096
+    while (verts < de_clipNumVerts * 2 && verts < VERTEX_BUFFER_MAX) {
+      verts = verts * 2
+    }
+    if (de_zeroCpuLitBuffer) {
+      glc_DeleteBuffer(de_zeroCpuLitBuffer)
+    }
+    de_zeroCpuLitVerts = verts
     de_zeroCpuLitBuffer = gl.createBuffer()
     glc_BindArrayBuffer(de_zeroCpuLitBuffer)
-    gl.bufferData(0x8892, VERTEX_BUFFER_MAX * 8, 0x88e4)
+    gl.bufferData(0x8892, verts * 8, 0x88e4)
   }
 
   // Triangles, with the count indices of de_decIndex from start on.
@@ -128427,10 +129243,7 @@
     if (!data) {
       data = de_indexBytes = new Uint8Array(de_decIndex.buffer)
     }
-    if (start !== 0) {
-      data = new Uint8Array(de_decIndex.buffer, start * 2, count * 2)
-    }
-    de_Upload(0x8893, data, count * 2)
+    de_Upload(0x8893, data, start * 2, count * 2)
     gl.drawElements(0x0004, count, 0x1403, 0)
   }
 
@@ -128538,9 +129351,9 @@
       }
       if (unshared) {
         de_UnshareFlat(result)
-        de_Upload(0x8892, de_flatVerts.U8, result.drawIndexCount * 40)
+        de_Upload(0x8892, de_flatVerts.U8, 0, result.drawIndexCount * 40)
       } else {
-        de_Upload(0x8892, result.drawBuffer.U8, result.drawVertexCount * 40)
+        de_Upload(0x8892, result.drawBuffer.U8, 0, result.drawVertexCount * 40)
       }
       gl.vertexAttribPointer(0, 4, 0x1406, false, 40, 0)
       gl.vertexAttribPointer(1, 3, 0x1406, false, 40, 16)
