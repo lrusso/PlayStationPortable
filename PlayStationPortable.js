@@ -1025,6 +1025,12 @@
     return a
   }
 
+  // Whether a valid range is in one piece in the heap: it does not go on in the next
+  // mirror of the VRAM.
+  function memory_isWhole(a, size) {
+    return Memory_Offset(a + size - 1) === Memory_Offset(a) + size - 1
+  }
+
   // The functions of the system read and write at any address. Outside of the
   // memories they read 0 and write nothing.
   // JS: an instruction of the CPU does not, its address is aligned down.
@@ -2482,12 +2488,22 @@
   var REG_NEXTPC = 38
   var REG_INDELAYSLOT = 39
 
-  var R = new Int32Array(40)
-  var F = new Float32Array(32) // FPU
-  var FI = new Int32Array(F.buffer)
-  var V = new Float32Array(128) // VFPU, in the order of voffset[] (MIPS.cpp)
-  var VI = new Int32Array(V.buffer)
-  var VFPU_CTRL = new Int32Array(16)
+  // All of them are in one buffer, as in PSPThreadContext (kernelthread.js), so that
+  // a change of thread copies them at once: R (40 words), F (32), V (128) and
+  // VFPU_CTRL (16). mips_stateRF is R and F alone, for a thread that does not use the VFPU.
+  var MIPS_STATE_F = 40
+  var MIPS_STATE_V = 72
+  var MIPS_STATE_CTRL = 200
+  var MIPS_STATE_SIZE = 216
+  var mips_state = new Int32Array(MIPS_STATE_SIZE)
+  var mips_stateRF = mips_state.subarray(0, MIPS_STATE_V)
+  var R = mips_state.subarray(0, MIPS_STATE_F)
+  var F = new Float32Array(mips_state.buffer, MIPS_STATE_F * 4, 32) // FPU
+  var FI = mips_state.subarray(MIPS_STATE_F, MIPS_STATE_V)
+  // VFPU, in the order of voffset[] (MIPS.cpp)
+  var V = new Float32Array(mips_state.buffer, MIPS_STATE_V * 4, 128)
+  var VI = mips_state.subarray(MIPS_STATE_V, MIPS_STATE_CTRL)
+  var VFPU_CTRL = mips_state.subarray(MIPS_STATE_CTRL, MIPS_STATE_SIZE)
   var VFPU_CTRL_SPREFIX = 0
   var VFPU_CTRL_TPREFIX = 1
   var VFPU_CTRL_DPREFIX = 2
@@ -2760,7 +2776,7 @@
   }
 
   function WriteFuncStub(stubAddr, symAddr) {
-    Memory_Write_U32(0x08000000 | ((symAddr & 0x0fffffff) >>> 2), stubAddr)
+    Memory_Write_U32(MIPS_MAKE_J(symAddr), stubAddr)
     Memory_Write_U32(0, stubAddr + 4)
   }
 
@@ -3722,7 +3738,11 @@
     },
 
     Get: function (uid, type) {
-      var obj = this.pool[uid - this.handleOffset]
+      var i = uid - this.handleOffset
+      var pool = this.pool
+      // An index below 0 (games ask for 0, or for an error) is a name for V8, which
+      // makes this read slow from then on.
+      var obj = i >= 0 && i < pool.length ? pool[i] : undefined
       return obj && obj.type === type ? obj : null
     },
 
@@ -3830,6 +3850,9 @@
   // eslint-disable-next-line no-unused-vars
   var M_Invalid = -1
 
+  // JS: a hot function that returns one of these or a result returns it with |0. Without
+  // it the browser does not know that both are integers, and puts each result in a
+  // box.
   var VFPU_NAN = 0x7f800001
   var VFPU_INFINITY = 0x7f800000
   var VFPU_NEG_INFINITY = 0xff800000 | 0
@@ -4943,7 +4966,7 @@
   function vfpu_cos_bits(bits) {
     var angle = vfpu_sin_reduce(bits)
     if (angle < 0) {
-      return VFPU_NAN
+      return VFPU_NAN | 0
     }
     return vfpu_cos_from_reduced(angle, angle >> 24 !== 0)
   }
@@ -4965,7 +4988,7 @@
     if ((bits & 0x7f800000) === 0) {
       return 0
     }
-    return bits === 0x7f800000 ? VFPU_INFINITY : VFPU_NAN
+    return (bits === 0x7f800000 ? VFPU_INFINITY : VFPU_NAN) | 0
   }
 
   function vfpu_rsqrt_bits(bits) {
@@ -4984,7 +5007,7 @@
     if ((bits & 0x7f800000) === 0) {
       return (bits & 0x80000000) | VFPU_INFINITY
     }
-    return bits < 0 ? 0xff800001 | 0 : bits > 0x7f800000 ? VFPU_NAN : 0
+    return (bits < 0 ? 0xff800001 : bits > 0x7f800000 ? VFPU_NAN : 0) | 0
   }
 
   // asin(x) * 2/pi with 30 bits of fraction, for x from 0 to 2^23.
@@ -5029,13 +5052,13 @@
       return 0x3f800000
     }
     if (abs > 0x7f800000) {
-      return VFPU_NAN
+      return VFPU_NAN | 0
     }
     if (bits < 0 && abs >= 0x42fc0000) {
       return 0
     }
     if (bits > 0 && abs >= 0x43000000) {
-      return VFPU_INFINITY
+      return VFPU_INFINITY | 0
     }
     // x * 2^23 cut towards zero, and one less when x is negative.
     fixed =
@@ -5076,13 +5099,13 @@
     var y
     var sum
     if ((bits & 0x7fffffff) <= 0x007fffff) {
-      return VFPU_NEG_INFINITY
+      return VFPU_NEG_INFINITY | 0
     }
     if (bits < 0) {
-      return VFPU_NAN
+      return VFPU_NAN | 0
     }
     if (exponent === 128) {
-      return (bits & 0x007fffff) !== 0 ? VFPU_NAN : VFPU_INFINITY
+      return ((bits & 0x007fffff) !== 0 ? VFPU_NAN : VFPU_INFINITY) | 0
     }
     d = exponent < 0 ? 7 : exponent < 2 ? 0 : 31 - clz32(exponent)
     p = 1 << d
@@ -9392,11 +9415,13 @@
   // The names that the code sees, and their values.
   var jit_names = null
   var jit_values = null
+  var jit_jump = null // jit_makeJump
+  var jit_run = null // jit_makeRun
 
   // Drops everything.
   function jit_reset() {
     var memory = jit_memoryHelpers(HEAP32, HEAPU8)
-    var vfpu = jit_vfpuHelpers(V, VI, VFPU_VREGS, VFPU_MREGS, fround)
+    var vfpu = jit_vfpuHelpers(V, VI, VFPU_VREGS, VFPU_MREGS, fround, imul)
     var all = [
       ["R", R],
       ["F", F],
@@ -9433,7 +9458,7 @@
       ["FC", fpu_convertScratch],
       ["FW", fpu_toIntScratch],
       ["END", jit_finishSlice],
-      ["J", jit_jump],
+      ["J", null], // jit_jump
       ["G", null], // jit_funcs
       ["DIV0", jit_divFlags],
       ["UL", memory.load],
@@ -9447,6 +9472,7 @@
       ["MK", vfpu_minmax_key],
     ]
     var i
+    jit_letGo()
     for (i = 0; i < vfpu.length; i++) {
       all.push(vfpu[i])
     }
@@ -9464,6 +9490,9 @@
     jit_blockAt = new Int32Array(g_MemorySize >> 2)
     jit_funcs = [null]
     jit_values[jit_names.indexOf("G")] = jit_funcs
+    jit_jump = jit_makeJump(jit_blockAt, jit_funcs)
+    jit_values[jit_names.indexOf("J")] = jit_jump
+    jit_run = jit_makeRun(jit_blockAt, jit_funcs, R, downcount)
     jit_regions = [null]
     jit_pages = []
     jit_queue = []
@@ -9533,12 +9562,25 @@
     }
   }
 
+  // Everything that has the old arrays, which compiled code knows, until jit_reset
+  // makes the new ones.
+  function jit_letGo() {
+    jit_blockAt = null
+    jit_heap = null
+    jit_values = null
+    jit_jump = null
+    jit_run = null
+    jit_funcs = [null]
+    jit_regions = [null]
+    jit_batch = null
+    jit_region = null
+  }
+
   function mips_ClearJitCache() {
     var region
     var i
     if (jit_heap !== HEAP) {
-      jit_blockAt = null
-      jit_heap = null
+      jit_letGo()
       return
     }
     mips_InvalidateICacheRange(0, 0x3fffffff)
@@ -9663,16 +9705,19 @@
   }
 
   // A jump or call to a pc that was not compiled when the region was, or that is
-  // only known now. It returns the pc if it can not go there.
-  function jit_jump(pc, depth) {
-    var id
-    if (depth < JIT_MAX_DEPTH) {
-      id = jit_blockAt[(pc - RAM_START) >> 2] | 0
-      if (id > 0) {
-        return jit_funcs[id]((depth + 1) | 0)
+  // only known now. It returns the pc if it can not go there. Made by jit_reset with
+  // jit_blockAt and jit_funcs, so that they are constants for the optimizer.
+  function jit_makeJump(blockAt, funcs) {
+    return function (pc, depth) {
+      var id
+      if (depth < JIT_MAX_DEPTH) {
+        id = blockAt[(pc - RAM_START) >> 2] | 0
+        if (id > 0) {
+          return funcs[id]((depth + 1) | 0)
+        }
       }
+      return pc
     }
-    return pc
   }
 
   // What the regions that call a stale one find in its place.
@@ -9857,22 +9902,23 @@
     }
   }
 
-  // Runs until downcount is below 0. Whatever changes coreState makes it so.
-  function jit_run() {
-    var blockAt = jit_blockAt
-    var funcs = jit_funcs
-    var pc = R[REG_PC]
-    var id
-    jit_unwind = false
-    while (downcount[0] >= 0) {
-      id = blockAt[(pc - RAM_START) >> 2] | 0
-      pc = id > 0 ? funcs[id](0) : jit_cold(pc, id)
-      if (jit_unwind) {
-        jit_unwind = false
-        pc = R[REG_PC]
+  // Runs until downcount is below 0. Whatever changes coreState makes it so. Made by
+  // jit_reset, as jit_jump.
+  function jit_makeRun(blockAt, funcs, regs, down) {
+    return function () {
+      var pc = regs[REG_PC]
+      var id
+      jit_unwind = false
+      while (down[0] >= 0) {
+        id = blockAt[(pc - RAM_START) >> 2] | 0
+        pc = id > 0 ? funcs[id](0) : jit_cold(pc, id)
+        if (jit_unwind) {
+          jit_unwind = false
+          pc = regs[REG_PC]
+        }
       }
+      regs[REG_PC] = pc
     }
-    R[REG_PC] = pc
   }
 
   // JS: PPSSPP only leaves this loop when coreState changes. Here it also ends at
@@ -10051,6 +10097,7 @@
       header: false, // of a loop
       loops: 0, // the loops where it is, a bit for the order of each header
       loops2: 0, // and those from 32 on: a region has less than 64 nodes
+      stored: false, // a loop that starts with nothing to store: see jit_storedLoops
       children: null, // of the dominator tree
       labeled: false,
       use: 0, // general registers, and the four special ones
@@ -10063,6 +10110,9 @@
       modOut2: 0,
       liveIn: 0,
       liveIn2: 0,
+      liveOut2: 0,
+      bytes: 0, // registers with the address of a byte: see jit_byteBase
+      bytesIn: 0, // those that have it from before
       pending: false, // a prefix that no instruction used
       cycles: 0, // of the longest way to the end of the region or a loop
       owed: 0, // cycles that d does not have at its end: what comes next takes them
@@ -10715,6 +10765,84 @@
     jit_def2 = def2
   }
 
+  // The register of the address of a load or store of less than a word, or of one
+  // that may not be aligned, as a bit. The others can work with a number of words:
+  // see jit_base.
+  function jit_byteBase(op) {
+    switch (op >>> 26) {
+      case 32: // lb
+      case 33: // lh
+      case 34: // lwl
+      case 36: // lbu
+      case 37: // lhu
+      case 38: // lwr
+      case 40: // sb
+      case 41: // sh
+      case 42: // swl
+      case 46: // swr
+        return 1 << ((op >>> 21) & 31)
+      case 35: // lw
+      case 43: // sw
+      case 48: // ll
+      case 49: // lwc1
+      case 56: // sc
+      case 57: // swc1
+        return (op & 3) !== 0 ? 1 << ((op >>> 21) & 31) : 0
+    }
+    return 0
+  }
+
+  // A loop with a call would store and load, each time around, also what changed
+  // before the loop. The node before one stores it, so the call only stores what
+  // changes in the loop. Not if there are several nodes before it, which would be
+  // more code, nor for a loop inside another one that may go round without a call.
+  function jit_storedLoops(order) {
+    var calls = 0
+    var calls2 = 0
+    var node
+    var last
+    var before
+    var sure
+    var i
+    var j
+    for (i = 0; i < order.length; i++) {
+      if (order[i].end === JIT_END_CALL && order[i].toA !== null) {
+        calls |= order[i].loops
+        calls2 |= order[i].loops2
+      }
+    }
+    for (i = 1; i < order.length; i++) {
+      node = order[i]
+      if (node.header && (((i < 32 ? calls : calls2) >>> (i & 31)) & 1) !== 0) {
+        before = 0
+        sure = true
+        for (j = 0; j < node.preds.length; j++) {
+          last = node.preds[j]
+          if (last.order < i) {
+            before = before + 1
+          } else {
+            while (last !== node && last.end !== JIT_END_CALL) {
+              last = last.idom
+            }
+            sure = sure && last.end === JIT_END_CALL
+          }
+        }
+        if (!sure) {
+          sure =
+            i < 32
+              ? (node.loops & ~(1 << i)) === 0 && node.loops2 === 0
+              : node.loops === 0 && (node.loops2 & ~(1 << (i - 32))) === 0
+        }
+        node.stored = sure && before === 1
+      }
+    }
+  }
+
+  // Whether what a node changed is stored on its way to another one.
+  function jit_storesBefore(node, to) {
+    return to !== null && to.stored && node.order < to.order
+  }
+
   // What each node may leave changed, and what it needs from before.
   function jit_flow(region) {
     var order = region.order
@@ -10722,10 +10850,14 @@
     var node
     var live
     var live2
+    var bytes
     var i
     var j
     function add(op) {
       if (op !== null) {
+        bytes = jit_byteBase(op)
+        node.bytes |= bytes
+        node.bytesIn |= bytes & ~node.def
         jit_registers(op)
         node.use |= jit_use & ~node.def
         node.def |= jit_def
@@ -10745,13 +10877,25 @@
       node.modOut = node.def
       node.modOut2 = node.def2
     }
+    // The variables with an address go on to the nodes that inherit them.
+    for (i = order.length - 1; i > 0; i--) {
+      node = order[i]
+      if (jit_inherits(node) && node.preds[0].end !== JIT_END_CALL) {
+        node.preds[0].bytes |= node.bytesIn
+        node.preds[0].bytesIn |= node.bytesIn & ~node.preds[0].def
+      }
+    }
+    jit_storedLoops(order)
     do {
       changed = false
       for (i = 0; i < order.length; i++) {
         node = order[i]
         for (j = 0; j < node.preds.length; j++) {
           // A call stores them all.
-          if (node.preds[j].end !== JIT_END_CALL) {
+          if (
+            node.preds[j].end !== JIT_END_CALL &&
+            !jit_storesBefore(node.preds[j], node)
+          ) {
             node.modIn |= node.preds[j].modOut
             node.modIn2 |= node.preds[j].modOut2
           }
@@ -10789,6 +10933,15 @@
           live |= node.toB.liveIn
           live2 |= node.toB.liveIn2
         }
+        if (jit_storesBefore(node, node.toA)) {
+          live |= node.modOut & ~node.toA.modIn
+          live2 |= node.modOut2 & ~node.toA.modIn2
+        }
+        if (jit_storesBefore(node, node.toB)) {
+          live |= node.modOut & ~node.toB.modIn
+          live2 |= node.modOut2 & ~node.toB.modIn2
+        }
+        node.liveOut2 = live2
         live = node.use | (live & ~node.def)
         live2 = node.use2 | (live2 & ~node.def2)
         if (node.header) {
@@ -10829,11 +10982,13 @@
   var jit_out = []
   var jit_modeChecks = [] // where they go in jit_out
   var jit_normal = null // the floats that can not be denormals with flush to zero
-  var jit_unused = {}
+  // By the number of a piece, as the next ones: the variable that it loads, if
+  // nothing used it so far.
+  var jit_unused = []
   // What a piece leaves out while only stores use its variable: they do it too.
   // "fr", the rounding to a float, or "+" and "|0", which make a NaN and a 0 of the
   // undefined of an address past the end.
-  var jit_loose = {}
+  var jit_loose = []
   var jit_temps = []
   var jit_region = null
   var jit_calls = null
@@ -10841,7 +10996,8 @@
 
   // What is known at the point where code is being added:
   //   c[r]: the value of a general register, or null
-  //   b[r]: the variable with the address in it, ready to be used, or null
+  //   b[r]: the variable with the address in it, ready to be used: see jit_base,
+  //         or null
   //   k[r]: { text, no, regs }: the condition that made it 1 or 0, or null
   //   p[r]: the piece that set it, if its bit in unread is 1: see jit_unread
   //   x[n]: the value of a float register, or null: 0-31 are those of the FPU, and
@@ -11032,7 +11188,7 @@
       v.f = jit_temp("t")
       jit_emit("I0[0]=" + i + ";" + v.f + "=F0[0];")
     } else if (v.fPiece !== 0) {
-      delete jit_unused[v.fPiece]
+      jit_unused[v.fPiece] = undefined
       jit_tighten(v.fPiece)
       v.fPiece = 0
     }
@@ -11046,7 +11202,7 @@
       return jit_f(v)
     }
     if (v.fPiece !== 0) {
-      delete jit_unused[v.fPiece]
+      jit_unused[v.fPiece] = undefined
     }
     return v.f
   }
@@ -11073,7 +11229,7 @@
             ? "+" + text.slice(at)
             : "fr(" + text.slice(at, -1) + ");"
       jit_out[piece] = text.slice(0, at) + what
-      delete jit_loose[piece]
+      jit_loose[piece] = undefined
     }
   }
 
@@ -11084,7 +11240,7 @@
       v.i = jit_temp("i")
       jit_emit("F0[0]=" + f + ";" + v.i + "=I0[0];")
     } else if (v.iPiece !== 0) {
-      delete jit_unused[v.iPiece]
+      jit_unused[v.iPiece] = undefined
       jit_tighten(v.iPiece)
       v.iPiece = 0
     }
@@ -11099,7 +11255,7 @@
       return jit_i(v)
     }
     if (v.iPiece !== 0) {
-      delete jit_unused[v.iPiece]
+      jit_unused[v.iPiece] = undefined
     }
     return v.i
   }
@@ -11221,7 +11377,7 @@
   // exit, or a node that does not start with this state. At the end, those that are
   // still there are taken out. For the state, jit_state.unread has a bit for each
   // register whose piece may be one of them, and jit_state.p the piece.
-  var jit_unread = {}
+  var jit_unread = []
 
   function jit_setUnread(r) {
     jit_state.unread |= 1 << r
@@ -11239,7 +11395,7 @@
       r = 31 - clz32(mask)
       mask = mask & ~(1 << r)
       if (all || s.c[r] === null) {
-        delete jit_unread[s.p[r]]
+        jit_unread[s.p[r]] = undefined
         s.unread &= ~(1 << r)
       }
     }
@@ -11271,6 +11427,9 @@
       jit_needRegisters(node.modOut, false)
     } else if (!jit_inherits(to)) {
       jit_needRegisters(to.liveIn, true)
+      if (jit_storesBefore(node, to)) {
+        jit_needRegisters(node.modOut & ~to.modIn, false)
+      }
     }
   }
 
@@ -11316,37 +11475,79 @@
     return imm === 0 ? text : imm < 0 ? text + imm : text + "+" + imm
   }
 
-  // The place in the heap of rs + imm: a number, or an expression. The address
-  // loses the bits of the mirrors, and the mirrors of VRAM are folded, once for
-  // each value that a register has in a block. JS: so a block that writes on both
-  // sides of the edge of a mirror with one register gets one of them wrong. To
-  // fold every access would make all of them slower.
+  // The registers of the node that is being made with the address of a byte: see
+  // jit_byteBase.
+  var jit_bytes = 0
+
+  // The variable with the place in the heap of rs + offset. The address loses the
+  // bits of the mirrors, and the mirrors of VRAM are folded, once for each value
+  // that a register has in a block. JS: so a block that writes on both sides of the
+  // edge of a mirror with one register gets one of them wrong. To fold every access
+  // would make all of them slower.
+  // words: imm is a multiple of 4 and the variable can have the number of the word,
+  // which saves a shift in each access. It does if no other access needs the byte.
+  function jit_base(rs, imm, words) {
+    var b = jit_state.b[rs]
+    var name
+    if (b === null || (b.words && !words)) {
+      // With the first offset in it: rs may be the end of a mirror, and the offset
+      // negative.
+      b = {
+        name: jit_temp("b"),
+        offset: b === null ? imm : b.offset,
+        words: words && ((jit_bytes >>> rs) & 1) === 0,
+      }
+      jit_state.b[rs] = b
+      name = b.name
+      // Numbers as short as they can be: the parser turns -1>>>2 into 0x3fffffff.
+      jit_emit(
+        name +
+          "=" +
+          jit_plus(jit_gpr[rs], b.offset) +
+          (b.words ? "<<2>>>4;" : "&-1>>>2;")
+      )
+      if (rs !== MIPS_REG_SP) {
+        // 0x04000000 to 0x047fffff: the first 2 MB stay as they are. The stack is
+        // never there.
+        jit_emit(
+          b.words
+            ? "if(" + name + ">>>21===8)" + name + "&=17301503;"
+            : "if(" + name + ">>>23===8)" + name + "&=69206015;"
+        )
+      }
+    }
+    return b
+  }
+
+  // rs + imm for a register that the block knows. As jit_base does it, it only loses
+  // the bits of the mirrors: 0x18800000 is not the RAM.
+  function jit_constantAddress(rs, imm) {
+    var a = (jit_state.c[rs] + imm) & 0x3fffffff
+    return a <= MEM_MASK ? Memory_Offset(a) : a
+  }
+
+  // The place in the heap of rs + imm: a number, or an expression.
   function jit_address(rs, imm) {
     var b
     if (jit_state.c[rs] !== null) {
-      return Memory_Offset(jit_state.c[rs] + imm)
+      return jit_constantAddress(rs, imm)
     }
-    b = jit_state.b[rs]
-    if (b === null) {
-      // With the first offset in it: rs may be the end of a mirror, and the offset
-      // negative.
-      b = { name: jit_temp("b"), offset: imm }
-      jit_state.b[rs] = b
-      // Numbers as short as they can be: the parser turns -1>>>2 into 0x3fffffff.
-      jit_emit(b.name + "=" + jit_plus(jit_gpr[rs], imm) + "&-1>>>2;")
-      if (rs !== MIPS_REG_SP) {
-        // 0x04200000 to 0x047fffff. The stack is never there.
-        jit_emit("if(" + b.name + "-(33<<21)>>>0<3<<21)" + b.name + "&=69206015;")
-      }
-    }
+    b = jit_base(rs, imm, false)
     return jit_plus(b.name, imm - b.offset)
   }
 
+  // The same, as the index in an array of 1 << shift bytes.
   function jit_index(rs, imm, shift) {
-    var a = jit_address(rs, imm)
-    if (typeof a === "number") {
-      return String(a >> shift)
+    var a
+    var b
+    if (jit_state.c[rs] !== null) {
+      return String(jit_constantAddress(rs, imm) >> shift)
     }
+    b = jit_base(rs, imm, shift === 2 && (imm & 3) === 0)
+    if (b.words) {
+      return jit_plus(b.name, (imm - b.offset) >> 2)
+    }
+    a = jit_plus(b.name, imm - b.offset)
     return shift === 0 ? a : a + ">>" + shift
   }
 
@@ -11542,11 +11743,15 @@
   }
 
   // The high word of a product is only worked out if something needs it before it
-  // changes again. See int_mulhi.
+  // changes again. See int_mulhi. By a small constant (the size of a structure) the
+  // product has less than 53 bits and needs no correction.
   function jit_product(op, unsigned) {
     var a = jit_factor((op >>> 21) & 31)
     var b = jit_factor((op >>> 16) & 31)
     var lo = jit_temp("i")
+    var small =
+      jit_isSmall((op >>> 21) & 31, unsigned) ||
+      jit_isSmall((op >>> 16) & 31, unsigned)
     jit_emit(lo + "=im(" + a + "," + b + ");")
     if (unsigned) {
       a = "(" + a + ">>>0)"
@@ -11554,8 +11759,16 @@
     }
     return {
       lo: lo,
-      hi: "fl((" + a + "*" + b + "-(" + lo + ">>>0))/4294967296+.5)",
+      hi: small
+        ? "fl(" + a + "*" + b + "/4294967296)"
+        : "fl((" + a + "*" + b + "-(" + lo + ">>>0))/4294967296+.5)",
     }
+  }
+
+  // Whether a register has a constant of up to 21 bits.
+  function jit_isSmall(r, unsigned) {
+    var c = jit_state.c[r]
+    return c !== null && c <= 0x200000 && c >= (unsigned ? 0 : -0x200000)
   }
 
   // A copy of a register, since hi may be worked out after it changes. A constant
@@ -12477,6 +12690,9 @@
     if (to !== null && node.owed !== 0 && !jit_inherits(to)) {
       jit_emit("d=" + jit_cyclesLeft(node.owed) + "|0;")
     }
+    if (node.end !== JIT_END_CALL && jit_storesBefore(node, to)) {
+      jit_storeRegisters(node.modOut & ~to.modIn, node.modOut2 & ~to.modIn2)
+    }
     if (to === null) {
       // The delay slot of a likely branch is always in the region.
       jit_exit(node, String(key), jit_cyclesLeft(node.owed))
@@ -12587,6 +12803,7 @@
     jit_state = jit_inherits(node)
       ? jit_copyState(node.preds[0].state)
       : jit_newState()
+    jit_bytes = node.bytes
     jit_ops(node)
     if (node.end === JIT_END_BRANCH) {
       condition = jit_condition(op)
@@ -12654,7 +12871,11 @@
       jit_needOperands(node.delay)
       jit_op(node.delay)
     }
-    jit_finishHi()
+    if ((node.liveOut2 & JIT_HI) !== 0) {
+      jit_finishHi()
+    }
+    // Nothing reads it before the next product or division.
+    jit_state.hi = null
     jit_flush(0, 159)
     left = jit_cyclesLeft(cycles)
     jit_needAfter(node)
@@ -12830,9 +13051,9 @@
     jit_out = [""]
     jit_modeChecks = []
     jit_normal = { 1: region.mode === JIT_MODE_FLUSH }
-    jit_unused = {}
-    jit_unread = {}
-    jit_loose = {}
+    jit_unused = []
+    jit_unread = []
+    jit_loose = []
     jit_temps = []
     jit_tempCount.b = 0
     jit_tempCount.c = 0
@@ -12876,12 +13097,16 @@
     for (i = 0; i < jit_temps.length; i++) {
       used[jit_temps[i]] = (used[jit_temps[i]] || 0) + 1
     }
-    for (i in jit_unused) {
-      used[jit_unused[i]] = used[jit_unused[i]] - 1
-      jit_out[i] = ""
+    for (i = 0; i < jit_unused.length; i++) {
+      if (jit_unused[i] !== undefined) {
+        used[jit_unused[i]] = used[jit_unused[i]] - 1
+        jit_out[i] = ""
+      }
     }
-    for (i in jit_unread) {
-      jit_out[i] = ""
+    for (i = 0; i < jit_unread.length; i++) {
+      if (jit_unread[i] === true) {
+        jit_out[i] = ""
+      }
     }
     source = jit_out.join("")
     list = jit_modeChecks.length !== 0 ? ["p=0"] : []
@@ -12926,9 +13151,9 @@
     region.order = null
     // The next region starts with new ones.
     jit_out = []
-    jit_unused = {}
-    jit_unread = {}
-    jit_loose = {}
+    jit_unused = []
+    jit_unread = []
+    jit_loose = []
     jit_temps = []
     while (jit_statesUsed !== 0) {
       jit_statesUsed = jit_statesUsed - 1
@@ -12986,7 +13211,7 @@
   // in VFPU_VREGS or VFPU_MREGS, or in V, and not floats, that would have to be
   // allocated for a call.
   // JS: made here so that the arrays are constants for the optimizer.
-  function jit_vfpuHelpers(regs, regsI, VREGS, MREGS, fr) {
+  function jit_vfpuHelpers(regs, regsI, VREGS, MREGS, fr, im) {
     // The operands of the dots: a matrix or vector in the first 16, another one
     // after it.
     var X = new Float32Array(32)
@@ -13003,59 +13228,81 @@
 
     // vfpu_dot_bits with doubles: V[d] = X[i to i + 3] . X[j to j + 3]. The
     // products are exact, and are cut to integers at the scale of the largest
-    // exponent, whose inexact ones get their last bit set.
+    // exponent, whose inexact ones get their last bit set. The arithmetic is
+    // that of dot4v: see its comment.
     function dot(d, i, j) {
-      var ex = (XI[i] >> 23) & 255
-      var ey = (XI[j] >> 23) & 255
-      var special = (ex + 1) | (ey + 1)
-      var e0 = 0
-      var e1 = 0
-      var e2 = 0
-      var e3 = 0
+      var x = 0
+      var y = 0
+      var u0 = 0
+      var u1 = 0
+      var u2 = 0
+      var u3 = 0
       var p0 = 0.0
       var p1 = 0.0
       var p2 = 0.0
       var p3 = 0.0
+      var rare = 0
       var high = 0
+      var sum = 0
+      var q = 0
       var scale
-      var sum
-      var q
-      if (ex !== 0 && ey !== 0) {
-        e0 = ex + ey
-        p0 = X[i] * X[j]
-        high = e0
-      }
-      ex = (XI[i + 1] >> 23) & 255
-      ey = (XI[j + 1] >> 23) & 255
-      special |= (ex + 1) | (ey + 1)
-      if (ex !== 0 && ey !== 0) {
-        e1 = ex + ey
-        p1 = X[i + 1] * X[j + 1]
-        if (e1 > high) {
-          high = e1
+      x = XI[i]
+      y = XI[j]
+      p0 = X[i] * X[j]
+      u0 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u0 = -0x20000000
+        if (p0 !== 0) {
+          rare = 1
         }
       }
-      ex = (XI[i + 2] >> 23) & 255
-      ey = (XI[j + 2] >> 23) & 255
-      special |= (ex + 1) | (ey + 1)
-      if (ex !== 0 && ey !== 0) {
-        e2 = ex + ey
-        p2 = X[i + 2] * X[j + 2]
-        if (e2 > high) {
-          high = e2
+      x = XI[i + 1]
+      y = XI[j + 1]
+      p1 = X[i + 1] * X[j + 1]
+      u1 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u1 = -0x20000000
+        if (p1 !== 0) {
+          rare = 1
         }
       }
-      ex = (XI[i + 3] >> 23) & 255
-      ey = (XI[j + 3] >> 23) & 255
-      special |= (ex + 1) | (ey + 1)
-      if (ex !== 0 && ey !== 0) {
-        e3 = ex + ey
-        p3 = X[i + 3] * X[j + 3]
-        if (e3 > high) {
-          high = e3
+      x = XI[i + 2]
+      y = XI[j + 2]
+      p2 = X[i + 2] * X[j + 2]
+      u2 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u2 = -0x20000000
+        if (p2 !== 0) {
+          rare = 1
         }
       }
-      if ((special & 256) !== 0) {
+      x = XI[i + 3]
+      y = XI[j + 3]
+      p3 = X[i + 3] * X[j + 3]
+      u3 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u3 = -0x20000000
+        if (p3 !== 0) {
+          rare = 1
+        }
+      }
+      if (rare !== 0) {
         regsI[d] = vfpu_dot_bits(
           XI[i],
           XI[i + 1],
@@ -13068,42 +13315,55 @@
         )
         return
       }
-      scale = scaleIn[high]
+      // The largest: a - (a - b) if a - b is below 0, or a.
+      q = (u0 - u1) | 0
+      high = (u0 - (q & (q >> 31))) | 0
+      q = (u2 - u3) | 0
+      sum = (u2 - (q & (q >> 31))) | 0
+      q = (high - sum) | 0
+      high = (high - (q & (q >> 31))) | 0
+      if (high < 0) {
+        regsI[d] = 0
+        return
+      }
+      high = high & -0x200000
+      scale = scaleIn[high >> 21]
       p0 *= scale
+      q = p0 | 0
+      u0 = (high - u0) >>> 31
+      sum = (q - ((q >> 31) & u0)) | u0
       p1 *= scale
-      p2 *= scale
-      p3 *= scale
-      sum = p0 | 0
-      if (e0 === high && sum !== p0) {
-        sum = p0 < 0 ? -(-sum | 1) : sum | 1
-      }
       q = p1 | 0
-      if (e1 === high && q !== p1) {
-        q = p1 < 0 ? -(-q | 1) : q | 1
-      }
-      sum = (sum + q) | 0
+      u1 = (high - u1) >>> 31
+      sum = (sum + ((q - ((q >> 31) & u1)) | u1)) | 0
+      p2 *= scale
       q = p2 | 0
-      if (e2 === high && q !== p2) {
-        q = p2 < 0 ? -(-q | 1) : q | 1
-      }
-      sum = (sum + q) | 0
+      u2 = (high - u2) >>> 31
+      sum = (sum + ((q - ((q >> 31) & u2)) | u2)) | 0
+      p3 *= scale
       q = p3 | 0
-      if (e3 === high && q !== p3) {
-        q = p3 < 0 ? -(-q | 1) : q | 1
-      }
-      sum = (sum + q) | 0
-      // Drops the two extra bits, and rounds to a float.
-      if (sum < 0) {
-        p0 = (-sum >>> 2) * scaleOut[high]
-        regs[d] = p0 < FLUSH ? -0 : -fr(p0)
+      u3 = (high - u3) >>> 31
+      sum = (sum + ((q - ((q >> 31) & u3)) | u3)) | 0
+      // Drops the two extra bits, towards 0, and rounds to a float.
+      p0 = ((sum + ((sum >> 31) & 3)) >> 2) * scaleOut[high >> 21]
+      if (Math.abs(p0) < FLUSH) {
+        regsI[d] = sum & 0x80000000
       } else {
-        p0 = (sum >>> 2) * scaleOut[high]
-        regs[d] = p0 < FLUSH ? 0 : fr(p0)
+        regs[d] = fr(p0)
       }
     }
 
     // dot in place, for 4 and for 3 lanes: V[d] = V[i], V[i + di]... . V[j],
     // V[j + dj]...
+    // The same as dot, with no branches that depend on the values: the processor
+    // can not guess them, and that took longer than the arithmetic. u0 to u3
+    // have the sum of the two exponents, from bit 21 on. Below are the low 21
+    // bits of the product of the significands, those that are cut from a term
+    // with the largest exponent: they only depend on the low 21 bits of the
+    // floats. So a term is inexact, and has the largest exponent, if its u is
+    // above high. The u of a term that is 0 is below 0. An operand without a
+    // normal exponent, in a term that is not 0, is a denormal, an infinity or a
+    // NaN: vfpu_dot_bits does those.
     function dot4v(d, i, di, j, dj) {
       var i1 = (i + di) | 0
       var i2 = (i1 + di) | 0
@@ -13111,9 +13371,491 @@
       var j1 = (j + dj) | 0
       var j2 = (j1 + dj) | 0
       var j3 = (j2 + dj) | 0
-      var ex = 0
-      var ey = 0
-      var special = 0
+      var x = 0
+      var y = 0
+      var u0 = 0
+      var u1 = 0
+      var u2 = 0
+      var u3 = 0
+      var p0 = 0.0
+      var p1 = 0.0
+      var p2 = 0.0
+      var p3 = 0.0
+      var rare = 0
+      var high = 0
+      var sum = 0
+      var q = 0
+      var scale
+      x = regsI[i]
+      y = regsI[j]
+      p0 = regs[i] * regs[j]
+      u0 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u0 = -0x20000000
+        if (p0 !== 0) {
+          rare = 1
+        }
+      }
+      x = regsI[i1]
+      y = regsI[j1]
+      p1 = regs[i1] * regs[j1]
+      u1 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u1 = -0x20000000
+        if (p1 !== 0) {
+          rare = 1
+        }
+      }
+      x = regsI[i2]
+      y = regsI[j2]
+      p2 = regs[i2] * regs[j2]
+      u2 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u2 = -0x20000000
+        if (p2 !== 0) {
+          rare = 1
+        }
+      }
+      x = regsI[i3]
+      y = regsI[j3]
+      p3 = regs[i3] * regs[j3]
+      u3 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u3 = -0x20000000
+        if (p3 !== 0) {
+          rare = 1
+        }
+      }
+      if (rare !== 0) {
+        regsI[d] = vfpu_dot_bits(
+          regsI[i],
+          regsI[i1],
+          regsI[i2],
+          regsI[i3],
+          regsI[j],
+          regsI[j1],
+          regsI[j2],
+          regsI[j3]
+        )
+        return
+      }
+      // The largest: a - (a - b) if a - b is below 0, or a.
+      q = (u0 - u1) | 0
+      high = (u0 - (q & (q >> 31))) | 0
+      q = (u2 - u3) | 0
+      sum = (u2 - (q & (q >> 31))) | 0
+      q = (high - sum) | 0
+      high = (high - (q & (q >> 31))) | 0
+      if (high < 0) {
+        regsI[d] = 0
+        return
+      }
+      high = high & -0x200000
+      scale = scaleIn[high >> 21]
+      p0 *= scale
+      q = p0 | 0
+      u0 = (high - u0) >>> 31
+      sum = (q - ((q >> 31) & u0)) | u0
+      p1 *= scale
+      q = p1 | 0
+      u1 = (high - u1) >>> 31
+      sum = (sum + ((q - ((q >> 31) & u1)) | u1)) | 0
+      p2 *= scale
+      q = p2 | 0
+      u2 = (high - u2) >>> 31
+      sum = (sum + ((q - ((q >> 31) & u2)) | u2)) | 0
+      p3 *= scale
+      q = p3 | 0
+      u3 = (high - u3) >>> 31
+      sum = (sum + ((q - ((q >> 31) & u3)) | u3)) | 0
+      // Drops the two extra bits, towards 0, and rounds to a float.
+      p0 = ((sum + ((sum >> 31) & 3)) >> 2) * scaleOut[high >> 21]
+      if (Math.abs(p0) < FLUSH) {
+        regsI[d] = sum & 0x80000000
+      } else {
+        regs[d] = fr(p0)
+      }
+    }
+
+    function dot3v(d, i, di, j, dj) {
+      var i1 = (i + di) | 0
+      var i2 = (i1 + di) | 0
+      var j1 = (j + dj) | 0
+      var j2 = (j1 + dj) | 0
+      var x = 0
+      var y = 0
+      var u0 = 0
+      var u1 = 0
+      var u2 = 0
+      var p0 = 0.0
+      var p1 = 0.0
+      var p2 = 0.0
+      var rare = 0
+      var high = 0
+      var sum = 0
+      var q = 0
+      var scale
+      x = regsI[i]
+      y = regsI[j]
+      p0 = regs[i] * regs[j]
+      u0 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u0 = -0x20000000
+        if (p0 !== 0) {
+          rare = 1
+        }
+      }
+      x = regsI[i1]
+      y = regsI[j1]
+      p1 = regs[i1] * regs[j1]
+      u1 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u1 = -0x20000000
+        if (p1 !== 0) {
+          rare = 1
+        }
+      }
+      x = regsI[i2]
+      y = regsI[j2]
+      p2 = regs[i2] * regs[j2]
+      u2 =
+        ((x >>> 2) & 0x1fe00000) + ((y >>> 2) & 0x1fe00000) + (im(x, y) & 0x1fffff)
+      if (
+        ((x + 0x800000) & 0x7f000000) === 0 ||
+        ((y + 0x800000) & 0x7f000000) === 0
+      ) {
+        u2 = -0x20000000
+        if (p2 !== 0) {
+          rare = 1
+        }
+      }
+      if (rare !== 0) {
+        regsI[d] = vfpu_dot_bits(
+          regsI[i],
+          regsI[i1],
+          regsI[i2],
+          0,
+          regsI[j],
+          regsI[j1],
+          regsI[j2],
+          0
+        )
+        return
+      }
+      q = (u0 - u1) | 0
+      high = (u0 - (q & (q >> 31))) | 0
+      q = (high - u2) | 0
+      high = (high - (q & (q >> 31))) | 0
+      if (high < 0) {
+        regsI[d] = 0
+        return
+      }
+      high = high & -0x200000
+      scale = scaleIn[high >> 21]
+      p0 *= scale
+      q = p0 | 0
+      u0 = (high - u0) >>> 31
+      sum = (q - ((q >> 31) & u0)) | u0
+      p1 *= scale
+      q = p1 | 0
+      u1 = (high - u1) >>> 31
+      sum = (sum + ((q - ((q >> 31) & u1)) | u1)) | 0
+      p2 *= scale
+      q = p2 | 0
+      u2 = (high - u2) >>> 31
+      sum = (sum + ((q - ((q >> 31) & u2)) | u2)) | 0
+      // Drops the two extra bits, towards 0, and rounds to a float.
+      p0 = ((sum + ((sum >> 31) & 3)) >> 2) * scaleOut[high >> 21]
+      if (Math.abs(p0) < FLUSH) {
+        regsI[d] = sum & 0x80000000
+      } else {
+        regs[d] = fr(p0)
+      }
+    }
+
+    // The exponent of an operand, from bit 21 on. For a 0 it is so far below 0
+    // that the sum with another one is too, and it is 1 for a denormal, an
+    // infinity or a NaN.
+    function exponent(bits) {
+      if (((bits + 0x800000) & 0x7f000000) !== 0) {
+        return (bits >>> 2) & 0x1fe00000
+      }
+      return bits << 1 === 0 ? -0x20000000 : 1
+    }
+
+    // dot4v and dot3v for all the rows of a matrix, with what comes from the
+    // vector taken once: y its values, f their exponents, and w their low 21
+    // bits at the top, so that the product has its own there.
+    function transform4(d, dd, s, ds, cs, t, dt) {
+      var t1 = (t + dt) | 0
+      var t2 = (t1 + dt) | 0
+      var t3 = (t2 + dt) | 0
+      var y0 = regs[t]
+      var y1 = regs[t1]
+      var y2 = regs[t2]
+      var y3 = regs[t3]
+      var f0 = exponent(regsI[t])
+      var f1 = exponent(regsI[t1])
+      var f2 = exponent(regsI[t2])
+      var f3 = exponent(regsI[t3])
+      var w0 = regsI[t] << 11
+      var w1 = regsI[t1] << 11
+      var w2 = regsI[t2] << 11
+      var w3 = regsI[t3] << 11
+      var odd = (f0 | f1 | f2 | f3) & 1
+      var s1 = 0
+      var s2 = 0
+      var s3 = 0
+      var u0 = 0
+      var u1 = 0
+      var u2 = 0
+      var u3 = 0
+      var p0 = 0.0
+      var p1 = 0.0
+      var p2 = 0.0
+      var p3 = 0.0
+      var x = 0
+      var e = 0
+      var rare = 0
+      var high = 0
+      var sum = 0
+      var q = 0
+      var scale
+      var a
+      for (a = 0; a < 4; a++) {
+        s1 = (s + ds) | 0
+        s2 = (s1 + ds) | 0
+        s3 = (s2 + ds) | 0
+        rare = odd
+        x = regsI[s]
+        e = (x >>> 2) & 0x1fe00000
+        if (((x + 0x800000) & 0x7f000000) === 0) {
+          e = -0x20000000
+          rare = rare | (x << 1)
+        }
+        p0 = regs[s] * y0
+        u0 = (e + f0 + (im(x, w0) >>> 11)) | 0
+        x = regsI[s1]
+        e = (x >>> 2) & 0x1fe00000
+        if (((x + 0x800000) & 0x7f000000) === 0) {
+          e = -0x20000000
+          rare = rare | (x << 1)
+        }
+        p1 = regs[s1] * y1
+        u1 = (e + f1 + (im(x, w1) >>> 11)) | 0
+        x = regsI[s2]
+        e = (x >>> 2) & 0x1fe00000
+        if (((x + 0x800000) & 0x7f000000) === 0) {
+          e = -0x20000000
+          rare = rare | (x << 1)
+        }
+        p2 = regs[s2] * y2
+        u2 = (e + f2 + (im(x, w2) >>> 11)) | 0
+        x = regsI[s3]
+        e = (x >>> 2) & 0x1fe00000
+        if (((x + 0x800000) & 0x7f000000) === 0) {
+          e = -0x20000000
+          rare = rare | (x << 1)
+        }
+        p3 = regs[s3] * y3
+        u3 = (e + f3 + (im(x, w3) >>> 11)) | 0
+        q = (u0 - u1) | 0
+        high = (u0 - (q & (q >> 31))) | 0
+        q = (u2 - u3) | 0
+        sum = (u2 - (q & (q >> 31))) | 0
+        q = (high - sum) | 0
+        high = (high - (q & (q >> 31))) | 0
+        if (rare !== 0) {
+          dot4v(d, s, ds, t, dt)
+        } else if (high < 0) {
+          regsI[d] = 0
+        } else {
+          high = high & -0x200000
+          scale = scaleIn[high >> 21]
+          p0 *= scale
+          q = p0 | 0
+          u0 = (high - u0) >>> 31
+          sum = (q - ((q >> 31) & u0)) | u0
+          p1 *= scale
+          q = p1 | 0
+          u1 = (high - u1) >>> 31
+          sum = (sum + ((q - ((q >> 31) & u1)) | u1)) | 0
+          p2 *= scale
+          q = p2 | 0
+          u2 = (high - u2) >>> 31
+          sum = (sum + ((q - ((q >> 31) & u2)) | u2)) | 0
+          p3 *= scale
+          q = p3 | 0
+          u3 = (high - u3) >>> 31
+          sum = (sum + ((q - ((q >> 31) & u3)) | u3)) | 0
+          p0 = ((sum + ((sum >> 31) & 3)) >> 2) * scaleOut[high >> 21]
+          if (Math.abs(p0) < FLUSH) {
+            regsI[d] = sum & 0x80000000
+          } else {
+            regs[d] = fr(p0)
+          }
+        }
+        d = (d + dd) | 0
+        s = (s + cs) | 0
+      }
+    }
+
+    function transform3(d, dd, s, ds, cs, t, dt) {
+      var t1 = (t + dt) | 0
+      var t2 = (t1 + dt) | 0
+      var y0 = regs[t]
+      var y1 = regs[t1]
+      var y2 = regs[t2]
+      var f0 = exponent(regsI[t])
+      var f1 = exponent(regsI[t1])
+      var f2 = exponent(regsI[t2])
+      var w0 = regsI[t] << 11
+      var w1 = regsI[t1] << 11
+      var w2 = regsI[t2] << 11
+      var odd = (f0 | f1 | f2) & 1
+      var s1 = 0
+      var s2 = 0
+      var u0 = 0
+      var u1 = 0
+      var u2 = 0
+      var p0 = 0.0
+      var p1 = 0.0
+      var p2 = 0.0
+      var x = 0
+      var e = 0
+      var rare = 0
+      var high = 0
+      var sum = 0
+      var q = 0
+      var scale
+      var a
+      for (a = 0; a < 3; a++) {
+        s1 = (s + ds) | 0
+        s2 = (s1 + ds) | 0
+        rare = odd
+        x = regsI[s]
+        e = (x >>> 2) & 0x1fe00000
+        if (((x + 0x800000) & 0x7f000000) === 0) {
+          e = -0x20000000
+          rare = rare | (x << 1)
+        }
+        p0 = regs[s] * y0
+        u0 = (e + f0 + (im(x, w0) >>> 11)) | 0
+        x = regsI[s1]
+        e = (x >>> 2) & 0x1fe00000
+        if (((x + 0x800000) & 0x7f000000) === 0) {
+          e = -0x20000000
+          rare = rare | (x << 1)
+        }
+        p1 = regs[s1] * y1
+        u1 = (e + f1 + (im(x, w1) >>> 11)) | 0
+        x = regsI[s2]
+        e = (x >>> 2) & 0x1fe00000
+        if (((x + 0x800000) & 0x7f000000) === 0) {
+          e = -0x20000000
+          rare = rare | (x << 1)
+        }
+        p2 = regs[s2] * y2
+        u2 = (e + f2 + (im(x, w2) >>> 11)) | 0
+        q = (u0 - u1) | 0
+        high = (u0 - (q & (q >> 31))) | 0
+        q = (high - u2) | 0
+        high = (high - (q & (q >> 31))) | 0
+        if (rare !== 0) {
+          dot3v(d, s, ds, t, dt)
+        } else if (high < 0) {
+          regsI[d] = 0
+        } else {
+          high = high & -0x200000
+          scale = scaleIn[high >> 21]
+          p0 *= scale
+          q = p0 | 0
+          u0 = (high - u0) >>> 31
+          sum = (q - ((q >> 31) & u0)) | u0
+          p1 *= scale
+          q = p1 | 0
+          u1 = (high - u1) >>> 31
+          sum = (sum + ((q - ((q >> 31) & u1)) | u1)) | 0
+          p2 *= scale
+          q = p2 | 0
+          u2 = (high - u2) >>> 31
+          sum = (sum + ((q - ((q >> 31) & u2)) | u2)) | 0
+          p0 = ((sum + ((sum >> 31) & 3)) >> 2) * scaleOut[high >> 21]
+          if (Math.abs(p0) < FLUSH) {
+            regsI[d] = sum & 0x80000000
+          } else {
+            regs[d] = fr(p0)
+          }
+        }
+        d = (d + dd) | 0
+        s = (s + cs) | 0
+      }
+    }
+
+    // A matrix by a vector, and by a matrix, in place: the result must not be in
+    // the registers of the operands. Each one is given by its first register, how
+    // far the next one of the column is, and how far the next column is.
+    function vtfmv(n, d, dd, s, ds, cs, t, dt) {
+      if (n === 4) {
+        transform4(d, dd, s, ds, cs, t, dt)
+      } else {
+        transform3(d, dd, s, ds, cs, t, dt)
+      }
+    }
+
+    function vmmulv(n, d, dd, cd, s, ds, cs, t, dt, ct) {
+      var a
+      for (a = 0; a < n; a++) {
+        vtfmv(n, d, dd, s, ds, cs, t, dt)
+        d = d + cd
+        t = t + ct
+      }
+    }
+
+    // vhtfm4 in place, as vtfmv: the vector has 3 lanes, and a 1 after them. The dot
+    // is that of dot4v, with the 1 in the last product. It is vhdp.q too.
+    function vhtfmv(d, dd, s, ds, cs, t, dt) {
+      var a
+      for (a = 0; a < 4; a++) {
+        dot4h(d, s, ds, t, dt)
+        d = d + dd
+        s = s + cs
+      }
+    }
+
+    function dot4h(d, i, di, j, dj) {
+      var i1 = (i + di) | 0
+      var i2 = (i1 + di) | 0
+      var i3 = (i2 + di) | 0
+      var j1 = (j + dj) | 0
+      var j2 = (j1 + dj) | 0
+      var ex = (regsI[i] >> 23) & 255
+      var ey = (regsI[j] >> 23) & 255
+      var special = (ex + 1) | (ey + 1)
       var e0 = 0
       var e1 = 0
       var e2 = 0
@@ -13126,15 +13868,10 @@
       var sum = 0
       var q = 0
       var scale
-      ex = (regsI[i] >> 23) & 255
-      ey = (regsI[j] >> 23) & 255
-      special |= (ex + 1) | (ey + 1)
       if (ex !== 0 && ey !== 0) {
         e0 = ex + ey
         p0 = regs[i] * regs[j]
-        if (e0 > high) {
-          high = e0
-        }
+        high = e0
       }
       ex = (regsI[i1] >> 23) & 255
       ey = (regsI[j1] >> 23) & 255
@@ -13157,11 +13894,10 @@
         }
       }
       ex = (regsI[i3] >> 23) & 255
-      ey = (regsI[j3] >> 23) & 255
-      special |= (ex + 1) | (ey + 1)
-      if (ex !== 0 && ey !== 0) {
-        e3 = ex + ey
-        p3 = regs[i3] * regs[j3]
+      special |= ex + 1
+      if (ex !== 0) {
+        e3 = ex + 127
+        p3 = regs[i3]
         if (e3 > high) {
           high = e3
         }
@@ -13175,17 +13911,16 @@
           regsI[j],
           regsI[j1],
           regsI[j2],
-          regsI[j3]
+          0x3f800000
         )
         return
       }
       scale = scaleIn[high]
       p0 *= scale
-      q = p0 | 0
-      if (e0 === high && q !== p0) {
-        q = p0 < 0 ? (q - 1) | 1 : q | 1
+      sum = p0 | 0
+      if (e0 === high && sum !== p0) {
+        sum = p0 < 0 ? (sum - 1) | 1 : sum | 1
       }
-      sum = (sum + q) | 0
       p1 *= scale
       q = p1 | 0
       if (e1 === high && q !== p1) {
@@ -13210,124 +13945,6 @@
       } else {
         p0 = (sum >>> 2) * scaleOut[high]
         regs[d] = p0 < FLUSH ? 0 : fr(p0)
-      }
-    }
-
-    function dot3v(d, i, di, j, dj) {
-      var i1 = (i + di) | 0
-      var i2 = (i1 + di) | 0
-      var j1 = (j + dj) | 0
-      var j2 = (j1 + dj) | 0
-      var ex = 0
-      var ey = 0
-      var special = 0
-      var e0 = 0
-      var e1 = 0
-      var e2 = 0
-      var p0 = 0.0
-      var p1 = 0.0
-      var p2 = 0.0
-      var high = 0
-      var sum = 0
-      var q = 0
-      var scale
-      ex = (regsI[i] >> 23) & 255
-      ey = (regsI[j] >> 23) & 255
-      special |= (ex + 1) | (ey + 1)
-      if (ex !== 0 && ey !== 0) {
-        e0 = ex + ey
-        p0 = regs[i] * regs[j]
-        if (e0 > high) {
-          high = e0
-        }
-      }
-      ex = (regsI[i1] >> 23) & 255
-      ey = (regsI[j1] >> 23) & 255
-      special |= (ex + 1) | (ey + 1)
-      if (ex !== 0 && ey !== 0) {
-        e1 = ex + ey
-        p1 = regs[i1] * regs[j1]
-        if (e1 > high) {
-          high = e1
-        }
-      }
-      ex = (regsI[i2] >> 23) & 255
-      ey = (regsI[j2] >> 23) & 255
-      special |= (ex + 1) | (ey + 1)
-      if (ex !== 0 && ey !== 0) {
-        e2 = ex + ey
-        p2 = regs[i2] * regs[j2]
-        if (e2 > high) {
-          high = e2
-        }
-      }
-      if ((special & 256) !== 0) {
-        regsI[d] = vfpu_dot_bits(
-          regsI[i],
-          regsI[i1],
-          regsI[i2],
-          0,
-          regsI[j],
-          regsI[j1],
-          regsI[j2],
-          0
-        )
-        return
-      }
-      scale = scaleIn[high]
-      p0 *= scale
-      q = p0 | 0
-      if (e0 === high && q !== p0) {
-        q = p0 < 0 ? (q - 1) | 1 : q | 1
-      }
-      sum = (sum + q) | 0
-      p1 *= scale
-      q = p1 | 0
-      if (e1 === high && q !== p1) {
-        q = p1 < 0 ? (q - 1) | 1 : q | 1
-      }
-      sum = (sum + q) | 0
-      p2 *= scale
-      q = p2 | 0
-      if (e2 === high && q !== p2) {
-        q = p2 < 0 ? (q - 1) | 1 : q | 1
-      }
-      sum = (sum + q) | 0
-      if (sum < 0) {
-        p0 = (-sum >>> 2) * scaleOut[high]
-        regs[d] = p0 < FLUSH ? -0 : -fr(p0)
-      } else {
-        p0 = (sum >>> 2) * scaleOut[high]
-        regs[d] = p0 < FLUSH ? 0 : fr(p0)
-      }
-    }
-
-    // A matrix by a vector, and by a matrix, in place: the result must not be in
-    // the registers of the operands. Each one is given by its first register, how
-    // far the next one of the column is, and how far the next column is.
-    function vtfmv(n, d, dd, s, ds, cs, t, dt) {
-      var a
-      if (n === 4) {
-        for (a = 0; a < 4; a++) {
-          dot4v(d, s, ds, t, dt)
-          d = d + dd
-          s = s + cs
-        }
-      } else {
-        for (a = 0; a < 3; a++) {
-          dot3v(d, s, ds, t, dt)
-          d = d + dd
-          s = s + cs
-        }
-      }
-    }
-
-    function vmmulv(n, d, dd, cd, s, ds, cs, t, dt, ct) {
-      var a
-      for (a = 0; a < n; a++) {
-        vtfmv(n, d, dd, s, ds, cs, t, dt)
-        d = d + cd
-        t = t + ct
       }
     }
 
@@ -13383,12 +14000,76 @@
       dot(d, 0, 16)
     }
 
+    // V[d] = X[i] * X[j] - X[k] * X[l]: a dot with only two products, of numbers
+    // that are not inf nor NaN. What is cut from a product, and its last bit, do
+    // not depend on its sign, so it is the same to take the second one away.
+    function cross(d, i, j, k, l) {
+      var ex = (XI[i] >> 23) & 255
+      var ey = (XI[j] >> 23) & 255
+      var e0 = 0
+      var e1 = 0
+      var p0 = 0.0
+      var p1 = 0.0
+      var high = 0
+      var sum = 0
+      var q = 0
+      var scale
+      if (ex !== 0 && ey !== 0) {
+        e0 = ex + ey
+        p0 = X[i] * X[j]
+        high = e0
+      }
+      ex = (XI[k] >> 23) & 255
+      ey = (XI[l] >> 23) & 255
+      if (ex !== 0 && ey !== 0) {
+        e1 = ex + ey
+        p1 = X[k] * X[l]
+        if (e1 > high) {
+          high = e1
+        }
+      }
+      scale = scaleIn[high]
+      p0 *= scale
+      sum = p0 | 0
+      if (e0 === high && sum !== p0) {
+        sum = p0 < 0 ? (sum - 1) | 1 : sum | 1
+      }
+      p1 *= scale
+      q = p1 | 0
+      if (e1 === high && q !== p1) {
+        q = p1 < 0 ? (q - 1) | 1 : q | 1
+      }
+      sum = (sum - q) | 0
+      if (sum < 0) {
+        p0 = (-sum >>> 2) * scaleOut[high]
+        regs[d] = p0 < FLUSH ? -0 : -fr(p0)
+      } else {
+        p0 = (sum >>> 2) * scaleOut[high]
+        regs[d] = p0 < FLUSH ? 0 : fr(p0)
+      }
+    }
+
     // d is in VREGS.
     function vcrsp(d, s, t) {
       var t0 = regsI[VREGS[t]]
       var t1 = regsI[VREGS[t + 1]]
       var t2 = regsI[VREGS[t + 2]]
+      var special =
+        (((t0 >> 23) & 255) + 1) |
+        (((t1 >> 23) & 255) + 1) |
+        (((t2 >> 23) & 255) + 1)
       load(0, 3, s)
+      special |= (((XI[0] >> 23) & 255) + 1) | (((XI[1] >> 23) & 255) + 1)
+      special |= ((XI[2] >> 23) & 255) + 1
+      if ((special & 256) === 0) {
+        XI[16] = t0
+        XI[17] = t1
+        XI[18] = t2
+        cross(VREGS[d], 1, 18, 2, 17)
+        cross(VREGS[d + 1], 2, 16, 0, 18)
+        cross(VREGS[d + 2], 0, 17, 1, 16)
+        return
+      }
       XI[16] = 0
       XI[17] = t2
       XI[18] = t1 ^ 0x80000000
@@ -13460,9 +14141,7 @@
       }
     }
 
-    // vfpu_cos_bits. JS: it returns the variable VFPU_NAN or an integer, and then
-    // the browser puts the integers that are not small in a box. Here the NaN is a
-    // constant.
+    // vfpu_cos_bits. JS: with the NaN as a constant, for the optimizer.
     function cosine(bits) {
       var angle = vfpu_sin_reduce(bits)
       return angle < 0 ? 0x7f800001 : vfpu_cos_from_reduced(angle, angle >> 24 !== 0)
@@ -13493,6 +14172,8 @@
       ["DOT3", dot3v],
       ["VTV", vtfmv],
       ["VMV", vmmulv],
+      ["VHV", vhtfmv],
+      ["DOTH", dot4h],
       ["VROT", vrot],
       // By their number in VFPU4.
       [
@@ -13826,7 +14507,8 @@
     }
   }
 
-  // mfv, mtv; mfvc of a prefix, that is known here and not in VFPU_CTRL.
+  // mfv, mtv; mfvc of a prefix, that is known here and not in VFPU_CTRL, and of the
+  // CC, that is in a variable.
   function jit_moveVFPU(op, rs, rt) {
     var imm = op & 0xff
     var n = 32 + voffset[imm & 127]
@@ -13836,6 +14518,10 @@
           rt,
           imm === 128 ? jit_state.s : imm === 129 ? jit_state.t : jit_state.d
         )
+        return true
+      }
+      if (rs === 3 && imm === 128 + VFPU_CTRL_CC) {
+        jit_set(rt, "cc")
         return true
       }
       // The interpreter leaves rt alone.
@@ -13967,6 +14653,12 @@
         b = jit_layout(VFPU_VREGS, t, n)
         if (sub === 1 && n > 2 && a !== null && b !== null) {
           jit_emit("DOT" + n + "(" + voffset[vd] + "," + a + "," + b + ");")
+          jit_finishSingle(vd)
+          return true
+        }
+        if (sub === 4 && n === 4 && a !== null && b !== null) {
+          // The 1 takes the place of a lane of S, and is in the second vector of dot4h.
+          jit_emit("DOTH(" + voffset[vd] + "," + b + "," + a + ");")
           jit_finishSingle(vd)
           return true
         }
@@ -14553,15 +15245,16 @@
       b = jit_matrixLayout(j, s)
       c = jit_layout(VFPU_VREGS, t, j)
       if (
-        n === j &&
-        n > 2 &&
+        (n === j ? n > 2 : n === 3) &&
         a !== null &&
         b !== null &&
         c !== null &&
-        !jit_overlap(VFPU_VREGS, d, 1, VFPU_MREGS, s, n, n) &&
-        !jit_overlap(VFPU_VREGS, d, 1, VFPU_VREGS, t, 1, n)
+        !jit_overlap(VFPU_VREGS, d, 1, VFPU_MREGS, s, j, j) &&
+        !jit_overlap(VFPU_VREGS, d, 1, VFPU_VREGS, t, 1, j)
       ) {
-        jit_emit("VTV(" + n + "," + a + "," + b + "," + c + ");")
+        jit_emit(
+          (n === j ? "VTV(" + n + "," : "VHV(") + a + "," + b + "," + c + ");"
+        )
       } else {
         jit_emit("VTFM(" + j + "," + n + "," + d + "," + s + "," + t + ");")
       }
@@ -16949,11 +17642,37 @@
 
   // --- Snappy: only reading (its format; the library itself is not here) ---
 
-  // Copies what there is already in out, also where both parts overlap.
+  // Copies what there is already in out, also where both parts overlap: then it is
+  // the last offset bytes again and again. From at on, out has only zeros yet.
   function state_copy(out, at, offset, n) {
     var end = at + n
+    var i
     if (offset >= n && n > 32) {
       out.set(out.subarray(at - offset, end - offset), at)
+      return
+    }
+    if (n > 256) {
+      i = at - offset
+      while (i < at && out[i] === 0) {
+        i = i + 1
+      }
+      if (i === at) {
+        return
+      }
+      // After each piece the same bytes are also twice as far back.
+      while (offset < 64) {
+        for (i = 0; i < offset; i++) {
+          out[at + i] = out[at + i - offset]
+        }
+        at = at + offset
+        offset = offset * 2
+      }
+      while (at < end) {
+        n = Math.min(offset, end - at)
+        out.set(out.subarray(at - offset, at - offset + n), at)
+        at = at + n
+        offset = offset * 2
+      }
       return
     }
     while (at < end) {
@@ -20676,9 +21395,8 @@
     return 0x10000000 | (offs & 0xffff)
   }
 
-  // eslint-disable-next-line no-unused-vars
   function MIPS_MAKE_J(addr) {
-    return 0x08000000 | ((addr & 0x0fffffff) >>> 2)
+    return 0x08000000 | (addr >>> 2)
   }
 
   function MIPS_MAKE_JR_RA() {
@@ -21027,7 +21745,14 @@
     },
 
     push_front: function (priority, threadID) {
-      this.queues[priority].unshift(threadID)
+      var q = this.queues[priority]
+      var i = q.length
+      // As unshift, which V8 does not have in compiled code. It is nearly always empty.
+      q.push(threadID)
+      for (; i > 0; i--) {
+        q[i] = q[i - 1]
+      }
+      q[0] = threadID
       this.first[priority] = this.first[priority] - 1
       if (this.first[priority] === 0) {
         this.rebalance(priority)
@@ -21139,12 +21864,15 @@
   }
 
   // Core/HLE/PSPThreadContext.h. r holds the whole R (with pc, lo, hi, fcr31
-  // and fpcond); f and v are copied as integers, to keep the bits of the NaNs.
+  // and fpcond); f and v are copied as integers, to keep the bits of the NaNs. They
+  // are parts of all, that has the order of mips_state; rf is r and f.
   function PSPThreadContext() {
-    this.r = new Int32Array(R.length)
-    this.f = new Int32Array(32)
-    this.v = new Int32Array(128)
-    this.vfpuCtrl = new Int32Array(16)
+    this.all = new Int32Array(MIPS_STATE_SIZE)
+    this.rf = this.all.subarray(0, MIPS_STATE_V)
+    this.r = this.all.subarray(0, MIPS_STATE_F)
+    this.f = this.all.subarray(MIPS_STATE_F, MIPS_STATE_V)
+    this.v = this.all.subarray(MIPS_STATE_V, MIPS_STATE_CTRL)
+    this.vfpuCtrl = this.all.subarray(MIPS_STATE_CTRL, MIPS_STATE_SIZE)
   }
 
   PSPThreadContext.prototype.reset = function () {
@@ -22428,22 +23156,20 @@
 
   // Saves the current CPU context
   function __KernelSaveContext(ctx, vfpuEnabled) {
-    ctx.r.set(R)
-    ctx.f.set(FI)
     if (vfpuEnabled) {
-      ctx.v.set(VI)
-      ctx.vfpuCtrl.set(VFPU_CTRL)
+      ctx.all.set(mips_state)
+    } else {
+      ctx.rf.set(mips_stateRF)
     }
   }
 
   // Loads a CPU context
   function __KernelLoadContext(ctx, vfpuEnabled) {
     var pc = ctx.r[REG_PC]
-    R.set(ctx.r)
-    FI.set(ctx.f)
     if (vfpuEnabled) {
-      VI.set(ctx.v)
-      VFPU_CTRL.set(ctx.vfpuCtrl)
+      mips_state.set(ctx.all)
+    } else {
+      mips_stateRF.set(ctx.rf)
     }
     KernelValidateThreadTarget(pc)
     // Reset the llBit, the other thread may have touched memory.
@@ -26253,6 +26979,22 @@
     return addr
   }
 
+  // The last loop of sceKernelMemcpy, for what goes on in the next mirror of the VRAM.
+  function intr_copyMirrors(dst, src, size) {
+    var i
+    var j
+    var n
+    for (i = 0; i < size; i = i + n) {
+      n = size - i < 8 ? 1 : 8
+      for (j = 0; j < n; j++) {
+        intr_copy8[j] = Memory_Read_U8(src + i + j)
+      }
+      for (j = 0; j < n; j++) {
+        Memory_Write_U8(intr_copy8[j], dst + i + j)
+      }
+    }
+  }
+
   function sceKernelMemcpy(dst, src, size) {
     var skip = false
     var d
@@ -26276,6 +27018,12 @@
       // If it's non-overlapping, just do it in one go.
       if ((dst >>> 0) + size < src >>> 0 || (src >>> 0) + size < dst >>> 0) {
         Memory_Memcpy(dst, src, size)
+      } else if (!memory_isWhole(dst, size) || !memory_isWhole(src, size)) {
+        intr_copyMirrors(dst, src, size)
+      } else if (size >= 256 && (d <= s || d >= s + size)) {
+        // The same as below when what is written was read already: data that moves
+        // to the start of its buffer, or two pieces side by side.
+        HEAPU8.set(HEAPU8.subarray(s, s + size), d)
       } else {
         // Try to handle overlapped copies with similar properties to hardware,
         // just in case: 8 bytes at a time, each read before it is written.
@@ -27808,11 +28556,11 @@
     if (mutex.lockThread !== -1) {
       locked = mutexHeldLocks[mutex.lockThread]
       i = locked ? locked.indexOf(mutex.uid) : -1
-      if (i >= 0) {
+      // An empty list stays, for the next lock of the thread, until the thread ends.
+      if (i >= 0 && i === locked.length - 1) {
+        locked.pop()
+      } else if (i >= 0) {
         locked.splice(i, 1)
-        if (locked.length === 0) {
-          delete mutexHeldLocks[mutex.lockThread]
-        }
       }
     }
     mutex.lockThread = -1
@@ -28013,6 +28761,9 @@
           mutex.lockLevel = 0
           __KernelUnlockMutex(mutex)
         }
+      }
+      if (mutexHeldLocks[threadID].length === 0) {
+        delete mutexHeldLocks[threadID]
       }
     }
   }
@@ -36246,7 +36997,7 @@
     if (!thread || !Memory_IsValidRange(k0 + 0x80, 0x30)) {
       return
     }
-    entryAddr = entryAddr || thread.context.pc
+    entryAddr = entryAddr || thread.context.r[REG_PC]
     tramp = k0 + 0x80
     lo = (module.modulePtr << 16) >> 16
     hi = (module.modulePtr - lo) >>> 16
@@ -36256,12 +37007,12 @@
       0xafa50004, // sw a1, 4(sp)
       0xafbf0008, // sw ra, 8(sp)
       0x3c040000 | hi, // lui a0, hi
-      0x0c000000 | ((g_startModuleHandler & 0x0fffffff) >>> 2), // jal handler
+      0x0c000000 | (g_startModuleHandler >>> 2), // jal handler
       0x24840000 | (lo & 0xffff), // addiu a0, a0, lo
       0x8fa40000, // lw a0, 0(sp)
       0x8fa50004, // lw a1, 4(sp)
       0x8fbf0008, // lw ra, 8(sp)
-      0x08000000 | ((entryAddr & 0x0fffffff) >>> 2), // j entry
+      0x08000000 | (entryAddr >>> 2), // j entry
       0x27bd0010, // addiu sp, sp, 16
     ]
     for (i = 0; i < code.length; i++) {
@@ -36269,7 +37020,7 @@
     }
     // Stacks get reused: an older trampoline may be compiled here.
     mips_InvalidateICacheRange(tramp, 0x30)
-    thread.context.pc = tramp
+    thread.context.r[REG_PC] = tramp
     thread.nt.entrypoint = tramp
   }
 
@@ -36287,12 +37038,12 @@
       handlerAddr &&
       mainModule &&
       mainThread &&
-      mainThread.context.pc >>> 0 === mainThread.nt.entrypoint >>> 0 &&
+      mainThread.context.r[REG_PC] >>> 0 === mainThread.nt.entrypoint >>> 0 &&
       mainThread.nt.status !== THREADSTATUS_DORMANT &&
       mainModule.nm.status === MODULE_STATUS_STARTED
     ) {
       if (g_mainModuleEntry === 0) {
-        g_mainModuleEntry = mainThread.context.pc
+        g_mainModuleEntry = mainThread.context.r[REG_PC] >>> 0
       }
       InstallStartModuleHandlerCall(
         mainModule,
@@ -36419,7 +37170,10 @@
     if (!imported) {
       return -2
     }
-    if (func > 0xffff && !Memory_IsValid4AlignedAddress(func)) {
+    if (
+      !Memory_IsValid4AlignedRange(imported.stubAddr, 8) ||
+      (func > 0xffff && !Memory_IsValid4AlignedAddress(func))
+    ) {
       return -1
     }
     if (func <= 0xffff) {
@@ -38728,7 +39482,6 @@
   var aes_Td2 = new Int32Array(256)
   var aes_Td3 = new Int32Array(256)
   var aes_Td4 = new Uint8Array(256) // the inverse S-box
-  var aes_block = new Uint8Array(16)
 
   // JS: the tables are computed instead of written out.
   function aes_makeTables() {
@@ -38820,144 +39573,201 @@
     }
   }
 
-  function rijndaelEncrypt(rk, src, s, dst, d) {
-    var s0 =
-      ((src[s] << 24) | (src[s + 1] << 16) | (src[s + 2] << 8) | src[s + 3]) ^ rk[0]
-    var s1 =
-      ((src[s + 4] << 24) | (src[s + 5] << 16) | (src[s + 6] << 8) | src[s + 7]) ^
-      rk[1]
-    var s2 =
-      ((src[s + 8] << 24) | (src[s + 9] << 16) | (src[s + 10] << 8) | src[s + 11]) ^
-      rk[2]
-    var s3 =
-      ((src[s + 12] << 24) |
-        (src[s + 13] << 16) |
-        (src[s + 14] << 8) |
-        src[s + 15]) ^
-      rk[3]
+  // JS: all the blocks of size bytes, each one mixed with what the one before gave
+  // (CBC, from zeros). A result goes step bytes after the last one: with 0 only that
+  // of the end is left. src and dst may be the same.
+  function rijndaelEncrypt(rk, src, dst, size, step) {
+    var Te0 = aes_Te0
+    var Te1 = aes_Te1
+    var Te2 = aes_Te2
+    var Te3 = aes_Te3
+    var Te4 = aes_Te4
+    var c0 = 0
+    var c1 = 0
+    var c2 = 0
+    var c3 = 0
+    var d = 0
+    var s
+    var s0
+    var s1
+    var s2
+    var s3
     var t0
     var t1
     var t2
     var i
-    for (i = 4; i < 40; i = i + 4) {
-      t0 =
-        aes_Te0[s0 >>> 24] ^
-        aes_Te1[(s1 >>> 16) & 255] ^
-        aes_Te2[(s2 >>> 8) & 255] ^
-        aes_Te3[s3 & 255] ^
-        rk[i]
-      t1 =
-        aes_Te0[s1 >>> 24] ^
-        aes_Te1[(s2 >>> 16) & 255] ^
-        aes_Te2[(s3 >>> 8) & 255] ^
-        aes_Te3[s0 & 255] ^
-        rk[i + 1]
-      t2 =
-        aes_Te0[s2 >>> 24] ^
-        aes_Te1[(s3 >>> 16) & 255] ^
-        aes_Te2[(s0 >>> 8) & 255] ^
-        aes_Te3[s1 & 255] ^
-        rk[i + 2]
+    for (s = 0; s < size; s = s + 16) {
+      s0 = (src[s] << 24) | (src[s + 1] << 16) | (src[s + 2] << 8) | src[s + 3]
+      s1 = (src[s + 4] << 24) | (src[s + 5] << 16) | (src[s + 6] << 8) | src[s + 7]
+      s2 = (src[s + 8] << 24) | (src[s + 9] << 16) | (src[s + 10] << 8) | src[s + 11]
       s3 =
-        aes_Te0[s3 >>> 24] ^
-        aes_Te1[(s0 >>> 16) & 255] ^
-        aes_Te2[(s1 >>> 8) & 255] ^
-        aes_Te3[s2 & 255] ^
-        rk[i + 3]
-      s0 = t0
-      s1 = t1
-      s2 = t2
+        (src[s + 12] << 24) | (src[s + 13] << 16) | (src[s + 14] << 8) | src[s + 15]
+      s0 ^= c0 ^ rk[0]
+      s1 ^= c1 ^ rk[1]
+      s2 ^= c2 ^ rk[2]
+      s3 ^= c3 ^ rk[3]
+      for (i = 4; i < 40; i = i + 4) {
+        t0 =
+          Te0[s0 >>> 24] ^
+          Te1[(s1 >>> 16) & 255] ^
+          Te2[(s2 >>> 8) & 255] ^
+          Te3[s3 & 255] ^
+          rk[i]
+        t1 =
+          Te0[s1 >>> 24] ^
+          Te1[(s2 >>> 16) & 255] ^
+          Te2[(s3 >>> 8) & 255] ^
+          Te3[s0 & 255] ^
+          rk[i + 1]
+        t2 =
+          Te0[s2 >>> 24] ^
+          Te1[(s3 >>> 16) & 255] ^
+          Te2[(s0 >>> 8) & 255] ^
+          Te3[s1 & 255] ^
+          rk[i + 2]
+        s3 =
+          Te0[s3 >>> 24] ^
+          Te1[(s0 >>> 16) & 255] ^
+          Te2[(s1 >>> 8) & 255] ^
+          Te3[s2 & 255] ^
+          rk[i + 3]
+        s0 = t0
+        s1 = t1
+        s2 = t2
+      }
+      c0 =
+        ((Te4[s0 >>> 24] << 24) |
+          (Te4[(s1 >>> 16) & 255] << 16) |
+          (Te4[(s2 >>> 8) & 255] << 8) |
+          Te4[s3 & 255]) ^
+        rk[40]
+      c1 =
+        ((Te4[s1 >>> 24] << 24) |
+          (Te4[(s2 >>> 16) & 255] << 16) |
+          (Te4[(s3 >>> 8) & 255] << 8) |
+          Te4[s0 & 255]) ^
+        rk[41]
+      c2 =
+        ((Te4[s2 >>> 24] << 24) |
+          (Te4[(s3 >>> 16) & 255] << 16) |
+          (Te4[(s0 >>> 8) & 255] << 8) |
+          Te4[s1 & 255]) ^
+        rk[42]
+      c3 =
+        ((Te4[s3 >>> 24] << 24) |
+          (Te4[(s0 >>> 16) & 255] << 16) |
+          (Te4[(s1 >>> 8) & 255] << 8) |
+          Te4[s2 & 255]) ^
+        rk[43]
+      dst[d] = c0 >>> 24
+      dst[d + 1] = c0 >>> 16
+      dst[d + 2] = c0 >>> 8
+      dst[d + 3] = c0
+      dst[d + 4] = c1 >>> 24
+      dst[d + 5] = c1 >>> 16
+      dst[d + 6] = c1 >>> 8
+      dst[d + 7] = c1
+      dst[d + 8] = c2 >>> 24
+      dst[d + 9] = c2 >>> 16
+      dst[d + 10] = c2 >>> 8
+      dst[d + 11] = c2
+      dst[d + 12] = c3 >>> 24
+      dst[d + 13] = c3 >>> 16
+      dst[d + 14] = c3 >>> 8
+      dst[d + 15] = c3
+      d = d + step
     }
-    t0 = rk[40]
-    dst[d] = aes_Te4[s0 >>> 24] ^ (t0 >>> 24)
-    dst[d + 1] = aes_Te4[(s1 >>> 16) & 255] ^ (t0 >>> 16)
-    dst[d + 2] = aes_Te4[(s2 >>> 8) & 255] ^ (t0 >>> 8)
-    dst[d + 3] = aes_Te4[s3 & 255] ^ t0
-    t0 = rk[41]
-    dst[d + 4] = aes_Te4[s1 >>> 24] ^ (t0 >>> 24)
-    dst[d + 5] = aes_Te4[(s2 >>> 16) & 255] ^ (t0 >>> 16)
-    dst[d + 6] = aes_Te4[(s3 >>> 8) & 255] ^ (t0 >>> 8)
-    dst[d + 7] = aes_Te4[s0 & 255] ^ t0
-    t0 = rk[42]
-    dst[d + 8] = aes_Te4[s2 >>> 24] ^ (t0 >>> 24)
-    dst[d + 9] = aes_Te4[(s3 >>> 16) & 255] ^ (t0 >>> 16)
-    dst[d + 10] = aes_Te4[(s0 >>> 8) & 255] ^ (t0 >>> 8)
-    dst[d + 11] = aes_Te4[s1 & 255] ^ t0
-    t0 = rk[43]
-    dst[d + 12] = aes_Te4[s3 >>> 24] ^ (t0 >>> 24)
-    dst[d + 13] = aes_Te4[(s0 >>> 16) & 255] ^ (t0 >>> 16)
-    dst[d + 14] = aes_Te4[(s1 >>> 8) & 255] ^ (t0 >>> 8)
-    dst[d + 15] = aes_Te4[s2 & 255] ^ t0
   }
 
-  function rijndaelDecrypt(rk, src, s, dst, d) {
-    var s0 =
-      ((src[s] << 24) | (src[s + 1] << 16) | (src[s + 2] << 8) | src[s + 3]) ^ rk[0]
-    var s1 =
-      ((src[s + 4] << 24) | (src[s + 5] << 16) | (src[s + 6] << 8) | src[s + 7]) ^
-      rk[1]
-    var s2 =
-      ((src[s + 8] << 24) | (src[s + 9] << 16) | (src[s + 10] << 8) | src[s + 11]) ^
-      rk[2]
-    var s3 =
-      ((src[s + 12] << 24) |
-        (src[s + 13] << 16) |
-        (src[s + 14] << 8) |
-        src[s + 15]) ^
-      rk[3]
+  // JS: the other way round. It always does the first block.
+  function rijndaelDecrypt(rk, src, dst, size) {
+    var Td0 = aes_Td0
+    var Td1 = aes_Td1
+    var Td2 = aes_Td2
+    var Td3 = aes_Td3
+    var Td4 = aes_Td4
+    var p0 = 0
+    var p1 = 0
+    var p2 = 0
+    var p3 = 0
+    var d = 0
+    var c0
+    var c1
+    var c2
+    var c3
+    var s0
+    var s1
+    var s2
+    var s3
     var t0
     var t1
     var t2
     var i
-    for (i = 4; i < 40; i = i + 4) {
-      t0 =
-        aes_Td0[s0 >>> 24] ^
-        aes_Td1[(s3 >>> 16) & 255] ^
-        aes_Td2[(s2 >>> 8) & 255] ^
-        aes_Td3[s1 & 255] ^
-        rk[i]
-      t1 =
-        aes_Td0[s1 >>> 24] ^
-        aes_Td1[(s0 >>> 16) & 255] ^
-        aes_Td2[(s3 >>> 8) & 255] ^
-        aes_Td3[s2 & 255] ^
-        rk[i + 1]
-      t2 =
-        aes_Td0[s2 >>> 24] ^
-        aes_Td1[(s1 >>> 16) & 255] ^
-        aes_Td2[(s0 >>> 8) & 255] ^
-        aes_Td3[s3 & 255] ^
-        rk[i + 2]
-      s3 =
-        aes_Td0[s3 >>> 24] ^
-        aes_Td1[(s2 >>> 16) & 255] ^
-        aes_Td2[(s1 >>> 8) & 255] ^
-        aes_Td3[s0 & 255] ^
-        rk[i + 3]
-      s0 = t0
-      s1 = t1
-      s2 = t2
-    }
-    t0 = rk[40]
-    dst[d] = aes_Td4[s0 >>> 24] ^ (t0 >>> 24)
-    dst[d + 1] = aes_Td4[(s3 >>> 16) & 255] ^ (t0 >>> 16)
-    dst[d + 2] = aes_Td4[(s2 >>> 8) & 255] ^ (t0 >>> 8)
-    dst[d + 3] = aes_Td4[s1 & 255] ^ t0
-    t0 = rk[41]
-    dst[d + 4] = aes_Td4[s1 >>> 24] ^ (t0 >>> 24)
-    dst[d + 5] = aes_Td4[(s0 >>> 16) & 255] ^ (t0 >>> 16)
-    dst[d + 6] = aes_Td4[(s3 >>> 8) & 255] ^ (t0 >>> 8)
-    dst[d + 7] = aes_Td4[s2 & 255] ^ t0
-    t0 = rk[42]
-    dst[d + 8] = aes_Td4[s2 >>> 24] ^ (t0 >>> 24)
-    dst[d + 9] = aes_Td4[(s1 >>> 16) & 255] ^ (t0 >>> 16)
-    dst[d + 10] = aes_Td4[(s0 >>> 8) & 255] ^ (t0 >>> 8)
-    dst[d + 11] = aes_Td4[s3 & 255] ^ t0
-    t0 = rk[43]
-    dst[d + 12] = aes_Td4[s3 >>> 24] ^ (t0 >>> 24)
-    dst[d + 13] = aes_Td4[(s2 >>> 16) & 255] ^ (t0 >>> 16)
-    dst[d + 14] = aes_Td4[(s1 >>> 8) & 255] ^ (t0 >>> 8)
-    dst[d + 15] = aes_Td4[s0 & 255] ^ t0
+    do {
+      c0 = (src[d] << 24) | (src[d + 1] << 16) | (src[d + 2] << 8) | src[d + 3]
+      c1 = (src[d + 4] << 24) | (src[d + 5] << 16) | (src[d + 6] << 8) | src[d + 7]
+      c2 = (src[d + 8] << 24) | (src[d + 9] << 16) | (src[d + 10] << 8) | src[d + 11]
+      c3 =
+        (src[d + 12] << 24) | (src[d + 13] << 16) | (src[d + 14] << 8) | src[d + 15]
+      s0 = c0 ^ rk[0]
+      s1 = c1 ^ rk[1]
+      s2 = c2 ^ rk[2]
+      s3 = c3 ^ rk[3]
+      for (i = 4; i < 40; i = i + 4) {
+        t0 =
+          Td0[s0 >>> 24] ^
+          Td1[(s3 >>> 16) & 255] ^
+          Td2[(s2 >>> 8) & 255] ^
+          Td3[s1 & 255] ^
+          rk[i]
+        t1 =
+          Td0[s1 >>> 24] ^
+          Td1[(s0 >>> 16) & 255] ^
+          Td2[(s3 >>> 8) & 255] ^
+          Td3[s2 & 255] ^
+          rk[i + 1]
+        t2 =
+          Td0[s2 >>> 24] ^
+          Td1[(s1 >>> 16) & 255] ^
+          Td2[(s0 >>> 8) & 255] ^
+          Td3[s3 & 255] ^
+          rk[i + 2]
+        s3 =
+          Td0[s3 >>> 24] ^
+          Td1[(s2 >>> 16) & 255] ^
+          Td2[(s1 >>> 8) & 255] ^
+          Td3[s0 & 255] ^
+          rk[i + 3]
+        s0 = t0
+        s1 = t1
+        s2 = t2
+      }
+      p0 ^= rk[40]
+      p1 ^= rk[41]
+      p2 ^= rk[42]
+      p3 ^= rk[43]
+      dst[d] = Td4[s0 >>> 24] ^ (p0 >>> 24)
+      dst[d + 1] = Td4[(s3 >>> 16) & 255] ^ (p0 >>> 16)
+      dst[d + 2] = Td4[(s2 >>> 8) & 255] ^ (p0 >>> 8)
+      dst[d + 3] = Td4[s1 & 255] ^ p0
+      dst[d + 4] = Td4[s1 >>> 24] ^ (p1 >>> 24)
+      dst[d + 5] = Td4[(s0 >>> 16) & 255] ^ (p1 >>> 16)
+      dst[d + 6] = Td4[(s3 >>> 8) & 255] ^ (p1 >>> 8)
+      dst[d + 7] = Td4[s2 & 255] ^ p1
+      dst[d + 8] = Td4[s2 >>> 24] ^ (p2 >>> 24)
+      dst[d + 9] = Td4[(s1 >>> 16) & 255] ^ (p2 >>> 16)
+      dst[d + 10] = Td4[(s0 >>> 8) & 255] ^ (p2 >>> 8)
+      dst[d + 11] = Td4[s3 & 255] ^ p2
+      dst[d + 12] = Td4[s3 >>> 24] ^ (p3 >>> 24)
+      dst[d + 13] = Td4[(s2 >>> 16) & 255] ^ (p3 >>> 16)
+      dst[d + 14] = Td4[(s1 >>> 8) & 255] ^ (p3 >>> 8)
+      dst[d + 15] = Td4[s0 & 255] ^ p3
+      p0 = c0
+      p1 = c1
+      p2 = c2
+      p3 = c3
+      d = d + 16
+    } while (d < size)
   }
 
   function AES_set_key(ctx, key) {
@@ -38968,75 +39778,21 @@
 
   // One block of 16 bytes. src and dst may be the same.
   function AES_decrypt(ctx, src, dst) {
-    rijndaelDecrypt(ctx.dk, src, 0, dst, 0)
+    rijndaelDecrypt(ctx.dk, src, dst, 16)
   }
 
   function AES_encrypt(ctx, src, dst) {
-    rijndaelEncrypt(ctx.ek, src, 0, dst, 0)
+    rijndaelEncrypt(ctx.ek, src, dst, 16, 16)
   }
 
   // CBC with an IV of zeros. dst may be src, or start before it in the same
   // memory (KIRK works that way).
   function AES_cbc_encrypt(ctx, src, dst, size) {
-    var b = aes_block
-    var i
-    var j
-    for (j = 0; j < 16; j++) {
-      b[j] = 0
-    }
-    for (i = 0; i < size; i = i + 16) {
-      for (j = 0; j < 16; j++) {
-        b[j] ^= src[i + j]
-      }
-      rijndaelEncrypt(ctx.ek, b, 0, b, 0)
-      for (j = 0; j < 16; j++) {
-        dst[i + j] = b[j]
-      }
-    }
+    rijndaelEncrypt(ctx.ek, src, dst, size, 16)
   }
 
   function AES_cbc_decrypt(ctx, src, dst, size) {
-    var rk = ctx.dk
-    var p0 = 0
-    var p1 = 0
-    var p2 = 0
-    var p3 = 0
-    var c0
-    var c1
-    var c2
-    var c3
-    var i = 0
-    do {
-      c0 = src[i] | (src[i + 1] << 8) | (src[i + 2] << 16) | (src[i + 3] << 24)
-      c1 = src[i + 4] | (src[i + 5] << 8) | (src[i + 6] << 16) | (src[i + 7] << 24)
-      c2 = src[i + 8] | (src[i + 9] << 8) | (src[i + 10] << 16) | (src[i + 11] << 24)
-      c3 =
-        src[i + 12] | (src[i + 13] << 8) | (src[i + 14] << 16) | (src[i + 15] << 24)
-      rijndaelDecrypt(rk, src, i, dst, i)
-      if (i !== 0) {
-        dst[i] ^= p0
-        dst[i + 1] ^= p0 >> 8
-        dst[i + 2] ^= p0 >> 16
-        dst[i + 3] ^= p0 >> 24
-        dst[i + 4] ^= p1
-        dst[i + 5] ^= p1 >> 8
-        dst[i + 6] ^= p1 >> 16
-        dst[i + 7] ^= p1 >> 24
-        dst[i + 8] ^= p2
-        dst[i + 9] ^= p2 >> 8
-        dst[i + 10] ^= p2 >> 16
-        dst[i + 11] ^= p2 >> 24
-        dst[i + 12] ^= p3
-        dst[i + 13] ^= p3 >> 8
-        dst[i + 14] ^= p3 >> 16
-        dst[i + 15] ^= p3 >> 24
-      }
-      p0 = c0
-      p1 = c1
-      p2 = c2
-      p3 = c3
-      i = i + 16
-    } while (i < size)
+    rijndaelDecrypt(ctx.dk, src, dst, size)
   }
 
   // in shifted left one bit, with the reduction of the field: K1 and K2.
@@ -39063,19 +39819,13 @@
     var n = (length + 15) >> 4
     var last
     var rest
-    var i
     var j
     generate_subkey(ctx, K1, K2)
     if (n === 0) {
       n = 1
     }
     last = (n - 1) * 16
-    for (i = 0; i < last; i = i + 16) {
-      for (j = 0; j < 16; j++) {
-        X[j] ^= input[i + j]
-      }
-      rijndaelEncrypt(ctx.ek, X, 0, X, 0)
-    }
+    rijndaelEncrypt(ctx.ek, input, X, last, 0)
     rest = length - last
     if (rest === 16) {
       for (j = 0; j < 16; j++) {
@@ -41008,6 +41758,8 @@
     )
   }
 
+  // Four tables of 256: that of a byte, and those of a byte with 1, 2 and 3 more of
+  // zeros after it.
   var crc32_table = null
 
   // crc32(0, bytes, length) starts one, crc32(crc, ...) goes on with it.
@@ -41017,7 +41769,7 @@
     var j
     var c
     if (!t) {
-      t = crc32_table = new Int32Array(256)
+      t = crc32_table = new Int32Array(1024)
       for (i = 0; i < 256; i++) {
         c = i
         for (j = 0; j < 8; j++) {
@@ -41025,9 +41777,21 @@
         }
         t[i] = c
       }
+      for (; i < 1024; i++) {
+        c = t[i - 256]
+        t[i] = (c >>> 8) ^ t[c & 255]
+      }
     }
     c = ~crc
-    for (i = 0; i < len; i++) {
+    for (i = 0; i + 4 <= len; i = i + 4) {
+      c ^= buf[i] | (buf[i + 1] << 8) | (buf[i + 2] << 16) | (buf[i + 3] << 24)
+      c =
+        t[768 | (c & 255)] ^
+        t[512 | ((c >>> 8) & 255)] ^
+        t[256 | ((c >>> 16) & 255)] ^
+        t[c >>> 24]
+    }
+    for (; i < len; i++) {
       c = (c >>> 8) ^ t[(c ^ buf[i]) & 255]
     }
     return ~c >>> 0
@@ -42477,6 +43241,7 @@
     var tmp2
     var retv
     var i
+    var j
     kbuf.set(ckey.key, 0x14)
     amctrl_xor(kbuf, 0x14, amctrl_loc_1CF4, 16)
     if (ckey.type === 2) {
@@ -42493,9 +43258,11 @@
       tmp1.set(tmp2)
       kirk_wr32(tmp1, 0xc, ckey.seed - 1)
     }
-    for (i = 0; i < size; i = i + 16) {
-      kbuf.set(tmp2, 0x14 + i)
-      kirk_wr32(kbuf, 0x14 + i + 12, ckey.seed)
+    for (i = 0x14; i < size + 0x14; i = i + 16) {
+      for (j = 0; j < 12; j++) {
+        kbuf[i + j] = tmp2[j]
+      }
+      kirk_wr32(kbuf, i + 12, ckey.seed)
       ckey.seed = (ckey.seed + 1) >>> 0
     }
     retv = sub_1F8(kirk, kbuf, size, tmp1, 0x63)
@@ -68099,7 +68866,6 @@
     var glyph
     var shadow
     var merged
-    var k
     if (index < 0) {
       return null
     }
@@ -68113,11 +68879,16 @@
     // The metrics of the character, with the bitmap of the shadow for its ID.
     // A shadow that is missing leaves a 0x0 bitmap.
     merged = pgf_newGlyph()
-    for (k in glyph) {
-      if (glyph.hasOwnProperty(k)) {
-        merged[k] = glyph[k]
-      }
-    }
+    merged.shadowFlags = glyph.shadowFlags
+    merged.shadowID = glyph.shadowID
+    merged.advanceH = glyph.advanceH
+    merged.advanceV = glyph.advanceV
+    merged.dimensionWidth = glyph.dimensionWidth
+    merged.dimensionHeight = glyph.dimensionHeight
+    merged.xAdjustH = glyph.xAdjustH
+    merged.xAdjustV = glyph.xAdjustV
+    merged.yAdjustH = glyph.yAdjustH
+    merged.yAdjustV = glyph.yAdjustV
     if (glyph.shadowID >= 0 && glyph.shadowID < this.shadowGlyphs.length) {
       shadow = this.shadowAt(glyph.shadowID)
     } else {
@@ -68207,33 +68978,34 @@
   // A run length compression made of nibbles.
   PGF.prototype.decodeBitmap = function (glyph) {
     var data = this.fontData
+    var decoded = pgf_decoded
     var numberPixels = glyph.w * glyph.h
     var end = this.fontDataSize * 8
+    var pos = glyph.ptr * 8
     var pixelIndex = 0
     var nibble
     var count
     var value
-    pgf_pos = glyph.ptr * 8
-    while (pixelIndex < numberPixels && pgf_pos + 8 < end) {
-      nibble = (data[pgf_pos >> 5] >>> (pgf_pos & 31)) & 15
-      pgf_pos = pgf_pos + 4
+    while (pixelIndex < numberPixels && pos + 8 < end) {
+      nibble = (data[pos >> 5] >>> (pos & 31)) & 15
+      pos = pos + 4
       if (nibble < 8) {
-        value = (data[pgf_pos >> 5] >>> (pgf_pos & 31)) & 15
-        pgf_pos = pgf_pos + 4
+        value = (data[pos >> 5] >>> (pos & 31)) & 15
+        pos = pos + 4
         for (count = nibble + 1; count > 0 && pixelIndex < numberPixels; count--) {
-          pgf_decoded[pixelIndex] = value
+          decoded[pixelIndex] = value
           pixelIndex = pixelIndex + 1
         }
       } else {
         for (count = 16 - nibble; count > 0 && pixelIndex < numberPixels; count--) {
-          pgf_decoded[pixelIndex] = (data[pgf_pos >> 5] >>> (pgf_pos & 31)) & 15
+          decoded[pixelIndex] = (data[pos >> 5] >>> (pos & 31)) & 15
           pixelIndex = pixelIndex + 1
-          pgf_pos = pgf_pos + 4
+          pos = pos + 4
         }
       }
     }
     while (pixelIndex < numberPixels) {
-      pgf_decoded[pixelIndex] = 0
+      decoded[pixelIndex] = 0
       pixelIndex = pixelIndex + 1
     }
   }
@@ -68251,6 +69023,8 @@
   ) {
     var glyph = this.GetCharGlyph(charCode, glyphType)
     var format = image.pixelFormat
+    var decoded = pgf_decoded
+    var glyphW
     var direction
     var parts
     var part
@@ -68355,6 +69129,7 @@
 
     if (x1 < x2 && y1 < y2) {
       this.decodeBitmap(glyph)
+      glyphW = glyph.w
       if (direction === FONT_PGF_BMP_H_ROWS) {
         stepX = 1
         stepY = glyph.w
@@ -68368,11 +69143,16 @@
       for (yy = y1; yy < y2; yy++) {
         row = image.bufferPtr + (y + yy) * image.bytesPerLine
         for (xx = x1; xx < x2; xx++) {
-          a = xx > 0 ? pgf_decoded[yy * stepY + (xx - 1) * stepX] * scale : 0
-          b = xx < glyph.w ? pgf_decoded[yy * stepY + xx * stepX] * scale : 0
-          // The two weights are rounded in opposite directions, so that the
-          // pair adds up to the maximum when both samples are full.
-          v = ((a * xFrac) >> 6) + ((b * (64 - xFrac) + 63) >> 6)
+          b = xx < glyphW ? decoded[yy * stepY + xx * stepX] * scale : 0
+          if (xFrac === 0) {
+            // What the sum below gives then
+            v = b | 0
+          } else {
+            a = xx > 0 ? decoded[yy * stepY + (xx - 1) * stepX] * scale : 0
+            // The two weights are rounded in opposite directions, so that the
+            // pair adds up to the maximum when both samples are full.
+            v = ((a * xFrac) >> 6) + ((b * (64 - xFrac) + 63) >> 6)
+          }
           if (v === 0) {
             continue
           }
@@ -71508,15 +72288,14 @@
   var audio_unaligned = new Int16Array(256)
 
   function audio_openSource(address, count) {
-    var o = Memory_Offset(address)
     var i
-    if ((o & 1) === 0) {
+    if ((address & 1) === 0 && memory_isWhole(address, count * 2)) {
       audio_source = HEAP16
-      return o >> 1
+      return Memory_Offset(address) >> 1
     }
     audio_source = audio_unaligned
     for (i = 0; i < count; i++) {
-      audio_unaligned[i] = HEAPU8[o + i * 2] | (HEAPU8[o + i * 2 + 1] << 8)
+      audio_unaligned[i] = Memory_Read_U16(address + i * 2)
     }
     return 0
   }
@@ -72214,11 +72993,13 @@
   function __AudioMixChannel(chan) {
     var mixBuffer = audio_mixBuffer
     var prefetch = chan.prefetch
-    var leftVol = chan.leftVolume
-    var rightVol = chan.rightVolume
+    // 0xffff at most.
+    var leftVol = chan.leftVolume | 0
+    var rightVol = chan.rightVolume | 0
     var count
     var stride
     var played
+    var samples
     var src
     var s
     if (chan.sampleAddress === 0) {
@@ -72231,8 +73012,13 @@
 
     count = Math.min(chan.remainingSamples, AUDIO_HW_BLOCK_SIZE)
     stride = chan.format === PSP_AUDIO_FORMAT_MONO ? 2 : 4
-    if (Memory_IsValidRange(chan.sampleAddress, count * stride)) {
+    // Without volume there is nothing to add.
+    if (
+      (leftVol | rightVol) !== 0 &&
+      Memory_IsValidRange(chan.sampleAddress, count * stride)
+    ) {
       src = audio_openSource(chan.sampleAddress, count * (stride >> 1))
+      samples = audio_source
       s = 0
       if (prefetch.count) {
         // The start of the buffer was read when it became current.
@@ -72247,17 +73033,16 @@
       }
       if (stride === 2) {
         for (; s < count; s++) {
-          mixBuffer[s * 2] =
-            mixBuffer[s * 2] + ((audio_source[src + s] * leftVol) >> 15)
+          mixBuffer[s * 2] = mixBuffer[s * 2] + ((samples[src + s] * leftVol) >> 15)
           mixBuffer[s * 2 + 1] =
-            mixBuffer[s * 2 + 1] + ((audio_source[src + s] * rightVol) >> 15)
+            mixBuffer[s * 2 + 1] + ((samples[src + s] * rightVol) >> 15)
         }
       } else {
         for (; s < count; s++) {
           mixBuffer[s * 2] =
-            mixBuffer[s * 2] + ((audio_source[src + s * 2] * leftVol) >> 15)
+            mixBuffer[s * 2] + ((samples[src + s * 2] * leftVol) >> 15)
           mixBuffer[s * 2 + 1] =
-            mixBuffer[s * 2 + 1] + ((audio_source[src + s * 2 + 1] * rightVol) >> 15)
+            mixBuffer[s * 2 + 1] + ((samples[src + s * 2 + 1] * rightVol) >> 15)
         }
       }
     }
@@ -72270,6 +73055,70 @@
     return false
   }
 
+  // JS: the samples of channel 8 that are well inside its first buffer, without a
+  // check of the memory for each one. Returns the place of the block where it stops:
+  // __AudioMixSRC does the ends of a buffer one by one, and one at an odd address.
+  // The volumes are 0xffff at most, so the products fit in 32 bits.
+  function audio_mixSRCRun(chan, out, ratio, leftVol, rightVol) {
+    var mixBuffer = audio_mixBuffer
+    var samples = HEAP16
+    var stride = chan.format === PSP_AUDIO_FORMAT_MONO ? 1 : 2
+    var right = stride - 1
+    var base = chan.bufferAddress[0]
+    var pos = chan.playedSamples
+    var frac = chan.frac
+    // From here on, a step can leave the buffer.
+    var limit = chan.bufferSamples[0] - ((ratio + 0xffff) >>> 16)
+    var addr
+    var bytes
+    var src
+    var end
+    var half
+    var step
+    var l0
+    var r0
+    if (pos >= limit || base === 0 || (base & 1) !== 0 || frac >>> 16 !== 0) {
+      return out
+    }
+    // All that can be read, with the sample after the last one.
+    end = pos + ((frac + ratio * (AUDIO_HW_BLOCK_SIZE - out)) >>> 16) + 2
+    bytes = (Math.min(limit + 1, end) - pos) * stride * 2
+    addr = base + pos * stride * 2
+    src = Memory_Offset(addr)
+    if (!Memory_IsValidRange(addr, bytes) || !memory_isWhole(addr, bytes)) {
+      return out
+    }
+    src = src >> 1
+    if (ratio === 0x10000) {
+      end = Math.min(AUDIO_HW_BLOCK_SIZE, out + limit - pos)
+      pos = pos + end - out
+      for (; out < end; out++) {
+        mixBuffer[out * 2] = mixBuffer[out * 2] + ((samples[src] * leftVol) >> 15)
+        mixBuffer[out * 2 + 1] =
+          mixBuffer[out * 2 + 1] + ((samples[src + right] * rightVol) >> 15)
+        src = src + stride
+      }
+    } else {
+      for (; out < AUDIO_HW_BLOCK_SIZE && pos < limit; out++) {
+        l0 = samples[src]
+        r0 = samples[src + right]
+        half = frac >> 1
+        l0 = l0 + (((samples[src + stride] - l0) * half) >> 15)
+        r0 = r0 + (((samples[src + stride + right] - r0) * half) >> 15)
+        mixBuffer[out * 2] = mixBuffer[out * 2] + ((l0 * leftVol) >> 15)
+        mixBuffer[out * 2 + 1] = mixBuffer[out * 2 + 1] + ((r0 * rightVol) >> 15)
+        frac = frac + ratio
+        step = frac >>> 16
+        frac = frac & 0xffff
+        pos = pos + step
+        src = src + step * stride
+      }
+      chan.frac = frac
+    }
+    chan.playedSamples = pos
+    return out
+  }
+
   // Channel 8 never reaches the mixer on hardware: the codec reads the pending
   // buffers and resamples them. Its volume goes up to 0xFFFFF, so the products
   // pass 32 bits. Returns whether it woke a thread.
@@ -72280,6 +73129,8 @@
     var woke = false
     var ratio
     var resampling
+    var canRun
+    var runs
     var out
     var l0
     var r0
@@ -72293,10 +73144,20 @@
     // Zero means "whatever the output is running at".
     ratio = Math.floor(((srcFrequency || mixFrequency) * 65536) / mixFrequency)
     resampling = ratio !== 0x10000
+    canRun = ratio >= 1 && ratio <= 0x100000 && (leftVol | rightVol) >>> 16 === 0
+    runs = canRun
     for (out = 0; out < AUDIO_HW_BLOCK_SIZE; out++) {
       if (chan.bufferCount === 0) {
         // Underrun: the rest of the block stays silent.
         break
+      }
+      if (runs && chan.playedSamples >= chan.prefetch.count) {
+        out = audio_mixSRCRun(chan, out, ratio | 0, leftVol | 0, rightVol | 0)
+        if (out === AUDIO_HW_BLOCK_SIZE) {
+          break
+        }
+        // What is left of this buffer goes one by one.
+        runs = false
       }
       if (__AudioSRCReadSample(chan, 0, chan.playedSamples)) {
         l0 = audio_sampleL
@@ -72330,6 +73191,7 @@
           chan.bufferSamples[0] = chan.bufferSamples[1]
           chan.bufferCount = chan.bufferCount - 1
           chan.playedSamples = 0
+          runs = canRun
           __AudioSRCPrefetch(chan)
           woke = __AudioSRCCompleted(chan) || woke
         }
@@ -72341,6 +73203,7 @@
   // Clamps the mix to 16 bits with the volume of the settings, and sends it out.
   function audio_push() {
     var out = audio_outBuffer
+    var mixBuffer = audio_mixBuffer
     var multiplier
     var v
     var i
@@ -72351,9 +73214,17 @@
         (Volume100ToMultiplier(Math.max(0, Math.min(100, audio_volume))) * 4096) | 0
     }
     multiplier = audio_multiplier
-    for (i = 0; i < AUDIO_HW_BLOCK_SIZE * 2; i++) {
-      v = Math.floor((audio_mixBuffer[i] * multiplier) / 4096)
-      out[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v
+    if (multiplier === 4096) {
+      // The whole volume, the usual one.
+      for (i = 0; i < AUDIO_HW_BLOCK_SIZE * 2; i++) {
+        v = mixBuffer[i]
+        out[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v
+      }
+    } else {
+      for (i = 0; i < AUDIO_HW_BLOCK_SIZE * 2; i++) {
+        v = Math.floor((mixBuffer[i] * multiplier) / 4096)
+        out[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v
+      }
     }
     WebAudio_Push(out, AUDIO_HW_BLOCK_SIZE)
   }
@@ -73297,11 +74168,13 @@
   }
 
   function webaudio_isRunning() {
+    var state
+    if (webaudio_ctx === null) {
+      return false
+    }
     // The first ones have no state.
-    return (
-      webaudio_ctx !== null &&
-      (webaudio_ctx.state === undefined || webaudio_ctx.state === "running")
-    )
+    state = webaudio_ctx.state
+    return state === undefined || state === "running"
   }
 
   // Silence (by the page, or while the game is paused). The emulation goes on.
@@ -73400,9 +74273,13 @@
       WebAudio_Clear()
     }
     p = (webaudio_write & (WA_RING - 1)) * 2
-    for (i = 0; i < frames * 2; i++) {
-      ring[p] = data[i]
-      p = (p + 1) & (WA_RING * 2 - 1)
+    if (data.length === frames * 2 && p + frames * 2 <= WA_RING * 2) {
+      ring.set(data, p)
+    } else {
+      for (i = 0; i < frames * 2; i++) {
+        ring[p] = data[i]
+        p = (p + 1) & (WA_RING * 2 - 1)
+      }
     }
     webaudio_write = webaudio_write + frames
     webaudio_schedule()
@@ -73419,6 +74296,9 @@
     var bestScore = 0
     var energy = 0
     var sum
+    var sum1
+    var sum2
+    var sum3
     var score
     var p
     var i
@@ -73434,12 +74314,20 @@
     for (i = 0; i < WA_JOINT; i = i + 2) {
       energy = energy + b[i] * b[i]
     }
-    // Every second frame and distance is enough to find it.
+    // Every second frame and distance is enough to find it. They are whole numbers,
+    // so four sums at the same time give the same as one, and sooner.
     for (i = 0; i < WA_SEARCH * 2; i = i + 2) {
       sum = 0
-      for (j = 0; j < WA_JOINT; j = j + 2) {
+      sum1 = 0
+      sum2 = 0
+      sum3 = 0
+      for (j = 0; j < WA_JOINT; j = j + 8) {
         sum = sum + a[j] * b[i + j]
+        sum1 = sum1 + a[j + 2] * b[i + j + 2]
+        sum2 = sum2 + a[j + 4] * b[i + j + 4]
+        sum3 = sum3 + a[j + 6] * b[i + j + 6]
       }
+      sum = sum + sum1 + sum2 + sum3
       if (sum > 0) {
         score = (sum * sum) / (energy + 1)
         if (score > bestScore) {
@@ -73558,12 +74446,23 @@
     var block = webaudio_block
     var total = block + WA_FADE
     var scale = 1 / 32768
-    var source
     var pos
     var w
     var p
     var q
     var i
+
+    if (step === 1 && !jump) {
+      // The usual block: straight from the ring.
+      for (i = 0; i < total; i++) {
+        p = ((from + i) & mask) * 2
+        outL[i] = ring[p] * scale
+        outR[i] = ring[p + 1] * scale
+      }
+      webaudio_read = from + block
+      webaudio_send(buffer, outL, outR)
+      return
+    }
 
     // The first frame is the one before, for the interpolation.
     if (jump) {
@@ -73604,7 +74503,15 @@
       webaudio_read = from + p
       webaudio_frac = pos - p
     }
+    webaudio_send(buffer, outL, outR)
+  }
 
+  // The fades of a block, and its place after the one before.
+  function webaudio_send(buffer, outL, outR) {
+    var block = webaudio_block
+    var source
+    var w
+    var i
     for (i = 0; i < WA_FADE; i++) {
       w = (i + 0.5) / WA_FADE
       outL[i] *= w
@@ -74056,9 +74963,11 @@
   // (x * rate) >> 32 of 64 bits, for 0 <= rate < 2^31 and |x| < 2^32. A Number
   // rounds the product to 53 bits, but imul gives its low word: without it, what
   // is left is a multiple of 2^32, and the rounding can not reach the next one.
+  // | 0, as the product can pass 2^63.
   function sas_mulShift32(x, rate) {
-    return Math.floor(
-      (x * rate - (imul(x, rate) >>> 0)) * 2.3283064365386963e-10 + 0.5
+    return (
+      Math.floor((x * rate - (imul(x, rate) >>> 0)) * 2.3283064365386963e-10 + 0.5) |
+      0
     )
   }
 
@@ -74145,7 +75054,7 @@
   ADSREnvelope.prototype.GetHeight = function () {
     return this.height_ > PSP_SAS_ENVELOPE_HEIGHT_MAX
       ? PSP_SAS_ENVELOPE_HEIGHT_MAX
-      : this.height_
+      : this.height_ | 0
   }
 
   ADSREnvelope.prototype.NeedsKeyOn = function () {
@@ -74243,6 +75152,40 @@
     }
   }
 
+  // JS: true if Step changes nothing any more, until the game does: a note that is
+  // held, with the rate at 0.
+  ADSREnvelope.prototype.IsSteady = function () {
+    var height = this.height_
+    var type
+    var rate
+    switch (this.state_) {
+      case SAS_STATE_DECAY:
+        if (height < this.sustainLevel) {
+          return false
+        }
+        type = this.decayType
+        rate = this.decayRate
+        break
+      case SAS_STATE_SUSTAIN:
+        type = this.sustainType
+        rate = this.sustainRate
+        break
+      case SAS_STATE_RELEASE:
+        type = this.releaseType
+        rate = this.releaseRate
+        break
+      default:
+        return false
+    }
+    if (height <= 0 || height > PSP_SAS_ENVELOPE_HEIGHT_MAX) {
+      return false
+    }
+    if (type === PSP_SAS_ADSR_CURVE_MODE_DIRECT) {
+      return rate === height
+    }
+    return rate === 0 && type !== PSP_SAS_ADSR_CURVE_MODE_EXPONENT_INCREASE
+  }
+
   ADSREnvelope.prototype.KeyOn = function () {
     this.SetState(SAS_STATE_KEYON)
   }
@@ -74334,6 +75277,7 @@
   SasVoice.prototype.ReadPCM = function (out, outPos, numSamples) {
     var needed = numSamples
     var size
+    var addr
     var src
     var i
     while (needed > 0) {
@@ -74342,13 +75286,15 @@
         this.pcmIndex = 0
         break
       }
-      src = Memory_Offset(this.pcmAddr + this.pcmIndex * 2)
-      if (src & 1) {
+      addr = this.pcmAddr + this.pcmIndex * 2
+      if (!Memory_IsValidRange(addr, size * 2)) {
+        // Nothing is copied: what the buffer had is heard.
+      } else if ((addr & 1) !== 0 || !memory_isWhole(addr, size * 2)) {
         for (i = 0; i < size; i++) {
-          out[outPos + i] = HEAPU8[src + i * 2] | (HEAPU8[src + i * 2 + 1] << 8)
+          out[outPos + i] = Memory_Read_U16(addr + i * 2)
         }
       } else {
-        src >>= 1
+        src = Memory_Offset(addr) >> 1
         for (i = 0; i < size; i++) {
           out[outPos + i] = HEAP16[src + i]
         }
@@ -74551,7 +75497,9 @@
     var tempPos
     var needsInterp
     var hasSend
+    var steady
     var height
+    var gain
     var sample
     var s
     var i
@@ -74597,10 +75545,15 @@
       // Walk the curve. This means we'll reach ATTACK already, likely.
       envelope.Step()
     }
+    steady = envelope.IsSteady()
+    gain = (envelope.height_ + 0x4000) >> 15
 
     needsInterp =
       voicePitch !== PSP_SAS_PITCH_BASE || (sampleFrac & PSP_SAS_PITCH_MASK) !== 0
-    hasSend = effectLeft !== 0 || effectRight !== 0
+    // The send goes nowhere with the effect off, unless it is given in raw mode.
+    hasSend =
+      (effectLeft !== 0 || effectRight !== 0) &&
+      (this.waveformEffect.isWetOn || this.outputMode !== PSP_SAS_OUTPUTMODE_MIXED)
     for (i = delay; i < grainSize; i++) {
       s = sampleFrac >> PSP_SAS_PITCH_BASE_SHIFT
       // Two-tap linear interpolation. The hardware does the same.
@@ -74614,14 +75567,18 @@
 
       // The height goes up to 1 << 30: reduced to 15 bits, rounding. A fast decay
       // can leave it below zero for a sample, which must not invert the wave.
-      height = envelope.height_
-      if (height > PSP_SAS_ENVELOPE_HEIGHT_MAX) {
-        height = PSP_SAS_ENVELOPE_HEIGHT_MAX
-      } else if (height < 0) {
-        height = 0
+      if (!steady) {
+        height = envelope.height_
+        if (height > PSP_SAS_ENVELOPE_HEIGHT_MAX) {
+          height = PSP_SAS_ENVELOPE_HEIGHT_MAX
+        } else if (height < 0) {
+          // GetHeight gives the low 32 bits.
+          height = Math.max(height | 0, 0)
+        }
+        envelope.Step()
+        gain = (height + 0x4000) >>> 15
       }
-      envelope.Step()
-      sample = (sample * ((height + 0x4000) >> 15) + 0x4000) >> 15
+      sample = (sample * gain + 0x4000) >> 15
 
       mixBuffer[i * 2] = mixBuffer[i * 2] + ((sample * volumeLeft) >> 12)
       mixBuffer[i * 2 + 1] = mixBuffer[i * 2 + 1] + ((sample * volumeRight) >> 12)
@@ -74647,14 +75604,13 @@
 
   SasInstance.prototype.Mix = function (outAddr, inAddr, leftVol, rightVol) {
     var grainSize = this.grainSize
-    var mixBuffer = this.mixBuffer
-    var sendBuffer = this.sendBuffer
+    var inBytes = grainSize * 4
     var outBytes
-    var outp
-    var inp
+    var bytes
+    var samples
+    var hasIn
     var voice
     var v
-    var i
     for (v = 0; v < PSP_SAS_VOICES_MAX; v++) {
       voice = this.voices[v]
       if (voice.playing && !voice.paused) {
@@ -74665,10 +75621,7 @@
     // Raw mode writes four planes of grainSize samples, mixed mode two
     // interleaved.
     outBytes = (this.outputMode === PSP_SAS_OUTPUTMODE_MIXED ? 4 : 8) * grainSize
-    inp = -1
-    if (inAddr && Memory_IsValidRange(inAddr, 4 * grainSize)) {
-      inp = Memory_Offset(inAddr) >> 1
-    }
+    hasIn = inAddr !== 0 && Memory_IsValidRange(inAddr, inBytes)
     if (!Memory_IsValidRange(outAddr, outBytes)) {
       WARN_LOG(
         "sceSas",
@@ -74676,24 +75629,58 @@
         outAddr,
         grainSize
       )
-    } else if (this.outputMode === PSP_SAS_OUTPUTMODE_MIXED) {
-      this.WriteMixedOutput(Memory_Offset(outAddr) >> 1, inp, leftVol, rightVol)
+    } else if (
+      (outAddr & 1) === 0 &&
+      memory_isWhole(outAddr, outBytes) &&
+      (!hasIn || ((inAddr & 1) === 0 && memory_isWhole(inAddr, inBytes)))
+    ) {
+      this.WriteOutput(
+        HEAP16,
+        Memory_Offset(outAddr) >> 1,
+        hasIn ? Memory_Offset(inAddr) >> 1 : -1,
+        leftVol,
+        rightVol
+      )
     } else {
-      outp = Memory_Offset(outAddr) >> 1
-      for (i = 0; i < grainSize; i++) {
-        HEAP16[outp + i] = clamp_s16(mixBuffer[i * 2])
-        HEAP16[outp + grainSize + i] = clamp_s16(mixBuffer[i * 2 + 1])
-        HEAP16[outp + grainSize * 2 + i] = clamp_s16(sendBuffer[i * 2])
-        HEAP16[outp + grainSize * 3 + i] = clamp_s16(sendBuffer[i * 2 + 1])
+      // At an odd address, or at the end of a mirror of the VRAM: in a copy.
+      bytes = new Uint8Array(outBytes + inBytes)
+      samples = new Int16Array(bytes.buffer)
+      if (hasIn) {
+        bytes.set(memory_get(Memory_Offset(inAddr), inBytes), outBytes)
       }
+      this.WriteOutput(samples, 0, hasIn ? outBytes >> 1 : -1, leftVol, rightVol)
+      memory_set(Memory_Offset(outAddr), bytes.subarray(0, outBytes))
     }
-    fillArray(mixBuffer, 0, 0, grainSize * 2)
-    fillArray(sendBuffer, 0, 0, grainSize * 2)
+    fillArray(this.mixBuffer, 0, 0, grainSize * 2)
+    fillArray(this.sendBuffer, 0, 0, grainSize * 2)
   }
 
-  // outp and inp are indexes of HEAP16, inp -1 if there is none. leftVol and
-  // rightVol scale the content of inp, not that of mixBuffer.
-  SasInstance.prototype.WriteMixedOutput = function (outp, inp, leftVol, rightVol) {
+  // outp and inp are indexes of heap, inp -1 if there is none.
+  SasInstance.prototype.WriteOutput = function (heap, outp, inp, leftVol, rightVol) {
+    var grainSize = this.grainSize
+    var mixBuffer = this.mixBuffer
+    var sendBuffer = this.sendBuffer
+    var i
+    if (this.outputMode === PSP_SAS_OUTPUTMODE_MIXED) {
+      this.WriteMixedOutput(heap, outp, inp, leftVol, rightVol)
+      return
+    }
+    for (i = 0; i < grainSize; i++) {
+      heap[outp + i] = clamp_s16(mixBuffer[i * 2])
+      heap[outp + grainSize + i] = clamp_s16(mixBuffer[i * 2 + 1])
+      heap[outp + grainSize * 2 + i] = clamp_s16(sendBuffer[i * 2])
+      heap[outp + grainSize * 3 + i] = clamp_s16(sendBuffer[i * 2 + 1])
+    }
+  }
+
+  // leftVol and rightVol scale the content of inp, not that of mixBuffer.
+  SasInstance.prototype.WriteMixedOutput = function (
+    heap,
+    outp,
+    inp,
+    leftVol,
+    rightVol
+  ) {
     var n = this.grainSize * 2
     var mixBuffer = this.mixBuffer
     var processed = this.sendBufferProcessed
@@ -74705,12 +75692,26 @@
     if (wet) {
       this.ApplyWaveformEffect()
     }
+    // These are the optimal cases.
+    if (dry && inp < 0) {
+      if (wet) {
+        for (i = 0; i < n; i++) {
+          heap[outp + i] = clamp_s16(mixBuffer[i] + processed[i])
+        }
+      } else {
+        for (i = 0; i < n; i++) {
+          heap[outp + i] = clamp_s16(mixBuffer[i])
+        }
+      }
+      return
+    }
     for (i = 0; i < n; i = i + 2) {
       sampleL = 0
       sampleR = 0
       if (inp >= 0) {
-        sampleL = imul(HEAP16[inp + i], leftVol) >> 12
-        sampleR = imul(HEAP16[inp + i + 1], rightVol) >> 12
+        // The product is exact, and >> takes its low 32 bits, as in C++.
+        sampleL = (heap[inp + i] * leftVol) >> 12
+        sampleR = (heap[inp + i + 1] * rightVol) >> 12
       }
       if (dry) {
         sampleL = sampleL + mixBuffer[i]
@@ -74720,8 +75721,8 @@
         sampleL = sampleL + processed[i]
         sampleR = sampleR + processed[i + 1]
       }
-      HEAP16[outp + i] = clamp_s16(sampleL)
-      HEAP16[outp + i + 1] = clamp_s16(sampleR)
+      heap[outp + i] = clamp_s16(sampleL)
+      heap[outp + i + 1] = clamp_s16(sampleR)
     }
   }
 
@@ -75407,10 +76408,13 @@
   var SASREVERB_BUFSIZE = 0x20000
   // The 22 kHz wet signal's interpolation filter: taps per side, and the history
   // it keeps between calls (both sides).
+  // eslint-disable-next-line no-unused-vars
   var SASREVERB_UPSAMPLE_HALF_TAPS = 12
   var SASREVERB_UPSAMPLE_HISTORY = 24
   // The most 22 kHz frames one call can produce: half of PSP_SAS_MAX_GRAIN.
   var SASREVERB_MAX_INPUT_FRAMES = 1024
+  // The places of the ring that each sample reads and writes.
+  var SASREVERB_TAPS = 28
 
   // The fields of SasReverbData, in the order of the rows below.
   var SASREVERB_FIELDS = [
@@ -75518,10 +76522,8 @@
   // A half-band filter: a Kaiser-windowed sinc (beta 7.25), Q15. The hardware
   // has none, which leaves a mirror image of the wet signal under 22 kHz that
   // eats the headroom of the mix. PPSSPP filters on purpose, by default.
-  // JS: always. Its hidden setting ReverbFilter, to turn it off, is left out.
-  var sasreverb_coefs = new Int32Array([
-    20754, -6625, 3643, -2278, 1478, -958, 605, -367, 209, -109, 50, -18,
-  ])
+  // JS: always. Its hidden setting ReverbFilter, to turn it off, is left out. The
+  // factors are written out in SasReverb_Upsample and DownsampleSend.
 
   function sasreverb_s16(v) {
     return (v << 16) >> 16
@@ -75529,12 +76531,47 @@
 
   function SasReverb() {
     var n = (SASREVERB_UPSAMPLE_HISTORY + SASREVERB_MAX_INPUT_FRAMES) * 2
-    var i
     this.workspace_ = null // made by the first SetPreset that is not -1
-    this.data_ = {}
-    for (i = 0; i < SASREVERB_FIELDS.length; i++) {
-      this.data_[SASREVERB_FIELDS[i]] = 0
+    // JS: only zeros came in since SetPreset, so all that is kept is 0.
+    this.quiet_ = true
+    // JS: written out. Made in a loop with the names of SASREVERB_FIELDS, V8 turns
+    // it into a hash table, which takes long to read.
+    this.data_ = {
+      size: 0,
+      dAPF1: 0,
+      dAPF2: 0,
+      vIIR: 0,
+      vCOMB1: 0,
+      vCOMB2: 0,
+      vCOMB3: 0,
+      vCOMB4: 0,
+      vWALL: 0,
+      vAPF1: 0,
+      vAPF2: 0,
+      mLSAME: 0,
+      mRSAME: 0,
+      mLCOMB1: 0,
+      mRCOMB1: 0,
+      mLCOMB2: 0,
+      mRCOMB2: 0,
+      dLSAME: 0,
+      dRSAME: 0,
+      mLDIFF: 0,
+      mRDIFF: 0,
+      mLCOMB3: 0,
+      mRCOMB3: 0,
+      mLCOMB4: 0,
+      mRCOMB4: 0,
+      dLDIFF: 0,
+      dRDIFF: 0,
+      mLAPF1: 0,
+      mRAPF1: 0,
+      mLAPF2: 0,
+      mRAPF2: 0,
     }
+    // JS: the offsets of the taps in the order of ProcessReverb, and their indexes.
+    this.taps_ = new Int32Array(SASREVERB_TAPS)
+    this.tapIndex_ = new Int32Array(SASREVERB_TAPS)
     this.preset_ = -1
     this.pos_ = 0
     this.delay_ = 0
@@ -75562,12 +76599,13 @@
       if (!this.workspace_) {
         this.workspace_ = new Int16Array(SASREVERB_BUFSIZE)
       }
-      // sasreverb_wrap never leaves the ring of the preset, so what is before it is
+      // ProcessReverb never leaves the ring of the preset, so what is before it is
       // neither read nor written.
       fillArray(this.workspace_, 0, start)
       fillArray(this.wet_, 0, 0, SASREVERB_UPSAMPLE_HISTORY * 2)
       fillArray(this.sendEven_, 0, 0, SASREVERB_UPSAMPLE_HISTORY * 2)
       fillArray(this.sendOdd_, 0, 0, SASREVERB_UPSAMPLE_HISTORY * 2)
+      this.quiet_ = true
     } else {
       this.pos_ = 0
     }
@@ -75584,6 +76622,7 @@
   // seven of its fields from the delay and the feedback.
   SasReverb.prototype.ApplyParams = function () {
     var d = this.data_
+    var taps = this.taps_
     var row
     var d16
     var i
@@ -75596,96 +76635,137 @@
       d[SASREVERB_FIELDS[i]] = sasreverb_s16(row[i])
     }
     if (
-      this.preset_ !== PSP_SAS_EFFECT_TYPE_ECHO &&
-      this.preset_ !== PSP_SAS_EFFECT_TYPE_DELAY
+      this.preset_ === PSP_SAS_EFFECT_TYPE_ECHO ||
+      this.preset_ === PSP_SAS_EFFECT_TYPE_DELAY
     ) {
-      return
+      d16 = (this.delay_ + 1) * 16
+      d.mLSAME = sasreverb_s16(d16 * 2 - d.dAPF1)
+      d.mRSAME = sasreverb_s16(d16 - d.dAPF2)
+      d.mLCOMB1 = sasreverb_s16(d.mRCOMB1 + d16)
+      d.dLSAME = sasreverb_s16(d.dRSAME + d16)
+      d.mLAPF1 = sasreverb_s16(d.mLAPF2 + d16)
+      d.mRAPF1 = sasreverb_s16(d16 + (d.mLAPF2 >> 1))
+      d.vWALL = sasreverb_s16(-(this.feedback_ << 8))
     }
-    d16 = (this.delay_ + 1) * 16
-    d.mLSAME = sasreverb_s16(d16 * 2 - d.dAPF1)
-    d.mRSAME = sasreverb_s16(d16 - d.dAPF2)
-    d.mLCOMB1 = sasreverb_s16(d.mRCOMB1 + d16)
-    d.dLSAME = sasreverb_s16(d.dRSAME + d16)
-    d.mLAPF1 = sasreverb_s16(d.mLAPF2 + d16)
-    d.mRAPF1 = sasreverb_s16(d16 + (d.mLAPF2 >> 1))
-    d.vWALL = sasreverb_s16(-(this.feedback_ << 8))
+    taps[0] = d.mLSAME - 1
+    taps[1] = d.dLSAME
+    taps[2] = d.mLSAME
+    taps[3] = d.mRSAME - 1
+    taps[4] = d.dRSAME
+    taps[5] = d.mRSAME
+    taps[6] = d.mLDIFF - 1
+    taps[7] = d.dRDIFF
+    taps[8] = d.mLDIFF
+    taps[9] = d.mRDIFF - 1
+    taps[10] = d.dLDIFF
+    taps[11] = d.mRDIFF
+    taps[12] = d.mLCOMB1
+    taps[13] = d.mLCOMB2
+    taps[14] = d.mLCOMB3
+    taps[15] = d.mLCOMB4
+    taps[16] = d.mRCOMB1
+    taps[17] = d.mRCOMB2
+    taps[18] = d.mRCOMB3
+    taps[19] = d.mRCOMB4
+    taps[20] = d.mLAPF1 - d.dAPF1
+    taps[21] = d.mLAPF1
+    taps[22] = d.mRAPF1 - d.dAPF1
+    taps[23] = d.mRAPF1
+    taps[24] = d.mLAPF2 - d.dAPF2
+    taps[25] = d.mLAPF2
+    taps[26] = d.mRAPF2 - d.dAPF2
+    taps[27] = d.mRAPF2
   }
 
   // Forwards, as the two parts can overlap.
   function sasreverb_moveHistory(a, count) {
+    var n = SASREVERB_UPSAMPLE_HISTORY * 2
+    var from = count * 2
     var i
-    for (i = 0; i < SASREVERB_UPSAMPLE_HISTORY * 2; i++) {
-      a[i] = a[count * 2 + i]
+    for (i = 0; i < n; i++) {
+      a[i] = a[from + i]
     }
   }
 
   // Writes count * 2 frames at 44 kHz from the count newest frames in wet. Even
   // frames are the samples, and odd ones are interpolated from 12 at each side.
   // The sums go past 32 bits, but are exact in a Number.
+  // JS: left and right are one after the other in wet, and i goes through both. The
+  // center is wet[i + 22]: SASREVERB_UPSAMPLE_HALF_TAPS - 1 frames of history.
   function SasReverb_Upsample(out, wet, count) {
-    var coefs = sasreverb_coefs
+    var n = count * 2
     var i
-    var j
-    var ch
-    var c
+    var o
     var sum
-    for (i = 0; i < count; i++) {
-      for (ch = 0; ch < 2; ch++) {
-        c = (i + SASREVERB_UPSAMPLE_HALF_TAPS - 1) * 2 + ch
-        sum = 0
-        for (j = 0; j < SASREVERB_UPSAMPLE_HALF_TAPS; j++) {
-          sum = sum + coefs[j] * (wet[c - j * 2] + wet[c + (j + 1) * 2])
-        }
-        out[i * 4 + ch] = clamp_s16(wet[c])
-        sum = Math.floor((sum + 16384) / 32768)
-        out[i * 4 + 2 + ch] = sum > 32767 ? 32767 : sum < -32768 ? -32768 : sum
-      }
+    for (i = 0; i < n; i++) {
+      sum =
+        20754 * (wet[i + 22] + wet[i + 24]) -
+        6625 * (wet[i + 20] + wet[i + 26]) +
+        3643 * (wet[i + 18] + wet[i + 28]) -
+        2278 * (wet[i + 16] + wet[i + 30]) +
+        1478 * (wet[i + 14] + wet[i + 32]) -
+        958 * (wet[i + 12] + wet[i + 34]) +
+        605 * (wet[i + 10] + wet[i + 36]) -
+        367 * (wet[i + 8] + wet[i + 38]) +
+        209 * (wet[i + 6] + wet[i + 40]) -
+        109 * (wet[i + 4] + wet[i + 42]) +
+        50 * (wet[i + 2] + wet[i + 44]) -
+        18 * (wet[i] + wet[i + 46])
+      sum = Math.floor((sum + 16384) / 32768)
+      o = i + (i & -2)
+      out[o] = clamp_s16(wet[i + 22])
+      out[o + 2] = sum > 32767 ? 32767 : sum < -32768 ? -32768 : sum
     }
     sasreverb_moveHistory(wet, count)
   }
 
   // Halves the rate of outputFrames * 2 frames of the send, filtered. The
   // hardware drops a frame of each pair, so all above 11 kHz aliases.
+  // JS: i goes through left and right here too, with the center in even[i + 24].
   SasReverb.prototype.DownsampleSend = function (output, input, outputFrames) {
-    var coefs = sasreverb_coefs
     var even = this.sendEven_
     var odd = this.sendOdd_
     var h = SASREVERB_UPSAMPLE_HISTORY * 2
+    var n = outputFrames * 2
     var i
-    var j
-    var ch
-    var c
     var sum
+    if (this.quiet_) {
+      i = 0
+      while (i < n * 2 && input[i] === 0) {
+        i = i + 1
+      }
+      if (i === n * 2) {
+        fillArray(output, 0, 0, n)
+        return
+      }
+      this.quiet_ = false
+    }
     for (i = 0; i < outputFrames; i++) {
       even[h + i * 2] = input[i * 4]
       even[h + i * 2 + 1] = input[i * 4 + 1]
       odd[h + i * 2] = input[i * 4 + 2]
       odd[h + i * 2 + 1] = input[i * 4 + 3]
     }
-    for (i = 0; i < outputFrames; i++) {
-      for (ch = 0; ch < 2; ch++) {
-        c = (i + SASREVERB_UPSAMPLE_HALF_TAPS) * 2 + ch
-        sum = even[c] * 32768
-        for (j = 0; j < SASREVERB_UPSAMPLE_HALF_TAPS; j++) {
-          sum = sum + coefs[j] * (odd[c - (j + 1) * 2] + odd[c + j * 2])
-        }
-        sum = Math.floor((sum + 32768) / 65536)
-        output[i * 2 + ch] = sum > 32767 ? 32767 : sum < -32768 ? -32768 : sum
-      }
+    for (i = 0; i < n; i++) {
+      sum =
+        32768 * even[i + 24] +
+        20754 * (odd[i + 22] + odd[i + 24]) -
+        6625 * (odd[i + 20] + odd[i + 26]) +
+        3643 * (odd[i + 18] + odd[i + 28]) -
+        2278 * (odd[i + 16] + odd[i + 30]) +
+        1478 * (odd[i + 14] + odd[i + 32]) -
+        958 * (odd[i + 12] + odd[i + 34]) +
+        605 * (odd[i + 10] + odd[i + 36]) -
+        367 * (odd[i + 8] + odd[i + 38]) +
+        209 * (odd[i + 6] + odd[i + 40]) -
+        109 * (odd[i + 4] + odd[i + 42]) +
+        50 * (odd[i + 2] + odd[i + 44]) -
+        18 * (odd[i] + odd[i + 46])
+      sum = Math.floor((sum + 32768) / 65536)
+      output[i] = sum > 32767 ? 32767 : sum < -32768 ? -32768 : sum
     }
     sasreverb_moveHistory(even, outputFrames)
     sasreverb_moveHistory(odd, outputFrames)
-  }
-
-  // BufferWrapper: the workspace is a ring at the end of the buffer.
-  function sasreverb_wrap(addr, size) {
-    if (addr >= SASREVERB_BUFSIZE) {
-      addr -= size
-    }
-    if (addr < SASREVERB_BUFSIZE - size) {
-      addr = addr + size
-    }
-    return addr
   }
 
   // input is at 22 kHz, and output is written at 44 kHz.
@@ -75699,15 +76779,57 @@
     var d = this.data_
     var b = this.workspace_
     var wet = this.wet_
+    var taps = this.taps_
+    var at = this.tapIndex_
     var multiplier = Volume100ToMultiplier(g_Config.iReverbVolume)
     var size = d.size
+    var start = SASREVERB_BUFSIZE - size
     var pos = this.pos_
-    var vIIR = d.vIIR
-    var vWALL = d.vWALL
-    var vAPF1 = d.vAPF1
-    var vAPF2 = d.vAPF2
+    var vIIR = d.vIIR | 0
+    var vWALL = d.vWALL | 0
+    var vCOMB1 = d.vCOMB1 | 0
+    var vCOMB2 = d.vCOMB2 | 0
+    var vCOMB3 = d.vCOMB3 | 0
+    var vCOMB4 = d.vCOMB4 | 0
+    var vAPF1 = d.vAPF1 | 0
+    var vAPF2 = d.vAPF2 | 0
+    var combShift = 15
+    var history = SASREVERB_UPSAMPLE_HISTORY * 2
+    var volLeftLow
+    var volRightLow
+    var mLSAME1
+    var dLSAME
+    var mLSAME
+    var mRSAME1
+    var dRSAME
+    var mRSAME
+    var mLDIFF1
+    var dRDIFF
+    var mLDIFF
+    var mRDIFF1
+    var dLDIFF
+    var mRDIFF
+    var mLCOMB1
+    var mLCOMB2
+    var mLCOMB3
+    var mLCOMB4
+    var mRCOMB1
+    var mRCOMB2
+    var mRCOMB3
+    var mRCOMB4
+    var dLAPF1
+    var mLAPF1
+    var dRAPF1
+    var mRAPF1
+    var dLAPF2
+    var mLAPF2
+    var dRAPF2
+    var mRAPF2
     var i
+    var j
     var w
+    var end
+    var last
     var Lin
     var Rin
     var Lout
@@ -75722,80 +76844,148 @@
       }
       return
     }
+    if (this.quiet_) {
+      // Zeros in and zeros in the ring: only the position moves.
+      fillArray(output, 0, 0, inputSize * 4)
+      pos = pos + inputSize
+      this.pos_ = pos >= SASREVERB_BUFSIZE ? pos - size : pos
+      return
+    }
     multiplier = fround(multiplier)
     volLeft = fround(volLeft * multiplier) | 0
     volRight = fround(volRight * multiplier) | 0
 
-    for (i = 0; i < inputSize; i++) {
-      // The ME feeds the reverb at a quarter of the mix level.
-      Lin = input[i * 2] >> 2
-      Rin = input[i * 2 + 1] >> 2
+    // JS: the products are cut so that all fits in 32 bits, with the same result.
+    // The volume gives its 3 low bits apart. The factors of the comb are multiples
+    // of 8, but in Echo and Delay, where only the first one is not 0.
+    volLeftLow = volLeft & 7
+    volLeft >>= 3
+    volRightLow = volRight & 7
+    volRight >>= 3
+    if (((vCOMB1 | vCOMB2 | vCOMB3 | vCOMB4) & 7) === 0) {
+      vCOMB1 >>= 3
+      vCOMB2 >>= 3
+      vCOMB3 >>= 3
+      vCOMB4 >>= 3
+      combShift = 12
+    }
 
-      // Same side reflection (left to left and right to right)
-      prev = b[sasreverb_wrap(pos + d.mLSAME - 1, size)]
-      from = b[sasreverb_wrap(pos + d.dLSAME, size)]
-      b[sasreverb_wrap(pos + d.mLSAME, size)] = clamp_s16(
-        Lin + ((from * vWALL) >> 15) - ((prev * vIIR) >> 15) + prev
-      )
-      prev = b[sasreverb_wrap(pos + d.mRSAME - 1, size)]
-      from = b[sasreverb_wrap(pos + d.dRSAME, size)]
-      b[sasreverb_wrap(pos + d.mRSAME, size)] = clamp_s16(
-        Rin + ((from * vWALL) >> 15) - ((prev * vIIR) >> 15) + prev
-      )
-      // Different side reflection (left to right and right to left)
-      prev = b[sasreverb_wrap(pos + d.mLDIFF - 1, size)]
-      from = b[sasreverb_wrap(pos + d.dRDIFF, size)]
-      b[sasreverb_wrap(pos + d.mLDIFF, size)] = clamp_s16(
-        Lin + ((from * vWALL) >> 15) - ((prev * vIIR) >> 15) + prev
-      )
-      prev = b[sasreverb_wrap(pos + d.mRDIFF - 1, size)]
-      from = b[sasreverb_wrap(pos + d.dLDIFF, size)]
-      b[sasreverb_wrap(pos + d.mRDIFF, size)] = clamp_s16(
-        Rin + ((from * vWALL) >> 15) - ((prev * vIIR) >> 15) + prev
-      )
-      // Early echo (comb filter, with input from the buffer). Four full-scale
-      // products can sum past 32 bits: a Number holds them.
-      Lout = Math.floor(
-        (d.vCOMB1 * b[sasreverb_wrap(pos + d.mLCOMB1, size)] +
-          d.vCOMB2 * b[sasreverb_wrap(pos + d.mLCOMB2, size)] +
-          d.vCOMB3 * b[sasreverb_wrap(pos + d.mLCOMB3, size)] +
-          d.vCOMB4 * b[sasreverb_wrap(pos + d.mLCOMB4, size)]) /
-          32768
-      )
-      Rout = Math.floor(
-        (d.vCOMB1 * b[sasreverb_wrap(pos + d.mRCOMB1, size)] +
-          d.vCOMB2 * b[sasreverb_wrap(pos + d.mRCOMB2, size)] +
-          d.vCOMB3 * b[sasreverb_wrap(pos + d.mRCOMB3, size)] +
-          d.vCOMB4 * b[sasreverb_wrap(pos + d.mRCOMB4, size)]) /
-          32768
-      )
-      // Late reverb: all pass filter 1, with input from the comb. The delayed
-      // sample is read again after the write, as the two can be the same one.
-      w = sasreverb_wrap(pos + d.mLAPF1, size)
-      from = sasreverb_wrap(pos + d.mLAPF1 - d.dAPF1, size)
-      b[w] = clamp_s16(Lout - ((vAPF1 * b[from]) >> 15))
-      Lout = b[from] + ((b[w] * vAPF1) >> 15)
-      w = sasreverb_wrap(pos + d.mRAPF1, size)
-      from = sasreverb_wrap(pos + d.mRAPF1 - d.dAPF1, size)
-      b[w] = clamp_s16(Rout - ((vAPF1 * b[from]) >> 15))
-      Rout = b[from] + ((b[w] * vAPF1) >> 15)
-      // All pass filter 2, with input from the first
-      w = sasreverb_wrap(pos + d.mLAPF2, size)
-      from = sasreverb_wrap(pos + d.mLAPF2 - d.dAPF2, size)
-      b[w] = clamp_s16(Lout - ((vAPF2 * b[from]) >> 15))
-      Lout = b[from] + ((b[w] * vAPF2) >> 15)
-      w = sasreverb_wrap(pos + d.mRAPF2, size)
-      from = sasreverb_wrap(pos + d.mRAPF2 - d.dAPF2, size)
-      b[w] = clamp_s16(Rout - ((vAPF2 * b[from]) >> 15))
-      Rout = b[from] + ((b[w] * vAPF2) >> 15)
-      // Output to the mixer, not clamped until after the interpolation
-      w = (SASREVERB_UPSAMPLE_HISTORY + i) * 2
-      wet[w] = Math.floor((Lout * volLeft) / 32768)
-      wet[w + 1] = Math.floor((Rout * volRight) / 32768)
-
-      pos = pos + 1
+    i = 0
+    while (i < inputSize) {
+      // BufferWrapper: the workspace is a ring at the end of the buffer. All the
+      // indexes go forward together, so they are folded here, and then none has to
+      // be until the first one gets to the end.
+      last = 0
+      for (j = 0; j < SASREVERB_TAPS; j++) {
+        w = pos + taps[j]
+        if (w >= SASREVERB_BUFSIZE) {
+          w -= size
+        }
+        if (w < start) {
+          w = w + size
+        }
+        if (w > last) {
+          last = w
+        }
+        at[j] = w - i
+      }
+      end = Math.min(inputSize, i + SASREVERB_BUFSIZE - last)
+      pos = pos + (end - i)
       if (pos >= SASREVERB_BUFSIZE) {
         pos -= size
+      }
+      mLSAME1 = at[0]
+      dLSAME = at[1]
+      mLSAME = at[2]
+      mRSAME1 = at[3]
+      dRSAME = at[4]
+      mRSAME = at[5]
+      mLDIFF1 = at[6]
+      dRDIFF = at[7]
+      mLDIFF = at[8]
+      mRDIFF1 = at[9]
+      dLDIFF = at[10]
+      mRDIFF = at[11]
+      mLCOMB1 = at[12]
+      mLCOMB2 = at[13]
+      mLCOMB3 = at[14]
+      mLCOMB4 = at[15]
+      mRCOMB1 = at[16]
+      mRCOMB2 = at[17]
+      mRCOMB3 = at[18]
+      mRCOMB4 = at[19]
+      dLAPF1 = at[20]
+      mLAPF1 = at[21]
+      dRAPF1 = at[22]
+      mRAPF1 = at[23]
+      dLAPF2 = at[24]
+      mLAPF2 = at[25]
+      dRAPF2 = at[26]
+      mRAPF2 = at[27]
+
+      for (; i < end; i++) {
+        // The ME feeds the reverb at a quarter of the mix level.
+        Lin = input[i * 2] >> 2
+        Rin = input[i * 2 + 1] >> 2
+
+        // Same side reflection (left to left and right to right)
+        prev = b[(mLSAME1 + i) | 0]
+        from = b[(dLSAME + i) | 0]
+        b[(mLSAME + i) | 0] = clamp_s16(
+          Lin + ((from * vWALL) >> 15) - ((prev * vIIR) >> 15) + prev
+        )
+        prev = b[(mRSAME1 + i) | 0]
+        from = b[(dRSAME + i) | 0]
+        b[(mRSAME + i) | 0] = clamp_s16(
+          Rin + ((from * vWALL) >> 15) - ((prev * vIIR) >> 15) + prev
+        )
+        // Different side reflection (left to right and right to left)
+        prev = b[(mLDIFF1 + i) | 0]
+        from = b[(dRDIFF + i) | 0]
+        b[(mLDIFF + i) | 0] = clamp_s16(
+          Lin + ((from * vWALL) >> 15) - ((prev * vIIR) >> 15) + prev
+        )
+        prev = b[(mRDIFF1 + i) | 0]
+        from = b[(dLDIFF + i) | 0]
+        b[(mRDIFF + i) | 0] = clamp_s16(
+          Rin + ((from * vWALL) >> 15) - ((prev * vIIR) >> 15) + prev
+        )
+        // Early echo (comb filter, with input from the buffer)
+        Lout =
+          (vCOMB1 * b[(mLCOMB1 + i) | 0] +
+            vCOMB2 * b[(mLCOMB2 + i) | 0] +
+            vCOMB3 * b[(mLCOMB3 + i) | 0] +
+            vCOMB4 * b[(mLCOMB4 + i) | 0]) >>
+          combShift
+        Rout =
+          (vCOMB1 * b[(mRCOMB1 + i) | 0] +
+            vCOMB2 * b[(mRCOMB2 + i) | 0] +
+            vCOMB3 * b[(mRCOMB3 + i) | 0] +
+            vCOMB4 * b[(mRCOMB4 + i) | 0]) >>
+          combShift
+        // Late reverb: all pass filter 1, with input from the comb. The delayed
+        // sample is never the one that is written: dAPF1 and dAPF2 are not 0.
+        from = b[(dLAPF1 + i) | 0]
+        w = clamp_s16(Lout - ((vAPF1 * from) >> 15))
+        b[(mLAPF1 + i) | 0] = w
+        Lout = from + ((w * vAPF1) >> 15)
+        from = b[(dRAPF1 + i) | 0]
+        w = clamp_s16(Rout - ((vAPF1 * from) >> 15))
+        b[(mRAPF1 + i) | 0] = w
+        Rout = from + ((w * vAPF1) >> 15)
+        // All pass filter 2, with input from the first
+        from = b[(dLAPF2 + i) | 0]
+        w = clamp_s16(Lout - ((vAPF2 * from) >> 15))
+        b[(mLAPF2 + i) | 0] = w
+        Lout = from + ((w * vAPF2) >> 15)
+        from = b[(dRAPF2 + i) | 0]
+        w = clamp_s16(Rout - ((vAPF2 * from) >> 15))
+        b[(mRAPF2 + i) | 0] = w
+        Rout = from + ((w * vAPF2) >> 15)
+        // Output to the mixer, not clamped until after the interpolation
+        w = history + i * 2
+        wet[w] = (Lout * volLeft + ((Lout * volLeftLow) >> 3)) >> 12
+        wet[w + 1] = (Rout * volRight + ((Rout * volRightLow) >> 3)) >> 12
       }
     }
     this.pos_ = pos
@@ -75975,10 +77165,14 @@
     for (k = 0; k < n; k++) {
       wre = w[k]
       wim = w[n - k]
-      t1 = z[a2] * wre + z[a2 + 1] * wim
-      t2 = z[a2 + 1] * wre - z[a2] * wim
-      t5 = z[a3] * wre - z[a3 + 1] * wim
-      t6 = z[a3] * wim + z[a3 + 1] * wre
+      t3 = z[a2]
+      t4 = z[a2 + 1]
+      t1 = t3 * wre + t4 * wim
+      t2 = t4 * wre - t3 * wim
+      t3 = z[a3]
+      t4 = z[a3 + 1]
+      t5 = t3 * wre - t4 * wim
+      t6 = t3 * wim + t4 * wre
       t3 = t5 - t1
       t5 = t5 + t1
       t4 = t2 - t6
@@ -76113,51 +77307,61 @@
   }
 
   // The middle half of the inverse MDCT: n/2 samples of input, n/2 of output.
-  function at3_imdct_half(s, z, o, input, inputPos) {
+  // JS: with reversed, optional, the input is read from its end to its start.
+  function at3_imdct_half(s, z, o, input, inputPos, reversed) {
     var n = 1 << s.mdct_bits
     var n4 = n >> 2
     var n8 = n >> 3
     var revtab = s.revtab
     var tcos = s.tcos
     var tsin = s.tsin
-    var in1 = inputPos
-    var in2 = inputPos + (n >> 1) - 1
+    var in1 = reversed ? inputPos + (n >> 1) - 1 : inputPos
+    var in2 = reversed ? inputPos : inputPos + (n >> 1) - 1
+    var step = reversed ? -2 : 2
     var k
+    var m
     var j
+    var l
     var a
     var b
+    var c
+    var d
     var r0
-    var i0
-    var r1
     var i1
     for (k = 0; k < n4; k++) {
       j = o + revtab[k] * 2
       a = input[in2]
       b = input[in1]
-      z[j] = a * tcos[k] - b * tsin[k]
-      z[j + 1] = a * tsin[k] + b * tcos[k]
-      in1 = in1 + 2
-      in2 -= 2
+      c = tcos[k]
+      d = tsin[k]
+      z[j] = a * c - b * d
+      z[j + 1] = a * d + b * c
+      in1 = in1 + step
+      in2 = in2 - step
     }
     at3_fft_calc(z, o, s.mdct_bits - 2)
-    for (k = 0; k < n8; k++) {
-      a = n8 - k - 1
-      b = n8 + k
-      j = o + a * 2
-      r0 = z[j + 1] * tsin[a] - z[j] * tcos[a]
-      i1 = z[j + 1] * tcos[a] + z[j] * tsin[a]
-      j = o + b * 2
-      r1 = z[j + 1] * tsin[b] - z[j] * tcos[b]
-      i0 = z[j + 1] * tcos[b] + z[j] * tsin[b]
-      z[j] = r1
-      z[j + 1] = i1
-      j = o + a * 2
+    for (k = n8 - 1, m = n8; k >= 0; k = k - 1, m = m + 1) {
+      j = o + k * 2
+      l = o + m * 2
+      a = z[j]
+      b = z[j + 1]
+      c = tcos[k]
+      d = tsin[k]
+      r0 = b * d - a * c
+      i1 = b * c + a * d
+      a = z[l]
+      b = z[l + 1]
+      c = tcos[m]
+      d = tsin[m]
+      z[l] = b * d - a * c
+      z[l + 1] = i1
       z[j] = r0
-      z[j + 1] = i0
+      z[j + 1] = b * c + a * d
     }
   }
 
   // n/2 samples of input, n of output.
+  // eslint-disable-next-line no-unused-vars
   function at3_imdct_calc(s, output, o, input, inputPos) {
     var n = 1 << s.mdct_bits
     var n2 = n >> 1
@@ -76272,13 +77476,44 @@
   }
 
   // Quadrature mirror synthesis filter, inside one buffer.
+  // JS: two steps at once, that have 23 of their 24 pairs of samples in common, and the
+  // window, which is symmetrical, in variables. The order of each sum is that of the
+  // C++. nIn is even.
   function ff_atrac_iqmf(buf, inlo, inhi, nIn, pOut, delayBuf, temp) {
     var win = atrac_qmf_window
+    var end = nIn * 2
     var i
-    var j
     var p1
+    var a
+    var b
     var s1
     var s2
+    var s3
+    var s4
+    var w0
+    var w1
+    var w2
+    var w3
+    var w4
+    var w5
+    var w6
+    var w7
+    var w8
+    var w9
+    var w10
+    var w11
+    var w12
+    var w13
+    var w14
+    var w15
+    var w16
+    var w17
+    var w18
+    var w19
+    var w20
+    var w21
+    var w22
+    var w23
     for (i = 0; i < 46; i++) {
       temp[i] = delayBuf[i]
     }
@@ -76288,18 +77523,182 @@
       temp[46 + 2 * i] = s1 + s2
       temp[47 + 2 * i] = s1 - s2
     }
-    p1 = 0
-    for (j = 0; j < nIn; j++) {
-      s1 = 0.0
-      s2 = 0.0
-      for (i = 0; i < 48; i = i + 2) {
-        s1 = s1 + temp[p1 + i] * win[i]
-        s2 = s2 + temp[p1 + i + 1] * win[i + 1]
-      }
+    w0 = win[0]
+    w1 = win[1]
+    w2 = win[2]
+    w3 = win[3]
+    w4 = win[4]
+    w5 = win[5]
+    w6 = win[6]
+    w7 = win[7]
+    w8 = win[8]
+    w9 = win[9]
+    w10 = win[10]
+    w11 = win[11]
+    w12 = win[12]
+    w13 = win[13]
+    w14 = win[14]
+    w15 = win[15]
+    w16 = win[16]
+    w17 = win[17]
+    w18 = win[18]
+    w19 = win[19]
+    w20 = win[20]
+    w21 = win[21]
+    w22 = win[22]
+    w23 = win[23]
+    for (p1 = 0; p1 < end; p1 = p1 + 4) {
+      a = temp[p1]
+      b = temp[p1 + 1]
+      s1 = 0.0 + a * w0
+      s2 = 0.0 + b * w1
+      a = temp[p1 + 2]
+      b = temp[p1 + 3]
+      s1 = s1 + a * w2
+      s2 = s2 + b * w3
+      s3 = 0.0 + a * w0
+      s4 = 0.0 + b * w1
+      a = temp[p1 + 4]
+      b = temp[p1 + 5]
+      s1 = s1 + a * w4
+      s2 = s2 + b * w5
+      s3 = s3 + a * w2
+      s4 = s4 + b * w3
+      a = temp[p1 + 6]
+      b = temp[p1 + 7]
+      s1 = s1 + a * w6
+      s2 = s2 + b * w7
+      s3 = s3 + a * w4
+      s4 = s4 + b * w5
+      a = temp[p1 + 8]
+      b = temp[p1 + 9]
+      s1 = s1 + a * w8
+      s2 = s2 + b * w9
+      s3 = s3 + a * w6
+      s4 = s4 + b * w7
+      a = temp[p1 + 10]
+      b = temp[p1 + 11]
+      s1 = s1 + a * w10
+      s2 = s2 + b * w11
+      s3 = s3 + a * w8
+      s4 = s4 + b * w9
+      a = temp[p1 + 12]
+      b = temp[p1 + 13]
+      s1 = s1 + a * w12
+      s2 = s2 + b * w13
+      s3 = s3 + a * w10
+      s4 = s4 + b * w11
+      a = temp[p1 + 14]
+      b = temp[p1 + 15]
+      s1 = s1 + a * w14
+      s2 = s2 + b * w15
+      s3 = s3 + a * w12
+      s4 = s4 + b * w13
+      a = temp[p1 + 16]
+      b = temp[p1 + 17]
+      s1 = s1 + a * w16
+      s2 = s2 + b * w17
+      s3 = s3 + a * w14
+      s4 = s4 + b * w15
+      a = temp[p1 + 18]
+      b = temp[p1 + 19]
+      s1 = s1 + a * w18
+      s2 = s2 + b * w19
+      s3 = s3 + a * w16
+      s4 = s4 + b * w17
+      a = temp[p1 + 20]
+      b = temp[p1 + 21]
+      s1 = s1 + a * w20
+      s2 = s2 + b * w21
+      s3 = s3 + a * w18
+      s4 = s4 + b * w19
+      a = temp[p1 + 22]
+      b = temp[p1 + 23]
+      s1 = s1 + a * w22
+      s2 = s2 + b * w23
+      s3 = s3 + a * w20
+      s4 = s4 + b * w21
+      a = temp[p1 + 24]
+      b = temp[p1 + 25]
+      s1 = s1 + a * w23
+      s2 = s2 + b * w22
+      s3 = s3 + a * w22
+      s4 = s4 + b * w23
+      a = temp[p1 + 26]
+      b = temp[p1 + 27]
+      s1 = s1 + a * w21
+      s2 = s2 + b * w20
+      s3 = s3 + a * w23
+      s4 = s4 + b * w22
+      a = temp[p1 + 28]
+      b = temp[p1 + 29]
+      s1 = s1 + a * w19
+      s2 = s2 + b * w18
+      s3 = s3 + a * w21
+      s4 = s4 + b * w20
+      a = temp[p1 + 30]
+      b = temp[p1 + 31]
+      s1 = s1 + a * w17
+      s2 = s2 + b * w16
+      s3 = s3 + a * w19
+      s4 = s4 + b * w18
+      a = temp[p1 + 32]
+      b = temp[p1 + 33]
+      s1 = s1 + a * w15
+      s2 = s2 + b * w14
+      s3 = s3 + a * w17
+      s4 = s4 + b * w16
+      a = temp[p1 + 34]
+      b = temp[p1 + 35]
+      s1 = s1 + a * w13
+      s2 = s2 + b * w12
+      s3 = s3 + a * w15
+      s4 = s4 + b * w14
+      a = temp[p1 + 36]
+      b = temp[p1 + 37]
+      s1 = s1 + a * w11
+      s2 = s2 + b * w10
+      s3 = s3 + a * w13
+      s4 = s4 + b * w12
+      a = temp[p1 + 38]
+      b = temp[p1 + 39]
+      s1 = s1 + a * w9
+      s2 = s2 + b * w8
+      s3 = s3 + a * w11
+      s4 = s4 + b * w10
+      a = temp[p1 + 40]
+      b = temp[p1 + 41]
+      s1 = s1 + a * w7
+      s2 = s2 + b * w6
+      s3 = s3 + a * w9
+      s4 = s4 + b * w8
+      a = temp[p1 + 42]
+      b = temp[p1 + 43]
+      s1 = s1 + a * w5
+      s2 = s2 + b * w4
+      s3 = s3 + a * w7
+      s4 = s4 + b * w6
+      a = temp[p1 + 44]
+      b = temp[p1 + 45]
+      s1 = s1 + a * w3
+      s2 = s2 + b * w2
+      s3 = s3 + a * w5
+      s4 = s4 + b * w4
+      a = temp[p1 + 46]
+      b = temp[p1 + 47]
+      s1 = s1 + a * w1
+      s2 = s2 + b * w0
+      s3 = s3 + a * w3
+      s4 = s4 + b * w2
+      a = temp[p1 + 48]
+      b = temp[p1 + 49]
+      s3 = s3 + a * w1
+      s4 = s4 + b * w0
       buf[pOut] = s2
       buf[pOut + 1] = s1
-      p1 = p1 + 2
-      pOut = pOut + 2
+      buf[pOut + 2] = s4
+      buf[pOut + 3] = s3
+      pOut = pOut + 4
     }
     for (i = 0; i < 46; i++) {
       delayBuf[i] = temp[nIn * 2 + i]
@@ -76387,19 +77786,25 @@
   }
 
   // 512 points IMDCT without overlapping. The odd bands come reversed.
+  // JS: what at3_imdct_calc copies to the ends is multiplied by the window, which is
+  // symmetrical, at the same time.
   function at3_imlt(q, input, pos, output, odd_band) {
+    var win = at3_mdct_window
     var i
-    var t
-    if (odd_band) {
-      for (i = 0; i < 128; i++) {
-        t = input[pos + i]
-        input[pos + i] = input[pos + 255 - i]
-        input[pos + 255 - i] = t
-      }
-    }
-    at3_imdct_calc(q.mdct_ctx, output, 0, input, pos)
-    for (i = 0; i < 512; i++) {
-      output[i] *= at3_mdct_window[i]
+    var a
+    var b
+    var w1
+    var w2
+    at3_imdct_half(q.mdct_ctx, output, 128, input, pos, odd_band)
+    for (i = 0; i < 128; i++) {
+      a = output[255 - i]
+      b = output[256 + i]
+      w1 = win[i]
+      w2 = win[255 - i]
+      output[i] = -a * w1
+      output[255 - i] = a * w2
+      output[256 + i] = b * w2
+      output[511 - i] = b * w1
     }
   }
 
@@ -76410,6 +77815,12 @@
     var vlc = at3_spectral_coeff_tab[selector - 1]
     var i
     var code
+    var b
+    var index
+    var base
+    var table
+    var shift
+    var p
     if (selector === 1) {
       num_codes >>= 1
       for (i = 0; i < num_codes; i++) {
@@ -76428,10 +77839,21 @@
         mantissas[i] = at3_get_sbits(num_bits)
       }
     } else {
+      // JS: at3_get_vlc with the reader in local variables.
+      b = at3_gbBuffer
+      index = at3_gbIndex
+      base = at3_gbBase
+      table = vlc.table
+      shift = 32 - vlc.bits
       for (i = 0; i < num_codes; i++) {
-        code = at3_get_vlc(vlc) + 1
+        p = base + (index >> 3)
+        code = (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]
+        code = table[(code << (index & 7)) >>> shift]
+        index = index + (code & 15)
+        code = (code >> 4) + 1
         mantissas[i] = code & 1 ? -(code >> 1) : code >> 1
       }
+      at3_gbIndex = index
     }
   }
 
@@ -78152,9 +79574,6 @@
   }
 
   function ff_atrac3p_init_wave_synth() {
-    var c1 = at3p_ipqf_coeffs1
-    var c
-    var t
     var i
     at3p_sine_64 = at3p_sine_window_init(64)
     at3p_sine_128 = at3p_sine_window_init(128)
@@ -78170,18 +79589,7 @@
     for (i = 0; i < 64; i++) {
       at3p_amp_sf_tab[i] = Math.pow(2, (i - 3) / 4.0)
     }
-    // The four coefficients that ff_atrac3p_ipqf uses together. The second half
-    // of the filter is the first one backwards, half of it negated.
-    at3p_ipqf_coeffs = new Float32Array(8 * 12 * 4)
-    for (c = 0; c < 8; c++) {
-      for (t = 0; t < 12; t++) {
-        i = (c * 12 + t) * 4
-        at3p_ipqf_coeffs[i] = c1[t * 16 + c]
-        at3p_ipqf_coeffs[i + 1] = -c1[(11 - t) * 16 + 15 - c]
-        at3p_ipqf_coeffs[i + 2] = c1[t * 16 + 15 - c]
-        at3p_ipqf_coeffs[i + 3] = c1[(11 - t) * 16 + c]
-      }
-    }
+    at3p_ipqf_coeffs = new Float32Array(at3p_ipqf_coeffs1)
   }
 
   // The bitstream. In these functions chan is the channel to decode, and ref
@@ -78614,7 +80022,9 @@
     var j
     var p
     var val
+    var word
     var cf
+    var sign
     while (pos < end) {
       if (group_size !== 1) {
         val = (b[base + (index >> 3)] >> (7 - (index & 7))) & 1
@@ -78626,23 +80036,31 @@
       }
       for (j = 0; j < group_size; j++) {
         p = base + (index >> 3)
-        val = (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]
-        val = table[(val << (index & 7)) >>> tableShift]
+        word = (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]
+        word <<= index & 7
+        val = table[word >>> tableShift]
+        word <<= val & 15
         index = index + (val & 15)
         val >>= 4
-        for (i = 0; i < num_coeffs; i++) {
-          cf = val & bitmask
-          if (is_signed) {
-            cf = (cf << shift) >> shift
-          } else if (cf) {
-            if ((b[base + (index >> 3)] >> (7 - (index & 7))) & 1) {
-              cf = -cf
-            }
-            index = index + 1
+        if (is_signed) {
+          for (i = 0; i < num_coeffs; i++) {
+            out[pos] = (val << shift) >> shift
+            pos = pos + 1
+            val >>= bits
           }
-          out[pos] = cf
-          pos = pos + 1
-          val >>= bits
+        } else {
+          // The sign of each one that is not 0 follows the code: 7 + 15 + 4 bits at
+          // most, all in word. Without branches, which would go wrong half the times.
+          for (i = 0; i < num_coeffs; i++) {
+            cf = val & bitmask
+            sign = word >> 31
+            out[pos] = (cf ^ sign) - sign
+            cf = (0 - cf) >>> 31 // 1 if there was a sign
+            word <<= cf
+            index = index + cf
+            pos = pos + 1
+            val >>= bits
+          }
         }
       }
     }
@@ -79578,91 +80996,383 @@
   // IMDCT and windowing without overlapping. The odd subbands come reversed.
   // There are two windows: a sine of size 256, or a steep one, a sine of size
   // 128 between 32 zeros and 32 ones. wind_id tells that of each half.
+  // JS: what at3_imdct_calc copies to the ends is multiplied by the window at the same
+  // time.
   function ff_atrac3p_imdct(mdct_ctx, pIn, pos, pOut, wind_id, sb) {
     var sin64 = at3p_sine_64
     var s128 = at3p_sine_128
     var i
     var t
-    if (sb & 1) {
-      for (i = 0; i < 64; i++) {
-        t = pIn[pos + i]
-        pIn[pos + i] = pIn[pos + 127 - i]
-        pIn[pos + 127 - i] = t
-      }
-    }
-    at3_imdct_calc(mdct_ctx, pOut, 0, pIn, pos)
+    var w1
+    var w2
+    at3_imdct_half(mdct_ctx, pOut, 64, pIn, pos, sb & 1)
     if (wind_id & 2) {
       for (i = 0; i < 32; i++) {
+        t = pOut[95 - i]
         pOut[i] = 0
-      }
-      for (i = 0; i < 64; i++) {
-        pOut[32 + i] *= sin64[i]
+        pOut[32 + i] = -t * sin64[i]
+        pOut[95 - i] = t * sin64[63 - i]
       }
     } else {
-      for (i = 0; i < 128; i++) {
-        pOut[i] *= s128[i]
+      for (i = 0; i < 64; i++) {
+        t = pOut[127 - i]
+        w1 = s128[i]
+        w2 = s128[127 - i]
+        pOut[i] = -t * w1
+        pOut[127 - i] = t * w2
       }
     }
     if (wind_id & 1) {
-      for (i = 0; i < 64; i++) {
-        pOut[160 + i] *= sin64[63 - i]
-      }
-      for (i = 224; i < 256; i++) {
-        pOut[i] = 0
+      for (i = 0; i < 32; i++) {
+        t = pOut[160 + i]
+        pOut[160 + i] = t * sin64[63 - i]
+        pOut[223 - i] = t * sin64[i]
+        pOut[224 + i] = 0
       }
     } else {
-      for (i = 0; i < 128; i++) {
-        pOut[128 + i] *= s128[127 - i]
+      for (i = 0; i < 64; i++) {
+        t = pOut[128 + i]
+        w1 = s128[i]
+        w2 = s128[127 - i]
+        pOut[128 + i] = t * w2
+        pOut[255 - i] = t * w1
       }
     }
   }
 
-  var at3p_idct_in = new Float32Array(16)
-  var at3p_idct_out = new Float32Array(16)
+  // The samples of the 16 subbands, in the time domain, are in lines of 152: the last
+  // 24 of the previous frame, that ff_atrac3p_ipqf puts there, and the 128 of this one.
+  var AT3P_LINE = 152
+  var AT3P_LINE_PAST = 24
 
-  // Subband synthesis filter. The history has, for each of 8 columns, the last
-  // 24 samples written twice in a row, so that the 12 taps are never cut.
-  function ff_atrac3p_ipqf(dct_ctx, hist, input, out) {
-    var idct_in = at3p_idct_in
-    var idct_out = at3p_idct_out
-    var coeffs = at3p_ipqf_coeffs
-    var buf1 = hist.buf1
-    var buf2 = hist.buf2
-    var pos = hist.pos
-    var s
-    var i
-    var c
-    var h
-    var end
+  // at3_imdct_half of 16 values for each of the 128 samples of the lines, in place.
+  // JS: written out, with the same operations and rounded at the same places.
+  function at3p_ipqf_idct(dct_ctx, buf) {
+    var tcos = dct_ctx.tcos
+    var tsin = dct_ctx.tsin
+    var c0 = tcos[0]
+    var c1 = tcos[1]
+    var c2 = tcos[2]
+    var c3 = tcos[3]
+    var c4 = tcos[4]
+    var c5 = tcos[5]
+    var c6 = tcos[6]
+    var c7 = tcos[7]
+    var s0 = tsin[0]
+    var s1 = tsin[1]
+    var s2 = tsin[2]
+    var s3 = tsin[3]
+    var s4 = tsin[4]
+    var s5 = tsin[5]
+    var s6 = tsin[6]
+    var s7 = tsin[7]
+    var end = AT3P_LINE
+    var j
+    var z0
+    var z1
+    var z2
+    var z3
+    var z4
+    var z5
+    var z6
+    var z7
+    var z8
+    var z9
+    var z10
+    var z11
+    var z12
+    var z13
+    var z14
+    var z15
     var a
     var b
+    var t1
+    var t2
+    var t3
+    var t4
+    var t5
+    var t6
+    var t7
+    var t8
+    var r5
+    var i5
+    var r7
+    var i7
+    for (j = AT3P_LINE_PAST; j < end; j++) {
+      a = buf[j + 2280]
+      b = buf[j]
+      z0 = fround(a * c0 - b * s0)
+      z1 = fround(a * s0 + b * c0)
+      a = buf[j + 1976]
+      b = buf[j + 304]
+      z12 = fround(a * c1 - b * s1)
+      z13 = fround(a * s1 + b * c1)
+      a = buf[j + 1672]
+      b = buf[j + 608]
+      z6 = fround(a * c2 - b * s2)
+      z7 = fround(a * s2 + b * c2)
+      a = buf[j + 1368]
+      b = buf[j + 912]
+      z10 = fround(a * c3 - b * s3)
+      z11 = fround(a * s3 + b * c3)
+      a = buf[j + 1064]
+      b = buf[j + 1216]
+      z2 = fround(a * c4 - b * s4)
+      z3 = fround(a * s4 + b * c4)
+      a = buf[j + 760]
+      b = buf[j + 1520]
+      z14 = fround(a * c5 - b * s5)
+      z15 = fround(a * s5 + b * c5)
+      a = buf[j + 456]
+      b = buf[j + 1824]
+      z4 = fround(a * c6 - b * s6)
+      z5 = fround(a * s6 + b * c6)
+      a = buf[j + 152]
+      b = buf[j + 2128]
+      z8 = fround(a * c7 - b * s7)
+      z9 = fround(a * s7 + b * c7)
+      // at3_fft8
+      r5 = z8 - z10
+      i5 = z9 - z11
+      r7 = z12 - z14
+      i7 = z13 - z15
+      t3 = z0 - z2
+      t1 = z0 + z2
+      t8 = z6 - z4
+      t6 = z6 + z4
+      t4 = z1 - z3
+      t2 = z1 + z3
+      t7 = z5 - z7
+      t5 = z5 + z7
+      z0 = fround(t1 + t6)
+      z1 = fround(t2 + t5)
+      z2 = fround(t3 + t7)
+      z3 = fround(t4 + t8)
+      z4 = fround(t1 - t6)
+      z5 = fround(t2 - t5)
+      z6 = fround(t3 - t7)
+      z7 = fround(t4 - t8)
+      t1 = z8 + z10
+      t2 = z9 + z11
+      t5 = z12 + z14
+      t6 = z13 + z15
+      t3 = t5 - t1
+      t4 = t2 - t6
+      t5 = t5 + t1
+      t6 = t6 + t2
+      z8 = fround(z0 - t5)
+      z0 = fround(z0 + t5)
+      z9 = fround(z1 - t6)
+      z1 = fround(z1 + t6)
+      z12 = fround(z4 - t4)
+      z4 = fround(z4 + t4)
+      z13 = fround(z5 - t3)
+      z5 = fround(z5 + t3)
+      t1 = (r5 + i5) * Math.SQRT1_2
+      t2 = (i5 - r5) * Math.SQRT1_2
+      t5 = (r7 - i7) * Math.SQRT1_2
+      t6 = (r7 + i7) * Math.SQRT1_2
+      t3 = t5 - t1
+      t5 = t5 + t1
+      t4 = t2 - t6
+      t6 = t6 + t2
+      z10 = fround(z2 - t5)
+      z2 = fround(z2 + t5)
+      z11 = fround(z3 - t6)
+      z3 = fround(z3 + t6)
+      z14 = fround(z6 - t4)
+      z6 = fround(z6 + t4)
+      z15 = fround(z7 - t3)
+      z7 = fround(z7 + t3)
+      // the last rotation
+      buf[j] = z1 * s0 - z0 * c0
+      buf[j + 152] = z15 * c7 + z14 * s7
+      buf[j + 304] = z3 * s1 - z2 * c1
+      buf[j + 456] = z13 * c6 + z12 * s6
+      buf[j + 608] = z5 * s2 - z4 * c2
+      buf[j + 760] = z11 * c5 + z10 * s5
+      buf[j + 912] = z7 * s3 - z6 * c3
+      buf[j + 1064] = z9 * c4 + z8 * s4
+      buf[j + 1216] = z9 * s4 - z8 * c4
+      buf[j + 1368] = z7 * c3 + z6 * s3
+      buf[j + 1520] = z11 * s5 - z10 * c5
+      buf[j + 1672] = z5 * c2 + z4 * s2
+      buf[j + 1824] = z13 * s6 - z12 * c6
+      buf[j + 1976] = z3 * c1 + z2 * s1
+      buf[j + 2128] = z15 * s7 - z14 * c7
+      buf[j + 2280] = z1 * c0 + z0 * s0
+    }
+  }
+
+  // Subband synthesis filter: 12 taps for each half of the output of the IDCT. The
+  // second half of the coefficients is the first one backwards, half of it negated.
+  // JS: a column at a time, with its 24 coefficients in variables, and two samples at
+  // once (s and s + 2), that have 11 of their 12 taps in common. The order of each sum
+  // is that of the C++. input is lost.
+  function ff_atrac3p_ipqf(dct_ctx, hist, input, out) {
+    var coeffs = at3p_ipqf_coeffs
+    var s
+    var i
+    var k
+    var g
+    var h
+    var p0
+    var p1
+    var p2
+    var p3
+    var p4
+    var p5
+    var p6
+    var p7
+    var p8
+    var p9
+    var p10
+    var p11
+    var q0
+    var q1
+    var q2
+    var q3
+    var q4
+    var q5
+    var q6
+    var q7
+    var q8
+    var q9
+    var q10
+    var q11
+    var a
+    var b
+    var c
+    var d
     var sum1
     var sum2
-    for (s = 0; s < ATRAC3P_SUBBAND_SAMPLES; s++) {
-      for (i = 0; i < ATRAC3P_SUBBANDS; i++) {
-        idct_in[i] = input[i * ATRAC3P_SUBBAND_SAMPLES + s]
+    var sum3
+    var sum4
+    for (k = 0; k < ATRAC3P_SUBBANDS; k++) {
+      g = k * AT3P_LINE
+      h = k * AT3P_LINE_PAST
+      for (i = 0; i < AT3P_LINE_PAST; i++) {
+        input[g + i] = hist[h + i]
       }
-      at3_imdct_half(dct_ctx, idct_out, 0, idct_in, 0)
-      c = 0
-      for (i = 0; i < 8; i++) {
-        h = i * 48 + pos
-        buf1[h] = buf1[h + 24] = idct_out[i + 8]
-        buf2[h] = buf2[h + 24] = idct_out[7 - i]
-        sum1 = 0.0
-        sum2 = 0.0
-        for (end = h + 24; h < end; h = h + 2) {
-          a = buf1[h]
-          b = buf2[h + 1]
-          sum1 = sum1 + (a * coeffs[c] + b * coeffs[c + 1])
-          sum2 = sum2 + (a * coeffs[c + 2] + b * coeffs[c + 3])
-          c = c + 4
-        }
-        out[s * 16 + i] = sum1
-        out[s * 16 + 15 - i] = sum2
-      }
-      pos = pos ? pos - 1 : 23
     }
-    hist.pos = pos
+    at3p_ipqf_idct(dct_ctx, input)
+    for (i = 0; i < 8; i++) {
+      p0 = coeffs[i]
+      p1 = coeffs[16 + i]
+      p2 = coeffs[32 + i]
+      p3 = coeffs[48 + i]
+      p4 = coeffs[64 + i]
+      p5 = coeffs[80 + i]
+      p6 = coeffs[96 + i]
+      p7 = coeffs[112 + i]
+      p8 = coeffs[128 + i]
+      p9 = coeffs[144 + i]
+      p10 = coeffs[160 + i]
+      p11 = coeffs[176 + i]
+      q0 = coeffs[15 - i]
+      q1 = coeffs[31 - i]
+      q2 = coeffs[47 - i]
+      q3 = coeffs[63 - i]
+      q4 = coeffs[79 - i]
+      q5 = coeffs[95 - i]
+      q6 = coeffs[111 - i]
+      q7 = coeffs[127 - i]
+      q8 = coeffs[143 - i]
+      q9 = coeffs[159 - i]
+      q10 = coeffs[175 - i]
+      q11 = coeffs[191 - i]
+      // 0, 1, 4, 5, 8, 9...
+      for (s = 0; s < ATRAC3P_SUBBAND_SAMPLES; s = s + (s & 1 ? 3 : 1)) {
+        g = (i + 8) * AT3P_LINE + AT3P_LINE_PAST + s
+        h = (7 - i) * AT3P_LINE + AT3P_LINE_PAST - 1 + s
+        a = input[g + 2]
+        b = input[h + 2]
+        c = input[g]
+        d = input[h]
+        sum3 = 0.0 + (a * p0 - b * q11)
+        sum4 = 0.0 + (a * q0 + b * p11)
+        sum1 = 0.0 + (c * p0 - d * q11)
+        sum2 = 0.0 + (c * q0 + d * p11)
+        sum3 = sum3 + (c * p1 - d * q10)
+        sum4 = sum4 + (c * q1 + d * p10)
+        a = input[g - 2]
+        b = input[h - 2]
+        sum1 = sum1 + (a * p1 - b * q10)
+        sum2 = sum2 + (a * q1 + b * p10)
+        sum3 = sum3 + (a * p2 - b * q9)
+        sum4 = sum4 + (a * q2 + b * p9)
+        c = input[g - 4]
+        d = input[h - 4]
+        sum1 = sum1 + (c * p2 - d * q9)
+        sum2 = sum2 + (c * q2 + d * p9)
+        sum3 = sum3 + (c * p3 - d * q8)
+        sum4 = sum4 + (c * q3 + d * p8)
+        a = input[g - 6]
+        b = input[h - 6]
+        sum1 = sum1 + (a * p3 - b * q8)
+        sum2 = sum2 + (a * q3 + b * p8)
+        sum3 = sum3 + (a * p4 - b * q7)
+        sum4 = sum4 + (a * q4 + b * p7)
+        c = input[g - 8]
+        d = input[h - 8]
+        sum1 = sum1 + (c * p4 - d * q7)
+        sum2 = sum2 + (c * q4 + d * p7)
+        sum3 = sum3 + (c * p5 - d * q6)
+        sum4 = sum4 + (c * q5 + d * p6)
+        a = input[g - 10]
+        b = input[h - 10]
+        sum1 = sum1 + (a * p5 - b * q6)
+        sum2 = sum2 + (a * q5 + b * p6)
+        sum3 = sum3 + (a * p6 - b * q5)
+        sum4 = sum4 + (a * q6 + b * p5)
+        c = input[g - 12]
+        d = input[h - 12]
+        sum1 = sum1 + (c * p6 - d * q5)
+        sum2 = sum2 + (c * q6 + d * p5)
+        sum3 = sum3 + (c * p7 - d * q4)
+        sum4 = sum4 + (c * q7 + d * p4)
+        a = input[g - 14]
+        b = input[h - 14]
+        sum1 = sum1 + (a * p7 - b * q4)
+        sum2 = sum2 + (a * q7 + b * p4)
+        sum3 = sum3 + (a * p8 - b * q3)
+        sum4 = sum4 + (a * q8 + b * p3)
+        c = input[g - 16]
+        d = input[h - 16]
+        sum1 = sum1 + (c * p8 - d * q3)
+        sum2 = sum2 + (c * q8 + d * p3)
+        sum3 = sum3 + (c * p9 - d * q2)
+        sum4 = sum4 + (c * q9 + d * p2)
+        a = input[g - 18]
+        b = input[h - 18]
+        sum1 = sum1 + (a * p9 - b * q2)
+        sum2 = sum2 + (a * q9 + b * p2)
+        sum3 = sum3 + (a * p10 - b * q1)
+        sum4 = sum4 + (a * q10 + b * p1)
+        c = input[g - 20]
+        d = input[h - 20]
+        sum1 = sum1 + (c * p10 - d * q1)
+        sum2 = sum2 + (c * q10 + d * p1)
+        sum3 = sum3 + (c * p11 - d * q0)
+        sum4 = sum4 + (c * q11 + d * p0)
+        a = input[g - 22]
+        b = input[h - 22]
+        sum1 = sum1 + (a * p11 - b * q0)
+        sum2 = sum2 + (a * q11 + b * p0)
+        k = s * 16
+        out[k + i] = sum1
+        out[k + 15 - i] = sum2
+        out[k + 32 + i] = sum3
+        out[k + 47 - i] = sum4
+      }
+    }
+    for (k = 0; k < ATRAC3P_SUBBANDS; k++) {
+      g = k * AT3P_LINE + ATRAC3P_SUBBAND_SAMPLES
+      h = k * AT3P_LINE_PAST
+      for (i = 0; i < AT3P_LINE_PAST; i++) {
+        hist[h + i] = input[g + i]
+      }
+    }
   }
 
   // atrac3plusdec.cpp
@@ -79721,7 +81431,7 @@
         new Float32Array(ATRAC3P_FRAME_SAMPLES),
         new Float32Array(ATRAC3P_FRAME_SAMPLES),
       ]
-      at3p_time_buf = new Float32Array(ATRAC3P_FRAME_SAMPLES)
+      at3p_time_buf = new Float32Array(ATRAC3P_SUBBANDS * AT3P_LINE)
       at3p_mdct_buf = new Float32Array(ATRAC3P_SUBBAND_SAMPLES * 2)
     }
     ctx = {
@@ -79754,11 +81464,7 @@
     }
     for (i = 0; i < channels; i++) {
       ctx.ch_unit.prev_buf.push(new Float32Array(ATRAC3P_FRAME_SAMPLES))
-      ctx.ch_unit.ipqf_ctx.push({
-        buf1: new Float32Array(8 * 48),
-        buf2: new Float32Array(8 * 48),
-        pos: 0,
-      })
+      ctx.ch_unit.ipqf_ctx.push(new Float32Array(ATRAC3P_SUBBANDS * AT3P_LINE_PAST))
     }
     return ctx
   }
@@ -79775,6 +81481,8 @@
     var sb
     var i
     var q
+    var spectrum
+    var end
     if (unit.mute_flag) {
       for (ch = 0; ch < num_channels; ch++) {
         fillArray(ctx.samples[ch], 0)
@@ -79796,14 +81504,16 @@
     for (ch = 0; ch < num_channels; ch++) {
       chan = unit.channels[ch]
       out = ctx.samples[ch]
+      spectrum = chan.spectrum
       fillArray(out, 0)
       for (qu = 0; qu < unit.used_quant_units; qu++) {
         if (chan.qu_wordlen[qu] > 0) {
           q =
             av_atrac3p_sf_tab[chan.qu_sf_idx[qu]] *
             av_atrac3p_mant_tab[chan.qu_wordlen[qu]]
-          for (i = qu_pos[qu]; i < qu_pos[qu + 1]; i++) {
-            out[i] = chan.spectrum[i] * q
+          end = qu_pos[qu + 1]
+          for (i = qu_pos[qu]; i < end; i++) {
+            out[i] = spectrum[i] * q
           }
         }
       }
@@ -79813,19 +81523,30 @@
     }
     if (unit.unit_type === CH_UNIT_STEREO) {
       for (sb = 0; sb < unit.num_coded_subbands; sb++) {
-        i = sb * ATRAC3P_SUBBAND_SAMPLES
-        for (; i < (sb + 1) * ATRAC3P_SUBBAND_SAMPLES; i++) {
-          if (unit.swap_channels[sb]) {
+        end = (sb + 1) * ATRAC3P_SUBBAND_SAMPLES
+        if (unit.swap_channels[sb]) {
+          for (i = end - ATRAC3P_SUBBAND_SAMPLES; i < end; i++) {
             q = a[i]
             a[i] = b[i]
             b[i] = q
           }
-          if (unit.negate_coeffs[sb]) {
+        }
+        if (unit.negate_coeffs[sb]) {
+          for (i = end - ATRAC3P_SUBBAND_SAMPLES; i < end; i++) {
             b[i] = -b[i]
           }
         }
       }
     }
+  }
+
+  // Whether a subband has nothing. Nearly always the first line says no.
+  function at3p_is_silent(p, pos) {
+    var end = pos + ATRAC3P_SUBBAND_SAMPLES
+    while (pos < end && p[pos] === 0) {
+      pos = pos + 1
+    }
+    return pos === end
   }
 
   function at3p_reconstruct_frame(ctx, unit, num_channels, out_data) {
@@ -79840,14 +81561,20 @@
       chan = unit.channels[ch]
       prev = unit.prev_buf[ch]
       for (sb = 0; sb < unit.num_subbands; sb++) {
-        ff_atrac3p_imdct(
-          ctx.mdct_ctx,
-          ctx.samples[ch],
-          sb * N,
-          ctx.mdct_buf,
-          (chan.wnd_shape_prev[sb] << 1) + chan.wnd_shape[sb],
-          sb
-        )
+        if (at3p_is_silent(ctx.samples[ch], sb * N)) {
+          // JS: the IMDCT would give zeros too. Some would be -0, which changes no
+          // sample: the sums of ff_atrac3p_ipqf start at 0, and are never -0.
+          fillArray(ctx.mdct_buf, 0)
+        } else {
+          ff_atrac3p_imdct(
+            ctx.mdct_ctx,
+            ctx.samples[ch],
+            sb * N,
+            ctx.mdct_buf,
+            (chan.wnd_shape_prev[sb] << 1) + chan.wnd_shape[sb],
+            sb
+          )
+        }
         ff_atrac_gain_compensation(
           ctx.gainc_ctx,
           ctx.mdct_buf,
@@ -79860,17 +81587,23 @@
           sb * AT3_GAIN_SIZE,
           N,
           time_buf,
-          sb * N
+          sb * AT3P_LINE + AT3P_LINE_PAST
         )
       }
       // the subbands that are not used
       fillArray(prev, 0, unit.num_subbands * N)
-      fillArray(time_buf, 0, unit.num_subbands * N)
+      fillArray(time_buf, 0, unit.num_subbands * AT3P_LINE)
       if (unit.waves_info.tones_present || unit.waves_info_prev.tones_present) {
         for (sb = 0; sb < unit.num_subbands; sb++) {
           t = sb * AT3P_WAVES_SIZE + AT3P_NUM_WAVS
           if (chan.tones_info[t] || chan.tones_info_prev[t]) {
-            ff_atrac3p_generate_tones(unit, ch, sb, time_buf, sb * N)
+            ff_atrac3p_generate_tones(
+              unit,
+              ch,
+              sb,
+              time_buf,
+              sb * AT3P_LINE + AT3P_LINE_PAST
+            )
           }
         }
       }
@@ -91039,6 +92772,10 @@
     var end
     // The end of the data closes the last unit.
     while (i <= n) {
+      // A start code can not begin in the two bytes before one above 1, nor in it.
+      while (i + 2 < n && data[i + 2] > 1) {
+        i = i + 3
+      }
       if (
         i === n ||
         (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && i + 3 < n)
@@ -92887,15 +94624,71 @@
     }
   }
 
+  // The rows y, which is even, and y + 1, that share their chroma. x and width are
+  // even too. o and o2 are where they go.
+  function sws_Rows32(out, o, o2, planes, x, y, width) {
+    var tables = sws_getTables(GE_CMODE_32BIT_ABGR8888)
+    var luma = tables.luma
+    var rV = tables.rV
+    var gU = tables.gU
+    var gV = tables.gV
+    var bU = tables.bU
+    var data = planes.data
+    var step = planes.cStep | 0
+    var chroma = (y >> 1) * planes.cStride + (x >> 1) * step
+    var cb = (planes.cbOffset + chroma) | 0
+    var cr = (planes.crOffset + chroma) | 0
+    var at = (planes.yOffset + y * planes.yStride + x) | 0
+    var at2 = (at + planes.yStride) | 0
+    var end = (at + width) | 0
+    var red = SWS_YOFFS
+    var green = SWS_YOFFS + SWS_LUMA
+    var blue = SWS_YOFFS + SWS_LUMA * 2
+    var r
+    var g
+    var b
+    var u
+    var v
+    for (; at < end; at = (at + 2) | 0) {
+      u = data[cb]
+      v = data[cr]
+      r = (red + rV[v]) | 0
+      g = (green + gU[u] + gV[v]) | 0
+      b = (blue + bU[u]) | 0
+      v = data[at]
+      out[o] = luma[(r + v) | 0] | luma[(g + v) | 0] | luma[(b + v) | 0]
+      v = data[(at + 1) | 0]
+      out[(o + 1) | 0] = luma[(r + v) | 0] | luma[(g + v) | 0] | luma[(b + v) | 0]
+      v = data[at2]
+      out[o2] = luma[(r + v) | 0] | luma[(g + v) | 0] | luma[(b + v) | 0]
+      v = data[(at2 + 1) | 0]
+      out[(o2 + 1) | 0] = luma[(r + v) | 0] | luma[(g + v) | 0] | luma[(b + v) | 0]
+      cb = (cb + step) | 0
+      cr = (cr + step) | 0
+      at2 = (at2 + 2) | 0
+      o = (o + 2) | 0
+      o2 = (o2 + 2) | 0
+    }
+  }
+
   var ff_dither_2x2_4 = [1, 3, 2, 0]
   var ff_dither_2x2_8 = [6, 2, 0, 4]
   var ff_dither_4x4_16 = [8, 4, 11, 7, 2, 14, 1, 13, 10, 6, 9, 5, 0, 12, 3, 15]
+
+  // For the row being done: 4 of red, 4 of green and 4 of blue, by the two low bits
+  // of x. Each one is the dither and the start of its table.
+  var sws_dither = new Int32Array(12)
 
   // JS: swscale leaves the columns after the last multiple of 8 as they were in its
   // buffer. No video has them.
   function sws_Row16(out, o, pixelMode, planes, x, y, width) {
     var tables = sws_getTables(pixelMode)
     var luma = tables.luma
+    var rV = tables.rV
+    var gU = tables.gU
+    var gV = tables.gV
+    var bU = tables.bU
+    var dither = sws_dither
     var data = planes.data
     var at = planes.yOffset + y * planes.yStride
     var chroma = (y >> 1) * planes.cStride
@@ -92906,30 +94699,44 @@
     var row = (y & 1) << 1
     var u
     var v
-    var r
-    var g
-    var b
-    for (; x < end; x++) {
+    var r = 0
+    var g = 0
+    var b = 0
+    var i
+    var c = -1
+    for (i = 0; i < 4; i++) {
       if (pixelMode === GE_CMODE_16BIT_BGR5650) {
-        r = ff_dither_2x2_8[row | (x & 1)]
-        g = ff_dither_2x2_4[row | (x & 1)]
-        b = ff_dither_2x2_8[(row ^ 2) | (x & 1)]
+        r = ff_dither_2x2_8[row | (i & 1)]
+        g = ff_dither_2x2_4[row | (i & 1)]
+        b = ff_dither_2x2_8[(row ^ 2) | (i & 1)]
       } else if (pixelMode === GE_CMODE_16BIT_ABGR5551) {
-        r = ff_dither_2x2_8[row | (x & 1)]
-        g = ff_dither_2x2_8[row | (~x & 1)]
-        b = ff_dither_2x2_8[(row ^ 2) | (x & 1)]
+        r = ff_dither_2x2_8[row | (i & 1)]
+        g = ff_dither_2x2_8[row | (~i & 1)]
+        b = ff_dither_2x2_8[(row ^ 2) | (i & 1)]
       } else {
-        r = ff_dither_4x4_16[((y & 3) << 2) | (x & 3)]
+        r = ff_dither_4x4_16[((y & 3) << 2) | i]
         g = r
         b = r
       }
-      u = data[cb + (x >> 1) * step]
-      v = data[cr + (x >> 1) * step]
-      r = SWS_YOFFS + r + tables.rV[v]
-      g = SWS_YOFFS + SWS_LUMA + g + tables.gU[u] + tables.gV[v]
-      b = SWS_YOFFS + SWS_LUMA * 2 + b + tables.bU[u]
+      dither[i] = SWS_YOFFS + r
+      dither[4 + i] = SWS_YOFFS + SWS_LUMA + g
+      dither[8 + i] = SWS_YOFFS + SWS_LUMA * 2 + b
+    }
+    for (; x < end; x++) {
+      if (x >> 1 !== c) {
+        c = x >> 1
+        u = data[cb + c * step]
+        v = data[cr + c * step]
+        r = rV[v]
+        g = gU[u] + gV[v]
+        b = bU[u]
+      }
+      i = x & 3
       v = data[at + x]
-      out[o] = luma[r + v] | luma[g + v] | luma[b + v]
+      out[o] =
+        luma[dither[i] + r + v] |
+        luma[dither[4 + i] + g + v] |
+        luma[dither[8 + i] + b + v]
       o = o + 1
     }
   }
@@ -92952,9 +94759,15 @@
     var bpp = pixelMode === GE_CMODE_32BIT_ABGR8888 ? 4 : 2
     var row32 = swscale ? sws_Row32 : csc_Row32
     var row16 = swscale ? sws_Row16 : csc_Row16
+    var rows32 = swscale ? sws_Rows32 : csc_Rows32
     var views = scratch || { words: HEAP32, halves: HEAPU16 }
+    var whole =
+      !!scratch ||
+      memory_isWhole(dest, ((rangeHeight - 1) * destStride + rangeWidth) * bpp)
+    var pairs = whole && bpp === 4 && ((rangeX | rangeWidth) & 1) === 0
     var y
     var addr
+    var next
     var out
     var o
     for (y = 0; y < rangeHeight; y++) {
@@ -92962,9 +94775,31 @@
       if (!scratch) {
         addr = Memory_Offset(dest + addr)
       }
+      if (
+        pairs &&
+        (addr & 3) === 0 &&
+        ((rangeY + y) & 1) === 0 &&
+        y + 1 < rangeHeight
+      ) {
+        next = (y + 1) * destStride * 4
+        if (!scratch) {
+          next = Memory_Offset(dest + next)
+        }
+        rows32(
+          views.words,
+          addr >> 2,
+          next >> 2,
+          planes,
+          rangeX,
+          rangeY + y,
+          rangeWidth
+        )
+        y = y + 1
+        continue
+      }
       out = views
       o = addr
-      if (addr & (bpp - 1)) {
+      if (addr & (bpp - 1) || !whole) {
         if (!csc_row || csc_row.bytes.length < rangeWidth * bpp) {
           csc_row = csc_Views(rangeWidth * bpp)
         }
@@ -92977,7 +94812,7 @@
         row16(out.halves, o >> 1, pixelMode, planes, rangeX, rangeY + y, rangeWidth)
       }
       if (out === csc_row) {
-        HEAPU8.set(csc_row.bytes.subarray(0, rangeWidth * bpp), addr)
+        memory_set(addr, csc_row.bytes.subarray(0, rangeWidth * bpp))
       }
     }
   }
@@ -93018,6 +94853,59 @@
     }
   }
 
+  // The rows y, which is even, and y + 1, that share their chroma. x and width are
+  // even too. o and o2 are where they go. The sums are those of csc_Row32, with the
+  // constants (the 16 of the luma, the 128 of the chroma) taken together.
+  function csc_Rows32(out, o, o2, planes, x, y, width) {
+    var clamp = csc_clamp
+    var data = planes.data
+    var step = planes.cStep | 0
+    var chroma = (y >> 1) * planes.cStride + (x >> 1) * step
+    var cb = (planes.cbOffset + chroma) | 0
+    var cr = (planes.crOffset + chroma) | 0
+    var at = (planes.yOffset + y * planes.yStride + x) | 0
+    var at2 = (at + planes.yStride) | 0
+    var end = (at + width) | 0
+    var r
+    var g
+    var b
+    var c
+    var u
+    var v
+    for (; at < end; at = (at + 2) | 0) {
+      u = data[cb]
+      v = data[cr]
+      r = (409 * v + 41312) | 0
+      g = (133088 - 100 * u - 208 * v) | 0
+      b = (516 * u + 27616) | 0
+      c = 298 * data[at]
+      out[o] =
+        clamp[(c + r) >> 8] |
+        (clamp[(c + g) >> 8] << 8) |
+        (clamp[(c + b) >> 8] << 16)
+      c = 298 * data[(at + 1) | 0]
+      out[(o + 1) | 0] =
+        clamp[(c + r) >> 8] |
+        (clamp[(c + g) >> 8] << 8) |
+        (clamp[(c + b) >> 8] << 16)
+      c = 298 * data[at2]
+      out[o2] =
+        clamp[(c + r) >> 8] |
+        (clamp[(c + g) >> 8] << 8) |
+        (clamp[(c + b) >> 8] << 16)
+      c = 298 * data[(at2 + 1) | 0]
+      out[(o2 + 1) | 0] =
+        clamp[(c + r) >> 8] |
+        (clamp[(c + g) >> 8] << 8) |
+        (clamp[(c + b) >> 8] << 16)
+      cb = (cb + step) | 0
+      cr = (cr + step) | 0
+      at2 = (at2 + 2) | 0
+      o = (o + 2) | 0
+      o2 = (o2 + 2) | 0
+    }
+  }
+
   function csc_Row16(out, o, pixelMode, planes, x, y, width) {
     var clamp = csc_clamp
     var data = planes.data
@@ -93034,14 +94922,24 @@
     var d
     var e
     var at
+    var red = 0
+    var green = 0
+    var blue = 0
+    var fresh = true
     for (; x < end; x++) {
-      at = (x >> 1) * step
-      d = data[cb + at] - 128
-      e = data[cr + at] - 128
-      c = 298 * (data[luma + x] - 16) + 98432
-      r = clamp[(c + 409 * e) >> 8]
-      g = clamp[(c - 100 * d - 208 * e) >> 8]
-      b = clamp[(c + 516 * d) >> 8]
+      if (fresh || (x & 1) === 0) {
+        at = (x >> 1) * step
+        d = data[cb + at] - 128
+        e = data[cr + at] - 128
+        red = 409 * e + 98432
+        green = 98432 - 100 * d - 208 * e
+        blue = 516 * d + 98432
+        fresh = false
+      }
+      c = 298 * (data[luma + x] - 16)
+      r = clamp[(c + red) >> 8]
+      g = clamp[(c + green) >> 8]
+      b = clamp[(c + blue) >> 8]
       if (pixelMode === GE_CMODE_16BIT_BGR5650) {
         out[o] = ((b >> 3) << 11) | ((g >> 2) << 5) | (r >> 3)
         o = o + 1
@@ -93059,7 +94957,10 @@
   // address, pitch in bytes.
   function DoSwizzleTex16(src, texptr, bxc, byc, pitch) {
     var pitchBy32 = pitch >> 2
-    var o = Memory_Offset(texptr) >> 2
+    var size = bxc * byc * 128
+    var direct = (texptr & 3) === 0 && memory_isWhole(texptr, size)
+    var out = direct ? HEAP32 : new Int32Array(size >> 2)
+    var o = direct ? Memory_Offset(texptr) >> 2 : 0
     var by
     var bx
     var n
@@ -93068,14 +94969,17 @@
       for (bx = 0; bx < bxc; bx++) {
         s = by * 8 * pitchBy32 + bx * 4
         for (n = 0; n < 8; n++) {
-          HEAP32[o] = src[s]
-          HEAP32[o + 1] = src[s + 1]
-          HEAP32[o + 2] = src[s + 2]
-          HEAP32[o + 3] = src[s + 3]
+          out[o] = src[s]
+          out[o + 1] = src[s + 1]
+          out[o + 2] = src[s + 2]
+          out[o + 3] = src[s + 3]
           o = o + 4
           s = s + pitchBy32
         }
       }
+    }
+    if (!direct) {
+      memory_set(Memory_Offset(texptr), new Uint8Array(out.buffer))
     }
   }
 
@@ -96410,6 +98314,161 @@
     Memory_Write_U32(timeScale, info + 0x24)
   }
 
+  // JS: the tiles are written and read by words when all their runs are whole and
+  // all is aligned. In these three, the places and the steps are in words, and out
+  // and from are Int32Array.
+
+  // Columns of 16 bytes.
+  function tile_Copy(out, o, outStep, from, i, fromStep, rows) {
+    for (; rows > 0; rows--) {
+      out[o] = from[i]
+      out[(o + 1) | 0] = from[(i + 1) | 0]
+      out[(o + 2) | 0] = from[(i + 2) | 0]
+      out[(o + 3) | 0] = from[(i + 3) | 0]
+      o = (o + outStep) | 0
+      i = (i + fromStep) | 0
+    }
+  }
+
+  // 8 bytes of Cb and 8 of Cr to 8 pairs.
+  function tile_Join(out, o, from, cb, cr, fromStep, rows) {
+    var u
+    var v
+    for (; rows > 0; rows--) {
+      u = from[cb]
+      v = from[cr]
+      out[o] =
+        (u & 0xff) | ((v & 0xff) << 8) | ((u & 0xff00) << 8) | ((v & 0xff00) << 16)
+      out[(o + 1) | 0] =
+        ((u >>> 16) & 0xff) |
+        ((v >>> 8) & 0xff00) |
+        ((u >>> 8) & 0xff0000) |
+        ((v >>> 24) << 24)
+      u = from[(cb + 1) | 0]
+      v = from[(cr + 1) | 0]
+      out[(o + 2) | 0] =
+        (u & 0xff) | ((v & 0xff) << 8) | ((u & 0xff00) << 8) | ((v & 0xff00) << 16)
+      out[(o + 3) | 0] =
+        ((u >>> 16) & 0xff) |
+        ((v >>> 8) & 0xff00) |
+        ((u >>> 8) & 0xff0000) |
+        ((v >>> 24) << 24)
+      o = (o + 4) | 0
+      cb = (cb + fromStep) | 0
+      cr = (cr + fromStep) | 0
+    }
+  }
+
+  // 8 pairs to 8 bytes of Cb and 8 of Cr.
+  function tile_Split(out, cb, cr, outStep, from, i, rows) {
+    var a
+    var b
+    for (; rows > 0; rows--) {
+      a = from[i]
+      b = from[(i + 1) | 0]
+      out[cb] =
+        (a & 0xff) |
+        ((a >>> 8) & 0xff00) |
+        ((b & 0xff) << 16) |
+        ((b & 0xff0000) << 8)
+      out[cr] =
+        ((a >>> 8) & 0xff) |
+        ((a >>> 16) & 0xff00) |
+        ((b & 0xff00) << 8) |
+        ((b >>> 24) << 24)
+      a = from[(i + 2) | 0]
+      b = from[(i + 3) | 0]
+      out[(cb + 1) | 0] =
+        (a & 0xff) |
+        ((a >>> 8) & 0xff00) |
+        ((b & 0xff) << 16) |
+        ((b & 0xff0000) << 8)
+      out[(cr + 1) | 0] =
+        ((a >>> 8) & 0xff) |
+        ((a >>> 16) & 0xff00) |
+        ((b & 0xff00) << 8) |
+        ((b >>> 24) << 24)
+      i = (i + 4) | 0
+      cb = (cb + outStep) | 0
+      cr = (cr + outStep) | 0
+    }
+  }
+
+  // The words of a Uint8Array.
+  function tile_Words(bytes) {
+    return new Int32Array(bytes.buffer, bytes.byteOffset, bytes.length >> 2)
+  }
+
+  // Whether planes (or a picture) of a size can go by words.
+  function tile_IsWhole(planes, width, height) {
+    return (
+      (width & 15) === 0 &&
+      (height & 3) === 0 &&
+      ((planes.data.byteOffset |
+        planes.yOffset |
+        planes.yStride |
+        planes.cbOffset |
+        planes.cStride) &
+        3) ===
+        0 &&
+      (planes.cStep === 2
+        ? planes.crOffset === planes.cbOffset + 1
+        : planes.cStep === 1 && (planes.crOffset & 3) === 0)
+    )
+  }
+
+  // WriteTiledYCbCr by words. Returns false, and does nothing, if it can not.
+  function WriteTiledWords(buffers, sizes, pic) {
+    var halves = pic.width >> 4 // the halves of the bands
+    var rows = pic.height >> 1
+    var yStep = pic.yStride >> 1 // two rows, in words
+    var cStep = pic.cStride >> 1
+    var out
+    var from
+    var o
+    var i
+    var cr
+    var b
+    var x
+    if (g_meRam === null || !tile_IsWhole(pic, pic.width, pic.height)) {
+      return false
+    }
+    for (b = 0; b < 8; b++) {
+      if (sizes[b] > 0 && buffers[b] & 3) {
+        return false
+      }
+    }
+    out = tile_Words(g_meRam)
+    from = tile_Words(pic.data)
+    for (b = 0; b < 4; b++) {
+      if (sizes[b] > 0 && MEIsValidRange(buffers[b], sizes[b])) {
+        o = buffers[b] >>> 2
+        i = (pic.yOffset + (b >> 1) * pic.yStride) >> 2
+        for (x = b & 1; x < halves; x = x + 2) {
+          tile_Copy(out, o, 4, from, i + x * 4, yStep, rows)
+          o = o + rows * 4
+        }
+      }
+    }
+    rows = rows >> 1
+    for (b = 0; b < 4; b++) {
+      if (sizes[4 + b] > 0 && MEIsValidRange(buffers[4 + b], sizes[4 + b])) {
+        o = buffers[4 + b] >>> 2
+        i = (pic.cbOffset + (b >> 1) * pic.cStride) >> 2
+        cr = (pic.crOffset + (b >> 1) * pic.cStride) >> 2
+        for (x = b & 1; x < halves; x = x + 2) {
+          if (pic.cStep === 2) {
+            tile_Copy(out, o, 4, from, i + x * 4, cStep, rows)
+          } else {
+            tile_Join(out, o, from, i + x * 2, cr + x * 2, cStep, rows)
+          }
+          o = o + rows * 4
+        }
+      }
+    }
+    return true
+  }
+
   // Writes the decoded frame into the eight buffers the hardware uses. The image
   // is in 32-pixel vertical bands split into two 16-pixel halves, and which
   // buffer a row lands in depends on whether it is even or odd. This is the exact
@@ -96432,6 +98491,9 @@
     var from
     var fromCr
     VideocodecFrameBufferLayout(width, height, sizes, null)
+    if (WriteTiledWords(buffers, sizes, pic)) {
+      return
+    }
     for (b = 0; b < 4; b++) {
       dst = sizes[b] > 0 ? MEGetPointerRange(buffers[b], sizes[b]) : null
       j = 0
@@ -96907,14 +98969,18 @@
     }
     luma = width * height
     starts = [0, planes.cbOffset, planes.crOffset]
+    dst = [
+      Memory_Read_U32(ctxAddr + 0x2c),
+      Memory_Read_U32(ctxAddr + 0x30),
+      Memory_Read_U32(ctxAddr + 0x34),
+    ]
     for (i = 0; i < 3; i++) {
-      dst = Memory_Read_U32(ctxAddr + 0x2c + i * 4)
       size = i === 0 ? luma : (width >> 1) * (height >> 1)
-      if (!Memory_IsValidRange(dst, size)) {
-        ERROR_LOG("ME", "plane %d (%08x) not writable", i, dst)
+      if (!Memory_IsValidRange(dst[i], size)) {
+        ERROR_LOG("ME", "plane %d (%08x) not writable", i, dst[i])
         return -1
       }
-      Memory_MemcpyFrom(dst, planes.data.subarray(starts[i], starts[i] + size))
+      Memory_MemcpyFrom(dst[i], planes.data.subarray(starts[i], starts[i] + size))
     }
     return 0
   }
@@ -96991,9 +99057,14 @@
     csc_scratch = null
   }
 
+  // It keeps what it had when it grows.
   function mpegbase_Scratch(size) {
-    if (!g_untileScratch || g_untileScratch.length < size) {
+    var before = g_untileScratch
+    if (!before || before.length < size) {
       g_untileScratch = new Uint8Array(size)
+      if (before) {
+        g_untileScratch.set(before)
+      }
     }
     return g_untileScratch
   }
@@ -97080,7 +99151,65 @@
     if (me) {
       return me
     }
-    return Memory_IsValidRange(addr, size) ? Memory_GetBytes(addr, size) : null
+    return Memory_IsValidRange(addr, size)
+      ? memory_get(Memory_Offset(addr), size)
+      : null
+  }
+
+  // UntileYCbCr by words, see WriteTiledWords. The sources are views of the memory
+  // of the ME or of the game.
+  function UntileWords(planes, src, width, height) {
+    var halves = width >> 4
+    var rows = height >> 1
+    var yStep = planes.yStride >> 1
+    var cStep = planes.cStride >> 1
+    var me
+    var out
+    var from
+    var o
+    var i
+    var cr
+    var b
+    var x
+    if (planes.cStep !== 1 || !tile_IsWhole(planes, width, height)) {
+      return false
+    }
+    for (b = 0; b < 8; b++) {
+      if (
+        src[b] &&
+        ((src[b].byteOffset & 3) !== 0 ||
+          (src[b].buffer !== HEAP && src[b].buffer !== g_meRam.buffer))
+      ) {
+        return false
+      }
+    }
+    me = g_meRam ? tile_Words(g_meRam) : null
+    out = tile_Words(planes.data)
+    for (b = 0; b < 4; b++) {
+      if (src[b]) {
+        from = src[b].buffer === HEAP ? HEAP32 : me
+        i = src[b].byteOffset >> 2
+        o = (planes.yOffset + (b >> 1) * planes.yStride) >> 2
+        for (x = b & 1; x < halves; x = x + 2) {
+          tile_Copy(out, o + x * 4, yStep, from, i, 4, rows)
+          i = i + rows * 4
+        }
+      }
+    }
+    rows = rows >> 1
+    for (b = 0; b < 4; b++) {
+      if (src[4 + b]) {
+        from = src[4 + b].buffer === HEAP ? HEAP32 : me
+        i = src[4 + b].byteOffset >> 2
+        o = (planes.cbOffset + (b >> 1) * planes.cStride) >> 2
+        cr = (planes.crOffset + (b >> 1) * planes.cStride) >> 2
+        for (x = b & 1; x < halves; x = x + 2) {
+          tile_Split(out, o + x * 2, cr + x * 2, cStep, from, i, rows)
+          i = i + rows * 4
+        }
+      }
+    }
+    return true
   }
 
   // The ME doesn't write plain planar YCbCr. The layout below was established by
@@ -97101,8 +99230,10 @@
   //     buffer4: left half,  even chroma rows  buffer5: right half, even rows
   //     buffer6: left half,  odd chroma rows   buffer7: right half, odd rows
   //
-  // src is the eight buffers (null: left alone), planes where they go.
-  function UntileYCbCr(planes, src, width, height) {
+  // src is the eight buffers (null: left alone), planes where they go. A size that
+  // the hardware does not produce has pixels that no buffer holds: they stay as they
+  // were.
+  function UntileYCbCr(planes, src, sizes, width, height) {
     var data = planes.data
     var width2 = width >> 1
     var height2 = height >> 1
@@ -97115,6 +99246,9 @@
     var k
     var to
     var toCr
+    if (UntileWords(planes, src, width, height)) {
+      return
+    }
     for (b = 0; b < 4; b++) {
       from = src[b]
       j = 0
@@ -97122,7 +99256,7 @@
         run = Math.min(16, width - bandX)
         for (row = b >> 1; row < height; row = row + 2, j = j + 16) {
           to = row * width + bandX
-          for (k = 0; k < run; k++) {
+          for (k = 0; k < run && j + run <= sizes[b]; k++) {
             data[to + k] = from[j + k]
           }
         }
@@ -97132,8 +99266,8 @@
       from = src[b + 4]
       j = 0
       for (bandX = b & 1 ? 8 : 0; from && bandX < width2; bandX = bandX + 16) {
-        run = Math.min(8, width2 - bandX)
         for (row = b >> 1; row < height2; row = row + 2, j = j + 16) {
+          run = Math.min(8, width2 - bandX, (sizes[b + 4] - j) >> 1)
           to = row * width2 + bandX
           toCr = planes.crOffset + to
           to = to + planes.cbOffset
@@ -97171,7 +99305,7 @@
       width,
       height
     )
-    UntileYCbCr(planes, src, width, height)
+    UntileYCbCr(planes, src, sizes, width, height)
     return planes
   }
 
@@ -100893,11 +103027,62 @@
   var gpuStats = { perFrame: null, totals: null }
 
   function gpuStats_ResetFrame() {
-    var k
-    if (gpuStats.perFrame) {
-      for (k in gpuStats.perFrame) {
-        gpuStats.perFrame[k] = 0
-      }
+    var stats = gpuStats.perFrame
+    if (stats) {
+      // JS: one by one. With a loop over the names, the browser looks for each of
+      // them in the object, and this runs in every frame.
+      stats.numEnqueue = 0
+      stats.numUpdateStall = 0
+      stats.numDrawSyncs = 0
+      stats.numListSyncs = 0
+      stats.numGEInterrupts = 0
+      stats.numDrawCalls = 0
+      stats.numVertexDecodes = 0
+      stats.numCulledDraws = 0
+      stats.numFlushes = 0
+      stats.numSoftTransformedDraws = 0
+      stats.numSoftClippedTriangles = 0
+      stats.numBBOXJumps = 0
+      stats.numVertsSubmitted = 0
+      stats.numVertsDecoded = 0
+      stats.numVertsDrawn = 0
+      stats.numTextureInvalidations = 0
+      stats.numTexturesChanged = 0
+      stats.numTextureInvalidationsByFramebuffer = 0
+      stats.numTexturesHashed = 0
+      stats.numTextureDataBytesHashed = 0
+      stats.numTexturesDecoded = 0
+      stats.numVideoTextures = 0
+      stats.numFramebufferEvaluations = 0
+      stats.numFBOsCreated = 0
+      stats.numBlockingReadbacks = 0
+      stats.numReadbacks = 0
+      stats.numUploads = 0
+      stats.numCachedUploads = 0
+      stats.numDepal = 0
+      stats.numClears = 0
+      stats.numDepthCopies = 0
+      stats.numReinterpretCopies = 0
+      stats.numColorCopies = 0
+      stats.numCopiesForShaderBlend = 0
+      stats.numCopiesForSelfTex = 0
+      stats.numBlockTransfers = 0
+      stats.numReplacerTrackedTex = 0
+      stats.numCachedReplacedTextures = 0
+      stats.numClutTextures = 0
+      stats.msProcessingDisplayLists = 0
+      stats.msPrepareDepth = 0
+      stats.msCullDepth = 0
+      stats.msRasterizeDepth = 0
+      stats.msRasterTimeAvailable = 0
+      stats.vertexGPUCycles = 0
+      stats.otherGPUCycles = 0
+      stats.numDepthRasterPrims = 0
+      stats.numDepthRasterEarlySize = 0
+      stats.numDepthRasterNoPixels = 0
+      stats.numDepthRasterTooSmall = 0
+      stats.numDepthRasterZCulled = 0
+      stats.numDepthEarlyBoxCulled = 0
       return
     }
     gpuStats.perFrame = {
@@ -104150,6 +106335,9 @@
     var cmdDirty = gpu_cmdDirty
     var dc = gpu_downcount
     var pc = list.pc
+    // JS: what is dirty since the last command that did more than store its word.
+    // Nobody looks at gstate_c.dirty before the next flush, or the next of those.
+    var dirty = 0
     var i
     var op
     var cmd
@@ -104167,14 +106355,27 @@
       cmd = op >>> 24
       flags = cmdFlags[cmd]
       diff = op ^ cmdmem[cmd]
+      // JS: the commands that change nothing, in a loop of their own. It calls
+      // nothing, so the browser looks up the arrays once and not for each command.
+      while ((diff | (flags & 4)) === 0 && dc > 1) {
+        dc = dc - 1
+        pc = pc + 4
+        i = i + 1
+        op = mem[i]
+        cmd = op >>> 24
+        flags = cmdFlags[cmd]
+        diff = op ^ cmdmem[cmd]
+      }
       if (diff !== 0) {
-        if (flags & 2) {
-          // FLAG_FLUSHBEFOREONCHANGE
-          gpu_Flush()
+        if (flags & 2 && gl !== null && drawEngine_HasQueuedDraws()) {
+          // FLAG_FLUSHBEFOREONCHANGE: gpu_Flush
+          gstate_c.dirty |= dirty
+          dirty = 0
+          drawEngine_Flush()
         }
         cmdmem[cmd] = op
         if ((flags & 12) === 0) {
-          gstate_c.dirty |= cmdDirty[cmd]
+          dirty |= cmdDirty[cmd]
           pc = pc + 4
           i = i + 1
           continue
@@ -104183,6 +106384,10 @@
         pc = pc + 4
         i = i + 1
         continue
+      }
+      if (dirty !== 0) {
+        gstate_c.dirty |= dirty
+        dirty = 0
       }
       list.pc = pc
       gpu_downcount = dc
@@ -104195,6 +106400,7 @@
       pc = pc + 4
       i = i + 1
     }
+    gstate_c.dirty |= dirty
     list.pc = pc
     gpu_downcount = 0
   }
@@ -107406,8 +109612,9 @@
     var idx = vertType & GE_VTYPE_IDX_MASK
     var lowerBound = 0xffff
     var upperBound = 0
-    var heap = HEAPU16
     var step = 1
+    var heap8
+    var heap16
     var value
     var p
     var end
@@ -107417,24 +109624,36 @@
       return
     }
     p = vtx_AlignIndices(inds, idx, count)
+    // JS: two loops, so that each one only sees one type of array.
     if (idx === GE_VTYPE_IDX_8BIT) {
-      heap = HEAPU8
+      heap8 = HEAPU8
       lowerBound = 0xff
+      end = p + count
+      for (; p < end; p++) {
+        value = heap8[p]
+        if (value > upperBound) {
+          upperBound = value
+        }
+        if (value < lowerBound) {
+          lowerBound = value
+        }
+      }
     } else {
+      heap16 = HEAPU16
       p = p >> 1
       if (idx === GE_VTYPE_IDX_32BIT) {
         // The PSP ignores the upper 16 bits.
         step = 2
       }
-    }
-    end = p + count * step
-    for (; p < end; p = p + step) {
-      value = heap[p]
-      if (value > upperBound) {
-        upperBound = value
-      }
-      if (value < lowerBound) {
-        lowerBound = value
+      end = p + count * step
+      for (; p < end; p = p + step) {
+        value = heap16[p]
+        if (value > upperBound) {
+          upperBound = value
+        }
+        if (value < lowerBound) {
+          lowerBound = value
+        }
       }
     }
     indexLowerBound = lowerBound
@@ -107696,17 +109915,17 @@
 
   // The code generator --------------------------------------------------------
 
-  // The source to read a component: type 1 to 3 (8, 16 bits, float) at the byte
-  // off of the vertex p.
+  // The source to read a component: type 1 to 3 (8, 16 bits, float), or 4 for a word
+  // as an integer, at the byte off of the vertex p.
+  // JS: h is p >> 1 and f is p >> 2. off is always a multiple of the size.
   function VertexDecoder_Load(type, isSigned, off) {
-    var at = off ? "p+" + off : "p"
     if (type === 1) {
-      return (isSigned ? "S8[" : "U8[") + at + "]"
+      return (isSigned ? "S8[p" : "U8[p") + (off ? "+" + off : "") + "]"
     }
     if (type === 2) {
-      return (isSigned ? "S16[" : "U16[") + "(" + at + ")>>1]"
+      return (isSigned ? "S16[h" : "U16[h") + (off ? "+" + (off >> 1) : "") + "]"
     }
-    return "F32[(" + at + ")>>2]"
+    return (type === 3 ? "F32[f" : "S32[f") + (off ? "+" + (off >> 2) : "") + "]"
   }
 
   // The component i of an attribute, with its morph targets added up.
@@ -107730,7 +109949,8 @@
   }
 
   // The sums of the colors are truncated, so they are done with the precision of
-  // a float: 0.3 + 0.7 has to be 1.
+  // a float: 0.3 + 0.7 has to be 1. Each one is rounded once, as the FMLA of ARM64
+  // does, and the scales are floats too: 255.0f / 31.0f, 255.0f / 63.0f.
   function VertexDecoder_ColorMorph(dec, shift, mask, scale) {
     var s = ""
     var n
@@ -107740,23 +109960,23 @@
         v = "U8[p+" + (dec.coloff + n * dec.onesize_ + (shift >> 3)) + "]"
       } else {
         v =
-          "(U16[(p+" +
-          (dec.coloff + n * dec.onesize_) +
-          ")>>1]>>" +
+          "(" +
+          VertexDecoder_Load(2, false, dec.coloff + n * dec.onesize_) +
+          ">>" +
           shift +
           "&" +
           mask +
           ")"
       }
-      v = "R(" + v + "*M" + n + (scale === 1 ? "" : "*" + scale) + ")"
-      s = n ? "R(" + s + "+" + v + ")" : v
+      v = v + "*M" + n + (scale === 1 ? "" : "*" + scale)
+      s = "R(" + (n ? s + "+" : "") + v + ")"
     }
     return s
   }
 
   function VertexDecoder_CompileColor(dec) {
     var out = "DI[o+" + (dec.decFmt.c0off >> 2) + "]="
-    var load = "v=U16[(p+" + dec.coloff + ")>>1];"
+    var load = "v=" + VertexDecoder_Load(2, false, dec.coloff) + ";"
     var s
     if (dec.col < 4) {
       // Invalid. The C++ leaves what there was.
@@ -107785,28 +110005,30 @@
             "v|v<<4;\n"
           )
         default:
-          return "v=S32[(p+" + dec.coloff + ")>>2];a&=v;" + out + "v;\n"
+          return (
+            "v=" + VertexDecoder_Load(4, false, dec.coloff) + ";a&=v;" + out + "v;\n"
+          )
       }
     }
     switch (dec.col) {
       case 4:
         s =
           "q=" +
-          VertexDecoder_ColorMorph(dec, 0, 31, "8.225806451612904") +
+          VertexDecoder_ColorMorph(dec, 0, 31, "8.22580623626709") +
           ";g=" +
-          VertexDecoder_ColorMorph(dec, 5, 63, "4.0476190476190474") +
+          VertexDecoder_ColorMorph(dec, 5, 63, "4.047618865966797") +
           ";b=" +
-          VertexDecoder_ColorMorph(dec, 11, 31, "8.225806451612904") +
+          VertexDecoder_ColorMorph(dec, 11, 31, "8.22580623626709") +
           ";t=255;"
         break
       case 5:
         s =
           "q=" +
-          VertexDecoder_ColorMorph(dec, 0, 31, "8.225806451612904") +
+          VertexDecoder_ColorMorph(dec, 0, 31, "8.22580623626709") +
           ";g=" +
-          VertexDecoder_ColorMorph(dec, 5, 31, "8.225806451612904") +
+          VertexDecoder_ColorMorph(dec, 5, 31, "8.22580623626709") +
           ";b=" +
-          VertexDecoder_ColorMorph(dec, 10, 31, "8.225806451612904") +
+          VertexDecoder_ColorMorph(dec, 10, 31, "8.22580623626709") +
           ";t=" +
           VertexDecoder_ColorMorph(dec, 15, 1, "255") +
           ";"
@@ -107852,7 +110074,7 @@
   // the UVScale, gstate_c and the bones.
   function VertexDecoder_Source(dec) {
     var fmt = dec.decFmt
-    var head = "var e=p+n*" + dec.size + ",R=Math.fround,a=-1,v=0"
+    var head = "var e=p+n*" + dec.size + ",a=-1,v=0"
     var body = ""
     var tail = ""
     var scale
@@ -107863,10 +110085,10 @@
     var nrm
     var morph = dec.morphcount !== 1
 
-    if (typeof Math["fround"] !== "function") {
-      head = "var e=p+n*" + dec.size + ",a=-1,v=0"
-    }
     if (morph) {
+      if (typeof Math["fround"] === "function") {
+        head = head + ",R=Math.fround"
+      }
       for (i = 0; i < dec.morphcount; i++) {
         head = head + (",M" + i + "=c.morphWeights[" + i + "]")
       }
@@ -108020,29 +110242,35 @@
           ("DI[o+" +
             off +
             "]=" +
-            "U8[p+" +
-            nrm +
-            "]|U8[p+" +
-            (nrm + 1) +
-            "]<<8|U8[p+" +
-            (nrm + 2) +
-            "]<<16;\n")
+            // JS: one read where it is aligned. The byte after it is of the vertex too.
+            (dec.biggest === 4 && (nrm & 3) === 0
+              ? VertexDecoder_Load(4, false, nrm) + "&16777215"
+              : "U8[p+" +
+                nrm +
+                "]|U8[p+" +
+                (nrm + 1) +
+                "]<<8|U8[p+" +
+                (nrm + 2) +
+                "]<<16") +
+            ";\n")
       } else if (fmt.nrmfmt === DEC_S16_3) {
         body =
           body +
           ("DI[o+" +
             off +
             "]=" +
-            "U16[(p+" +
-            nrm +
-            ")>>1]|U16[(p+" +
-            (nrm + 2) +
-            ")>>1]<<16;" +
+            (dec.biggest === 4 && (nrm & 3) === 0
+              ? VertexDecoder_Load(4, false, nrm)
+              : VertexDecoder_Load(2, false, nrm) +
+                "|" +
+                VertexDecoder_Load(2, false, nrm + 2) +
+                "<<16") +
+            ";" +
             "DI[o+" +
             (off + 1) +
-            "]=U16[(p+" +
-            (nrm + 4) +
-            ")>>1];\n")
+            "]=" +
+            VertexDecoder_Load(2, false, nrm + 4) +
+            ";\n")
       } else if (dec.skinInDecode) {
         head = head + ",x=0,y=0,z=0"
         body =
@@ -108167,15 +110395,15 @@
     } else if (dec.pos === 3 && !morph) {
       // NaN and infinity have to come out finite: the viewport scale can zero
       // them later, as the PSP does.
-      head = head + ",x=0"
+      // JS: looking at the exponent, with no float made of it.
       for (i = 0; i < 3; i++) {
         body =
           body +
-          ("x=" +
-            VertexDecoder_Load(3, true, dec.posoff + i * 4) +
-            ";DF[o+" +
+          ("v=" +
+            VertexDecoder_Load(4, true, dec.posoff + i * 4) +
+            ";DI[o+" +
             (off + i) +
-            "]=x-x===0?x:0;")
+            "]=(v>>>23&255)===255?0:v;")
       }
     } else {
       for (i = 0; i < 3; i++) {
@@ -108190,6 +110418,15 @@
       }
     }
 
+    // JS: once for each vertex, and not in each read.
+    if (body.indexOf("[h") >= 0) {
+      head = head + ",h=0"
+      body = "h=p>>1;" + body
+    }
+    if (body.indexOf("[f") >= 0) {
+      head = head + ",f=0"
+      body = "f=p>>2;" + body
+    }
     s =
       '"use strict";\n' +
       head +
@@ -108369,9 +110606,9 @@
               ((scale[i] << (8 - bits[i])) | (scale[i] >> (2 * bits[i] - 8))) & 255
           }
         } else if (bits[i]) {
-          scale[i] = 255 / ((1 << bits[i]) - 1)
+          scale[i] = fround(255 / ((1 << bits[i]) - 1))
           sum[i] = fround(
-            sum[i] + fround(((c >>> shift) & ((1 << bits[i]) - 1)) * w * scale[i])
+            sum[i] + ((c >>> shift) & ((1 << bits[i]) - 1)) * w * scale[i]
           )
         } else {
           sum[i] = 255
@@ -108886,7 +111123,11 @@
   var lighter_lights = new Float64Array(4 * 20)
   var lighter_lspecular = new Float64Array(4 * 3)
   var lighter_count = 0
-  // The two colors that Lighter_Light leaves, not clamped.
+  // What Lighter_Light takes: the position and the normal in the world, and the color
+  // (RGBA8888).
+  // JS: V8 makes an object of each of these numbers if they are arguments.
+  var lighter_in = new Float64Array(7)
+  // The two colors that it leaves, not clamped.
   var lighter_out = new Float64Array(8)
 
   function lighter_RGB(out, o, col) {
@@ -108895,12 +111136,70 @@
     out[o + 2] = ((col >> 16) & 0xff) / 255
   }
 
-  function Lighter_Init(vertType) {
+  // Makes the length of 3 numbers of the lights 1, and tells if they had one.
+  function lighter_Normalize(o) {
     var L = lighter_lights
-    var l
-    var o
+    var x = L[o]
+    var y = L[o + 1]
+    var z = L[o + 2]
+    var len = Math.sqrt(x * x + y * y + z * z)
+    if (!(len > 2.6469779601696886e-23 && len < 18446744073709551616)) {
+      // In a float, a square above 2^128 is infinite, and one below 2^-150 is 0.
+      len = fround(
+        Math.sqrt(fround(fround(fround(x * x) + fround(y * y)) + fround(z * z)))
+      )
+      if (len === 0) {
+        return 0
+      }
+    }
+    L[o] = x / len
+    L[o + 1] = y / len
+    L[o + 2] = z / len
+    return len > 0 ? 1 : 0
+  }
+
+  // Light l of the GE, to the place of the last one of those that are on.
+  function lighter_InitLight(l) {
+    var L = lighter_lights
+    var o = lighter_count * 20
     var i
-    var len
+    L[o] = gstate_getLightType(l)
+    L[o + 1] = gstate_isUsingSpecularLight(l) ? 1 : 0
+    L[o + 2] = gstate_isUsingPoweredDiffuseLight(l) ? 1 : 0
+    for (i = 0; i < 3; i++) {
+      L[o + 3 + i] = getFloat24(gstate[0x63 + l * 3 + i])
+    }
+    lighter_RGB(L, o + 14, gstate[0x8f + l * 3])
+    lighter_RGB(L, o + 17, gstate[0x90 + l * 3])
+    lighter_RGB(lighter_lspecular, lighter_count * 3, gstate[0x91 + l * 3])
+    // JS: only what the type of the light uses.
+    if (L[o] > 1) {
+      L[o + 12] = getFloat24(gstate[0x8b + l])
+      L[o + 13] = PSPLightExponent(getFloat24(gstate[0x87 + l]))
+      for (i = 0; i < 3; i++) {
+        L[o + 6 + i] = getFloat24(gstate[0x6f + l * 3 + i])
+      }
+      // The direction is only used normalized.
+      if (lighter_Normalize(o + 6) === 0 && L[o + 8] - L[o + 8] === 0) {
+        L[o + 6] = 0
+        L[o + 7] = 0
+        L[o + 8] = 1
+      }
+    }
+    if (L[o] !== 0) {
+      for (i = 0; i < 3; i++) {
+        L[o + 9 + i] = getFloat24(gstate[0x7b + l * 3 + i])
+      }
+    } else {
+      // JS: to a directional light it is the same from every vertex: normal here,
+      // and whether it has a length in the place of its attenuation, which it has
+      // not.
+      L[o + 9] = lighter_Normalize(o + 3)
+    }
+  }
+
+  function Lighter_Init(vertType) {
+    var l
     if (!gstate_isLightingEnabled()) {
       return
     }
@@ -108921,31 +111220,7 @@
     lighter_count = 0
     for (l = 0; l < 4; l++) {
       if (gstate_isLightChanEnabled(l)) {
-        o = lighter_count * 20
-        L[o] = gstate_getLightType(l)
-        L[o + 1] = gstate_isUsingSpecularLight(l) ? 1 : 0
-        L[o + 2] = gstate_isUsingPoweredDiffuseLight(l) ? 1 : 0
-        for (i = 0; i < 3; i++) {
-          L[o + 3 + i] = getFloat24(gstate[0x63 + l * 3 + i])
-          L[o + 6 + i] = getFloat24(gstate[0x6f + l * 3 + i])
-          L[o + 9 + i] = getFloat24(gstate[0x7b + l * 3 + i])
-        }
-        L[o + 12] = getFloat24(gstate[0x8b + l])
-        L[o + 13] = PSPLightExponent(getFloat24(gstate[0x87 + l]))
-        lighter_RGB(L, o + 14, gstate[0x8f + l * 3])
-        lighter_RGB(L, o + 17, gstate[0x90 + l * 3])
-        lighter_RGB(lighter_lspecular, lighter_count * 3, gstate[0x91 + l * 3])
-        // The direction is only used normalized.
-        len = Math.sqrt(
-          L[o + 6] * L[o + 6] + L[o + 7] * L[o + 7] + L[o + 8] * L[o + 8]
-        )
-        if (len === 0) {
-          L[o + 8] = 1
-        } else {
-          L[o + 6] /= len
-          L[o + 7] /= len
-          L[o + 8] /= len
-        }
+        lighter_InitLight(l)
         lighter_count = lighter_count + 1
       }
     }
@@ -108958,11 +111233,17 @@
     return f > 1 ? 1 : f < 0 ? 0 : f
   }
 
-  // color: RGBA8888. x, y, z and the normal are of the world. The result is in
-  // lighter_out.
-  function Lighter_Light(color, x, y, z, nx, ny, nz) {
+  // From lighter_in to lighter_out.
+  function Lighter_Light() {
     var L = lighter_lights
     var out = lighter_out
+    var x = lighter_in[0]
+    var y = lighter_in[1]
+    var z = lighter_in[2]
+    var nx = lighter_in[3]
+    var ny = lighter_in[4]
+    var nz = lighter_in[5]
+    var color = lighter_in[6] | 0
     var amb = lighter_ambient
     var dif = lighter_diffuse
     var spe = lighter_specular
@@ -109006,18 +111287,40 @@
       tx = L[o + 3]
       ty = L[o + 4]
       tz = L[o + 5]
-      if (type !== 0) {
+      dot = 0
+      distance = 0
+      if (type === 0) {
+        // Lighter_Init did the rest.
+        if (L[o + 9] !== 0) {
+          dot = tx * nx + ty * ny + tz * nz
+        }
+      } else {
         tx -= x
         ty -= y
         tz -= z
-      }
-      distance = Math.sqrt(tx * tx + ty * ty + tz * tz)
-      dot = 0
-      if (distance > 0) {
-        tx /= distance
-        ty /= distance
-        tz /= distance
-        dot = tx * nx + ty * ny + tz * nz
+        distance = Math.sqrt(tx * tx + ty * ty + tz * tz)
+        if (
+          !(distance > 2.6469779601696886e-23 && distance < 18446744073709551616)
+        ) {
+          // The squares do not fit in a float: see lighter_Normalize.
+          if (distance < 1) {
+            distance = 0
+            tx = 0
+            ty = 0
+            tz = 0
+          } else if (distance > 1) {
+            distance = Infinity
+            tx = fround(tx)
+            ty = fround(ty)
+            tz = fround(tz)
+          }
+        }
+        if (distance > 0) {
+          tx /= distance
+          ty /= distance
+          tz /= distance
+          dot = tx * nx + ty * ny + tz * nz
+        }
       }
       // Specular only applies when the light is in front of the surface.
       facing = dot >= 0
@@ -109033,7 +111336,9 @@
       } else if (type !== 0) {
         // toLight is already normal, unless it is 0: then 0, 0, 1.
         angle =
-          distance > 0 ? tx * L[o + 6] + ty * L[o + 7] + tz * L[o + 8] : L[o + 8]
+          tx === 0 && ty === 0 && tz === 0
+            ? L[o + 8]
+            : tx * L[o + 6] + ty * L[o + 7] + tz * L[o + 8]
         scale =
           angle >= L[o + 12]
             ? lighter_Attenuation(o, distance) * PSPLightPow(angle, L[o + 13])
@@ -109055,6 +111360,11 @@
           b1 = b1 + lighter_lspecular[i * 3 + 2] * sb * scale
         }
       }
+    }
+    if (r0 - r0 !== 0) {
+      // With a normal or a light that is not a number. The lights add 0 times the
+      // same to the alpha.
+      out[3] = NaN
     }
     out[0] = r0
     out[1] = g0
@@ -109309,7 +111619,49 @@
     var world = gstate_worldMatrix
     var view = GetRenderViewMatrix()
     var proj = GetRenderProjMatrix()
+    // Each vertex reads all of them, and nothing writes them here.
+    var m0 = world[0]
+    var m1 = world[1]
+    var m2 = world[2]
+    var m3 = world[3]
+    var m4 = world[4]
+    var m5 = world[5]
+    var m6 = world[6]
+    var m7 = world[7]
+    var m8 = world[8]
+    var m9 = world[9]
+    var m10 = world[10]
+    var m11 = world[11]
+    var v0 = view[0]
+    var v1 = view[1]
+    var v2 = view[2]
+    var v3 = view[3]
+    var v4 = view[4]
+    var v5 = view[5]
+    var v6 = view[6]
+    var v7 = view[7]
+    var v8 = view[8]
+    var v9 = view[9]
+    var v10 = view[10]
+    var v11 = view[11]
+    var p0 = proj[0]
+    var p1 = proj[1]
+    var p2 = proj[2]
+    var p3 = proj[3]
+    var p4 = proj[4]
+    var p5 = proj[5]
+    var p6 = proj[6]
+    var p7 = proj[7]
+    var p8 = proj[8]
+    var p9 = proj[9]
+    var p10 = proj[10]
+    var p11 = proj[11]
+    var p12 = proj[12]
+    var p13 = proj[13]
+    var p14 = proj[14]
+    var p15 = proj[15]
     var tgen = gstate_tgenMatrix
+    var lightIn = lighter_in
     var lit = lighter_out
     var lighting = gstate_isLightingEnabled()
     var lmode = gstate_isUsingSecondaryColor() && lighting
@@ -109326,6 +111678,13 @@
     var uvProjMode = gstate_getUVProjMode()
     var ls0 = gstate_getUVLS0()
     var ls1 = gstate_getUVLS1()
+    // JS: many vertices have a normal that nothing looks at.
+    var usesNormal =
+      lighting ||
+      uvGenMode === GE_TEXMAP_ENVIRONMENT_MAP ||
+      (uvGenMode === GE_TEXMAP_TEXTURE_MATRIX &&
+        uvProjMode !== GE_PROJMAP_POSITION &&
+        uvProjMode !== GE_PROJMAP_UV)
     var fogEnd = gstate_getFogCoef1()
     var fogSlope = gstate_getFogCoef2()
     var widthFactor = gstate_getTextureWidth(0) / gstate_c.curTextureWidth
@@ -109387,19 +111746,16 @@
       pz = S[s + posoff + 2]
       color = hasColor ? SI[s + c0off] : ambient
       wx = fround(
-        fround(fround(px * world[0]) + fround(py * world[3])) +
-          fround(fround(pz * world[6]) + world[9])
+        fround(fround(px * m0) + fround(py * m3)) + fround(fround(pz * m6) + m9)
       )
       wy = fround(
-        fround(fround(px * world[1]) + fround(py * world[4])) +
-          fround(fround(pz * world[7]) + world[10])
+        fround(fround(px * m1) + fround(py * m4)) + fround(fround(pz * m7) + m10)
       )
       wz = fround(
-        fround(fround(px * world[2]) + fround(py * world[5])) +
-          fround(fround(pz * world[8]) + world[11])
+        fround(fround(px * m2) + fround(py * m5)) + fround(fround(pz * m8) + m11)
       )
 
-      if (nrmfmt !== 0 || swt_likeHardware) {
+      if (usesNormal && (nrmfmt !== 0 || swt_likeHardware)) {
         a = s + nrmoff
         if (nrmfmt === 0) {
           nx = 0
@@ -109423,9 +111779,9 @@
           ny = -ny
           nz = -nz
         }
-        wnx = nx * world[0] + ny * world[3] + nz * world[6]
-        wny = nx * world[1] + ny * world[4] + nz * world[7]
-        wnz = nx * world[2] + ny * world[5] + nz * world[8]
+        wnx = nx * m0 + ny * m3 + nz * m6
+        wny = nx * m1 + ny * m4 + nz * m7
+        wnz = nx * m2 + ny * m5 + nz * m8
         len = Math.sqrt(wnx * wnx + wny * wny + wnz * wnz)
         if (len === 0) {
           wnz = 1
@@ -109437,7 +111793,14 @@
       }
 
       if (lighting) {
-        Lighter_Light(color, wx, wy, wz, wnx, wny, wnz)
+        lightIn[0] = wx
+        lightIn[1] = wy
+        lightIn[2] = wz
+        lightIn[3] = wnx
+        lightIn[4] = wny
+        lightIn[5] = wnz
+        lightIn[6] = color
+        Lighter_Light()
         if (lmode) {
           C[o + 8] =
             swt_ToU8(lit[0]) |
@@ -109496,31 +111859,23 @@
       T[o + 6] = w
 
       a = fround(
-        fround(fround(wx * view[0]) + fround(wy * view[3])) +
-          fround(fround(wz * view[6]) + view[9])
+        fround(fround(wx * v0) + fround(wy * v3)) + fround(fround(wz * v6) + v9)
       )
       b = fround(
-        fround(fround(wx * view[1]) + fround(wy * view[4])) +
-          fround(fround(wz * view[7]) + view[10])
+        fround(fround(wx * v1) + fround(wy * v4)) + fround(fround(wz * v7) + v10)
       )
       c = fround(
-        fround(fround(wx * view[2]) + fround(wy * view[5])) +
-          fround(fround(wz * view[8]) + view[11])
+        fround(fround(wx * v2) + fround(wy * v5)) + fround(fround(wz * v8) + v11)
       )
       T[o + 7] = (c + fogEnd) * fogSlope
 
-      T[o] =
-        fround(fround(a * proj[0]) + fround(b * proj[4])) +
-        fround(fround(c * proj[8]) + proj[12])
+      T[o] = fround(fround(a * p0) + fround(b * p4)) + fround(fround(c * p8) + p12)
       T[o + 1] =
-        fround(fround(a * proj[1]) + fround(b * proj[5])) +
-        fround(fround(c * proj[9]) + proj[13])
+        fround(fround(a * p1) + fround(b * p5)) + fround(fround(c * p9) + p13)
       T[o + 2] =
-        fround(fround(a * proj[2]) + fround(b * proj[6])) +
-        fround(fround(c * proj[10]) + proj[14])
+        fround(fround(a * p2) + fround(b * p6)) + fround(fround(c * p10) + p14)
       T[o + 3] =
-        fround(fround(a * proj[3]) + fround(b * proj[7])) +
-        fround(fround(c * proj[11]) + proj[15])
+        fround(fround(a * p3) + fround(b * p7)) + fround(fround(c * p11) + p15)
       if (checkGEDepth) {
         geZ = GEScreenZ(
           GEClipComponent(px, py, pz, swt_geMatrix, 2),
@@ -109679,7 +112034,6 @@
     var poly = swt_poly
     var tri = swt_tri
     var provoking = swt_hasProvoking ? swt_provoking : null
-    var clipped = 0
     var i
     var j
     var k
@@ -109731,7 +112085,6 @@
       if (numVerts + 2 > maxTransformed || out + 6 > maxIndicesOut) {
         continue
       }
-      clipped = clipped + 1
       swt_triIn[0] = in0 ? 1 : 0
       swt_triIn[1] = in1 ? 1 : 0
       swt_triIn[2] = in2 ? 1 : 0
@@ -109792,7 +112145,7 @@
     }
     swt_numVerts = numVerts
     gpuStats.perFrame.numSoftClippedTriangles =
-      gpuStats.perFrame.numSoftClippedTriangles + clipped
+      gpuStats.perFrame.numSoftClippedTriangles + 1
     return out
   }
   // JS: which vertex gives its color to each triangle that comes out, for de_UnshareFlat.
@@ -109915,7 +112268,6 @@
   // The inside stays as it was. It is also done for two triangles that make a sprite.
   // The corners are TL, TR, BL, BR, each the offset of a vertex.
   var swt_sprite = new Int32Array(4)
-  var swt_spriteBefore = new Int32Array(4)
   var swt_spriteAfter = new Int32Array(4)
   var swt_spriteReversed = false
   // How far from its left, right, top and bottom edges it is cut.
@@ -110096,6 +112448,75 @@
     )
   }
 
+  // The same for the two triangles that ExpandRectangles makes. Its vertices are BR, TR,
+  // TL, BL, one after the other. They only differ in x, y, u and v, and the neighbours
+  // share one of u and v, so nearly all that swt_FindSprite looks at is known.
+  function swt_FindRectangle(T, C, inds, o, end, numVerts, flat, quad) {
+    var a
+    var b
+    var width
+    var height
+    var right
+    var bottom
+    var tl
+    var tr
+    var bl
+    var br
+    if (o + 6 > end) {
+      return false
+    }
+    a = inds[o]
+    if (inds[o + 3] !== a + 3) {
+      // The second triangle of one, with the first of the next.
+      return swt_FindSprite(T, C, inds, o, end, numVerts, flat, quad)
+    }
+    a = a * TV_WORDS
+    b = a + 2 * TV_WORDS
+    width = T[a] - T[b]
+    height = T[a + 1] - T[b + 1]
+    if (width === 0 || height === 0) {
+      return false
+    }
+    if (!(Math.abs(width) < Infinity && Math.abs(height) < Infinity)) {
+      return swt_FindSprite(T, C, inds, o, end, numVerts, flat, quad)
+    }
+    // A NaN is not equal to itself.
+    if (
+      T[a + 2] !== T[b + 2] ||
+      T[a + 3] !== T[b + 3] ||
+      T[a + 6] !== T[b + 6] ||
+      T[a + 7] !== T[b + 7]
+    ) {
+      return false
+    }
+    // Where the bottom right vertex really is.
+    right = width > 0 ? 1 : 0
+    bottom = height > 0 ? 2 : 0
+    quad[right + bottom] = a
+    quad[right + 2 - bottom] = a + TV_WORDS
+    quad[3 - right - bottom] = b
+    quad[1 - right + bottom] = b + TV_WORDS
+    tl = quad[0]
+    tr = quad[1]
+    bl = quad[2]
+    br = quad[3]
+    // Not bent. A NaN or an infinity are for swt_FindSprite too.
+    if (
+      !(
+        Math.abs(T[tl + 4] + T[br + 4] - T[tr + 4] - T[bl + 4]) *
+          gstate_c.curTextureWidth <=
+          0.015625 &&
+        Math.abs(T[tl + 5] + T[br + 5] - T[tr + 5] - T[bl + 5]) *
+          gstate_c.curTextureHeight <=
+          0.015625
+      )
+    ) {
+      return swt_FindSprite(T, C, inds, o, end, numVerts, flat, quad)
+    }
+    swt_spriteReversed = width > 0 === height > 0
+    return true
+  }
+
   // Whether the picture goes on from one sprite to the next, as in a background made of
   // strips: a to b is an edge of one and c to d the same edge of the other, and "from"
   // and "to" the vertices before a and after c.
@@ -110138,35 +112559,50 @@
   }
 
   // Leaves in swt_cuts[side] how far from the edge at the vertex a, towards b, the sprite
-  // has to be cut: from 0 to 0.5, half of it. edges: those of swt_SharedEdges, which are
-  // not cut.
+  // has to be cut: from 0 to 0.5, half of it; and in the next one, from that at b towards
+  // a. side: 0 or 2. edges: those of swt_SharedEdges, which are not cut.
   function swt_CutAt(T, a, b, side, edges) {
     var axis = side >> 1
+    var cuts = swt_cuts
     var limit
-    var edge
+    var first
+    var last
     var length
     var cut
-    swt_cuts[side] = 0
-    if (edges & (1 << side)) {
+    cuts[side] = 0
+    cuts[side + 1] = 0
+    edges = edges >> side
+    if ((edges & 3) === 3) {
       return
     }
     limit = Math.min(0.5, 0.5 / Math.abs(T[b + axis] - T[a + axis]))
-    edge = T[a + 4] * gstate_c.curTextureWidth
-    length = T[b + 4] * gstate_c.curTextureWidth - edge
+    first = T[a + 4] * gstate_c.curTextureWidth
+    last = T[b + 4] * gstate_c.curTextureWidth
+    length = last - first
     if (length === 0) {
-      edge = T[a + 5] * gstate_c.curTextureHeight
-      length = T[b + 5] * gstate_c.curTextureHeight - edge
+      first = T[a + 5] * gstate_c.curTextureHeight
+      last = T[b + 5] * gstate_c.curTextureHeight
+      length = last - first
       if (length === 0) {
         return
       }
     }
     // The center of the first texel is far enough. The 1/16 is for an edge that was
     // rounded to the texel before.
-    cut =
-      length > 0
-        ? Math.floor(edge + 0.0625) + 0.5 - edge
-        : edge - Math.ceil(edge - 0.0625) + 0.5
-    swt_cuts[side] = cut <= 0 ? 0 : Math.min(limit, cut / Math.abs(length))
+    if ((edges & 1) === 0) {
+      cut =
+        length > 0
+          ? Math.floor(first + 0.0625) + 0.5 - first
+          : first - Math.ceil(first - 0.0625) + 0.5
+      cuts[side] = cut <= 0 ? 0 : Math.min(limit, cut / Math.abs(length))
+    }
+    if ((edges & 2) === 0) {
+      cut =
+        length < 0
+          ? Math.floor(last + 0.0625) + 0.5 - last
+          : last - Math.ceil(last - 0.0625) + 0.5
+      cuts[side + 1] = cut <= 0 ? 0 : Math.min(limit, cut / Math.abs(length))
+    }
   }
 
   // Leaves the places of the cuts, from 0 to 1, in pos, and what they sample in tex.
@@ -110222,7 +112658,7 @@
 
   // Reads the triangles at result.indsStart and writes the new ones after them. Returns
   // how many indices there are now. end: where the indices have to stop.
-  function swt_KeepInside(result, inds, count, end, vertsSize) {
+  function swt_KeepInside(result, prim, inds, count, end, vertsSize) {
     var T = result.drawBuffer.F32
     var C = result.drawBuffer.S32
     var flat = gstate_getShadeMode() === GE_SHADE_FLAT
@@ -110233,9 +112669,9 @@
     var out = stop
     var cuts = 0
     var quad = swt_sprite
-    var before = swt_spriteBefore
     var after = swt_spriteAfter
-    var hasBefore = false
+    var rect = prim === GE_PRIM_RECTANGLES
+    var shared = 0
     var hasAfter
     var found
     var reversed
@@ -110245,21 +112681,42 @@
     var tr
     var bl
     var br
+    var cutX = swt_cutX
+    var cutU = swt_cutU
+    var cutY = swt_cutY
+    var cutV = swt_cutV
+    var left
+    var right
+    var top
+    var bottom
+    var z
     var w
-    var h
+    var uvw
+    var fog
+    var u
+    var v
+    var uAcross
+    var vAcross
+    var uDown
+    var vDown
     var cols
     var rows
     var r
     var c
+    var y
     var s
-    var t
     var d
+    var corner
+    var second
+    var third
     var c0
     var c1
     var same0
     var same1
 
-    found = swt_FindSprite(T, C, inds, start, stop, numVerts, flat, quad)
+    found = rect
+      ? swt_FindRectangle(T, C, inds, start, stop, numVerts, flat, quad)
+      : swt_FindSprite(T, C, inds, start, stop, numVerts, flat, quad)
     reversed = swt_spriteReversed
     for (i = start; i + 2 < stop; i = i + 3) {
       if (out + 54 > end || next + 16 > vertsSize) {
@@ -110274,28 +112731,26 @@
           inds[out + 2] = inds[i + 2]
           out = out + 3
         }
-        hasBefore = false
-        found = swt_FindSprite(T, C, inds, i + 3, stop, numVerts, flat, quad)
+        found = rect
+          ? swt_FindRectangle(T, C, inds, i + 3, stop, numVerts, flat, quad)
+          : swt_FindSprite(T, C, inds, i + 3, stop, numVerts, flat, quad)
         reversed = swt_spriteReversed
         continue
       }
 
-      hasAfter = swt_FindSprite(T, C, inds, i + 6, stop, numVerts, flat, after)
-      edges = 0
-      if (hasBefore) {
-        edges |= swt_SharedEdges(T, quad, before)
-      }
-      if (hasAfter) {
-        edges |= swt_SharedEdges(T, quad, after)
-      }
+      hasAfter = rect
+        ? swt_FindRectangle(T, C, inds, i + 6, stop, numVerts, flat, after)
+        : swt_FindSprite(T, C, inds, i + 6, stop, numVerts, flat, after)
+      // An edge shared with the sprite before is the opposite one there.
+      edges = ((shared & 5) << 1) | ((shared & 10) >> 1)
+      shared = hasAfter ? swt_SharedEdges(T, quad, after) : 0
+      edges |= shared
       tl = quad[0]
       tr = quad[1]
       bl = quad[2]
       br = quad[3]
       swt_CutAt(T, tl, tr, 0, edges)
-      swt_CutAt(T, tr, tl, 1, edges)
       swt_CutAt(T, tl, bl, 2, edges)
-      swt_CutAt(T, bl, tl, 3, edges)
 
       if (swt_cuts[0] + swt_cuts[1] + swt_cuts[2] + swt_cuts[3] === 0) {
         for (c = 0; c < 6; c++) {
@@ -110304,26 +112759,42 @@
         out = out + 6
       } else {
         cuts = cuts + 1
-        cols = swt_MakeCuts(swt_cutX, swt_cutU, 0)
-        rows = swt_MakeCuts(swt_cutY, swt_cutV, 2)
-        w = T[tr] - T[tl]
-        h = T[bl + 1] - T[tl + 1]
+        cols = swt_MakeCuts(cutX, cutU, 0)
+        rows = swt_MakeCuts(cutY, cutV, 2)
+        left = T[tl]
+        right = T[tr]
+        top = T[tl + 1]
+        bottom = T[bl + 1]
+        z = T[tl + 2]
+        w = T[tl + 3]
+        uvw = T[tl + 6]
+        fog = T[tl + 7]
+        u = T[tl + 4]
+        v = T[tl + 5]
+        uAcross = T[tr + 4] - u
+        vAcross = T[tr + 5] - v
         // The usual sprite has one color, and there is nothing to mix.
         same0 = flat || swt_SameColor(C, tl + 8, tr + 8, bl + 8, br + 8)
         same1 = flat || swt_SameColor(C, tl + 9, tr + 9, bl + 9, br + 9)
         c0 = C[inds[i + 2] * TV_WORDS + 8]
         c1 = C[inds[i + 2] * TV_WORDS + 9]
         d = next * TV_WORDS
+        corner = next
+        // How far the second and the third vertex of the first triangle of a piece are
+        // before its bottom right one.
+        second = reversed ? 0 : cols
+        third = reversed ? cols : 0
         for (r = 0; r < rows; r++) {
+          y = r === rows - 1 ? bottom : top + (bottom - top) * cutY[r]
+          uDown = (T[bl + 4] - u) * cutV[r]
+          vDown = (T[bl + 5] - v) * cutV[r]
           for (c = 0; c < cols; c++) {
-            s = swt_cutX[c]
-            t = swt_cutY[r]
-            T[d] = c === cols - 1 ? T[tr] : T[tl] + w * s
-            T[d + 1] = r === rows - 1 ? T[bl + 1] : T[tl + 1] + h * t
-            T[d + 2] = T[tl + 2]
-            T[d + 3] = T[tl + 3]
-            T[d + 6] = T[tl + 6]
-            T[d + 7] = T[tl + 7]
+            T[d] = c === cols - 1 ? right : left + (right - left) * cutX[c]
+            T[d + 1] = y
+            T[d + 2] = z
+            T[d + 3] = w
+            T[d + 6] = uvw
+            T[d + 7] = fog
             if (same0) {
               C[d + 8] = c0
             } else {
@@ -110334,34 +112805,29 @@
             } else {
               swt_MixColor(C, d + 9, tl + 9, tr + 9, bl + 9, br + 9, c, r)
             }
-            s = swt_cutU[c]
-            t = swt_cutV[r]
-            T[d + 4] =
-              T[tl + 4] + (T[tr + 4] - T[tl + 4]) * s + (T[bl + 4] - T[tl + 4]) * t
-            T[d + 5] =
-              T[tl + 5] + (T[tr + 5] - T[tl + 5]) * s + (T[bl + 5] - T[tl + 5]) * t
+            s = cutU[c]
+            T[d + 4] = u + uAcross * s + uDown
+            T[d + 5] = v + vAcross * s + vDown
             d = d + TV_WORDS
             if (r > 0 && c > 0) {
               // This vertex is the bottom right of a piece.
-              s = next + r * cols + c
-              inds[out] = s - cols - 1
-              inds[out + 1] = reversed ? s : s - cols
-              inds[out + 2] = reversed ? s - cols : s
-              inds[out + 3] = s - cols - 1
-              inds[out + 4] = reversed ? s - 1 : s
-              inds[out + 5] = reversed ? s : s - 1
+              inds[out] = corner - cols - 1
+              inds[out + 1] = corner - second
+              inds[out + 2] = corner - third
+              inds[out + 3] = corner - cols - 1
+              inds[out + 4] = reversed ? corner - 1 : corner
+              inds[out + 5] = reversed ? corner : corner - 1
               out = out + 6
             }
+            corner = corner + 1
           }
         }
         next = next + rows * cols
       }
 
-      tl = before
-      before = quad
+      tl = quad
       quad = after
       after = tl
-      hasBefore = true
       found = hasAfter
       reversed = swt_spriteReversed
       i = i + 3
@@ -110588,6 +113054,7 @@
     if (swt_NeedsKeepInside(prim, throughmode, result.pixelMapped)) {
       drawIndexCount = swt_KeepInside(
         result,
+        prim,
         inds,
         drawIndexCount,
         indsStart + indsSize,
@@ -110726,6 +113193,9 @@
     var x2
     var y2
     var z
+    var w
+    var uvw
+    var fog
     var u1
     var v1
     var u2
@@ -110853,11 +113323,14 @@
       }
 
       // The four corners: BR, TR, TL, BL.
+      w = T[br + 3]
+      uvw = T[br + 6]
+      fog = T[br + 7]
       for (k = 0; k < 4; k++) {
         D[d + 2] = z
-        D[d + 3] = T[br + 3]
-        D[d + 6] = T[br + 6]
-        D[d + 7] = T[br + 7]
+        D[d + 3] = w
+        D[d + 6] = uvw
+        D[d + 7] = fog
         DC[d + 8] = color0
         DC[d + 9] = color1
         d = d + TV_WORDS
@@ -111109,6 +113582,16 @@
     var S = temp.F32
     var D = sverts.F32
     var DI = sverts.S32
+    var SI = temp.S32
+    var S8 = temp.S8
+    var S16 = temp.S16
+    var hasUV = fmt.uvfmt !== 0
+    var hasColor = fmt.c0fmt !== 0
+    var nrmfmt = fmt.nrmfmt
+    var uvoff = fmt.uvoff >> 2
+    var c0off = fmt.c0off >> 2
+    var nrmoff = fmt.nrmoff >> 2
+    var posoff = fmt.posoff >> 2
     var defaultColor = gstate_getMaterialAmbientRGBA() | 0
     var d = lowerBound * SV_WORDS
     var s = 0
@@ -111123,8 +113606,8 @@
       host
     )
     for (i = 0; i < count; i++) {
-      if (fmt.uvfmt !== 0) {
-        p = s + (fmt.uvoff >> 2)
+      if (hasUV) {
+        p = s + uvoff
         D[d] = S[p]
         D[d + 1] = S[p + 1]
       } else {
@@ -111132,30 +113615,30 @@
         D[d] = 0
         D[d + 1] = 0
       }
-      DI[d + 2] = fmt.c0fmt !== 0 ? temp.S32[s + (fmt.c0off >> 2)] : defaultColor
-      p = s + (fmt.nrmoff >> 2)
-      switch (fmt.nrmfmt) {
+      DI[d + 2] = hasColor ? SI[s + c0off] : defaultColor
+      p = s + nrmoff
+      switch (nrmfmt) {
         case DEC_FLOAT_3:
           D[d + 3] = S[p]
           D[d + 4] = S[p + 1]
           D[d + 5] = S[p + 2]
           break
         case DEC_S16_3:
-          D[d + 3] = temp.S16[p * 2] / 32768
-          D[d + 4] = temp.S16[p * 2 + 1] / 32768
-          D[d + 5] = temp.S16[p * 2 + 2] / 32768
+          D[d + 3] = S16[p * 2] / 32768
+          D[d + 4] = S16[p * 2 + 1] / 32768
+          D[d + 5] = S16[p * 2 + 2] / 32768
           break
         case DEC_S8_3:
-          D[d + 3] = temp.S8[p * 4] / 128
-          D[d + 4] = temp.S8[p * 4 + 1] / 128
-          D[d + 5] = temp.S8[p * 4 + 2] / 128
+          D[d + 3] = S8[p * 4] / 128
+          D[d + 4] = S8[p * 4 + 1] / 128
+          D[d + 5] = S8[p * 4 + 2] / 128
           break
         default:
           D[d + 3] = 0
           D[d + 4] = 0
           D[d + 5] = 1
       }
-      p = s + (fmt.posoff >> 2)
+      p = s + posoff
       D[d + 6] = S[p]
       D[d + 7] = S[p + 1]
       D[d + 8] = S[p + 2]
@@ -111339,6 +113822,30 @@
       this.primType,
       0
     )
+  }
+
+  // JS: what is in the upper half of de_decIndex: the shape of the last curve and how
+  // many indices it has. Only spl_CurveIndex writes there: the indices of the queue,
+  // and what clipping and expanding make from them, stay in the lower half. So the next
+  // curve of the same shape has its indices made.
+  var spl_indexPatches = -1
+  var spl_indexTess = -1
+  var spl_indexCount = 0
+
+  // Into de_decIndex from o on, after Init. Returns how many there are.
+  function spl_CurveIndex(surface, o) {
+    var patches =
+      surface.num_patches_u |
+      (surface.num_patches_v << 8) |
+      (surface.primType << 16) |
+      (surface.isSpline ? 1 << 20 : 0)
+    var tess = surface.tess_u | (surface.tess_v << 8)
+    if (patches !== spl_indexPatches || tess !== spl_indexTess) {
+      spl_indexCount = surface.BuildIndex(de_decIndex, o) - o
+      spl_indexPatches = patches
+      spl_indexTess = tess
+    }
+    return spl_indexCount
   }
 
   // patch_u is the number of quads per patch along u.
@@ -111876,8 +114383,8 @@
     spl_paramsGE = {}
   }
 
-  // The four columns that a row of vertices is made from: pos, its derivative along v,
-  // color and uv (12 numbers), each.
+  // The columns that a row of vertices is made from: pos, its derivative along v, color
+  // and uv (12 numbers), each. Four for each patch.
   var spl_cols = new Float64Array(48)
 
   // To the nearest, and the even one of two.
@@ -111894,9 +114401,13 @@
     return i - f === 0.5 ? i & ~1 : i
   }
 
-  // Each patch is evaluated one row of vertices (fixed v) at a time: first the four
-  // control point rows are folded into four columns with the v weights, then those are
-  // weighted along u.
+  // The surface is evaluated one row of vertices (fixed v) at a time: first the control
+  // points are folded into columns with the v weights, then the four columns of each
+  // patch are weighted along u.
+  // JS: a row goes through all the patches before the next one starts, so the columns
+  // that two patches share are folded once, and only what is used of them. What the
+  // vertices of a patch need of its columns is in variables, with a loop for each
+  // attribute, so that they fit in the registers.
   // Returns whether every vertex has alpha 255.
   function spl_Tessellate(
     out,
@@ -111915,13 +114426,26 @@
     var K = spl_cols
     var tess_u = surface.tess_u
     var tess_v = surface.tess_v
+    var patches_u = surface.num_patches_u
+    var patches_v = surface.num_patches_v
+    var facing = surface.patchFacing
     var pitch = surface.num_points_u * SPL_POINT_WORDS
+    var numColumns = surface.GetPointIndex(patches_u - 1, 0) + 4
+    // color at 3 of a control point, uv at 7.
+    var restStart = col ? 3 : 7
+    var restEnd = tex ? 9 : 7
+    var uScale = uvScale.uScale
+    var vScale = uvScale.vScale
+    var uOff = uvScale.uOff
+    var vOff = uvScale.vOff
     var fullAlpha = true
     var patch_u
     var patch_v
     var tile_u
     var tile_v
-    var base
+    var first
+    var firstWeight
+    var firstOut
     var p
     var q
     var j
@@ -111936,6 +114460,30 @@
     var d1
     var d2
     var d3
+    var x0
+    var x1
+    var x2
+    var x3
+    var y0
+    var y1
+    var y2
+    var y3
+    var z0
+    var z1
+    var z2
+    var z3
+    var s0
+    var s1
+    var s2
+    var s3
+    var t0
+    var t1
+    var t2
+    var t3
+    var r0
+    var r1
+    var r2
+    var r3
     var ux
     var uy
     var uz
@@ -111951,71 +114499,114 @@
     var lenU2
     var lenV2
     var sign
-    var u
     var v
-    for (patch_u = 0; patch_u < surface.num_patches_u; patch_u++) {
-      for (patch_v = 0; patch_v < surface.num_patches_v; patch_v++) {
-        base = surface.GetPointIndex(patch_u, patch_v) * SPL_POINT_WORDS
-        for (tile_v = surface.GetTessStart(patch_v); tile_v <= tess_v; tile_v++) {
-          q = surface.GetIndexV(patch_v, tile_v) * 8
-          b0 = wv[q]
-          b1 = wv[q + 1]
-          b2 = wv[q + 2]
-          b3 = wv[q + 3]
-          d0 = wv[q + 4]
-          d1 = wv[q + 5]
-          d2 = wv[q + 6]
-          d3 = wv[q + 7]
-          for (k = 0; k < 4; k++) {
-            p = base + k * SPL_POINT_WORDS
-            q = k * 12
-            for (j = 0; j < 9; j++) {
-              // pos at 0, color at 6, uv at 10.
-              K[q + (j < 3 ? j : j + 3)] =
-                points[p + j] * b0 +
-                points[p + pitch + j] * b1 +
-                points[p + pitch * 2 + j] * b2 +
-                points[p + pitch * 3 + j] * b3
-              if (j < 3) {
-                K[q + 3 + j] =
-                  points[p + j] * d0 +
-                  points[p + pitch + j] * d1 +
-                  points[p + pitch * 2 + j] * d2 +
-                  points[p + pitch * 3 + j] * d3
-              }
+    if (K.length < numColumns * 12) {
+      K = spl_cols = new Float64Array(numColumns * 12)
+    }
+    for (patch_v = 0; patch_v < patches_v; patch_v++) {
+      for (tile_v = surface.GetTessStart(patch_v); tile_v <= tess_v; tile_v++) {
+        q = surface.GetIndexV(patch_v, tile_v) * 8
+        b0 = wv[q]
+        b1 = wv[q + 1]
+        b2 = wv[q + 2]
+        b3 = wv[q + 3]
+        d0 = wv[q + 4]
+        d1 = wv[q + 5]
+        d2 = wv[q + 6]
+        d3 = wv[q + 7]
+        p = surface.GetPointIndex(0, patch_v) * SPL_POINT_WORDS
+        q = 0
+        for (k = 0; k < numColumns; k++) {
+          // pos at 0, its derivative at 3, color at 6, uv at 10.
+          for (j = 0; j < 3; j++) {
+            x0 = points[p + j]
+            x1 = points[p + pitch + j]
+            x2 = points[p + pitch * 2 + j]
+            x3 = points[p + pitch * 3 + j]
+            K[q + j] = x0 * b0 + x1 * b1 + x2 * b2 + x3 * b3
+            if (nrm) {
+              K[q + 3 + j] = x0 * d0 + x1 * d1 + x2 * d2 + x3 * d3
             }
           }
+          for (j = restStart; j < restEnd; j++) {
+            K[q + 3 + j] =
+              points[p + j] * b0 +
+              points[p + pitch + j] * b1 +
+              points[p + pitch * 2 + j] * b2 +
+              points[p + pitch * 3 + j] * b3
+          }
+          p = p + SPL_POINT_WORDS
+          q = q + 12
+        }
 
-          o =
+        for (patch_u = 0; patch_u < patches_u; patch_u++) {
+          first = surface.GetTessStart(patch_u)
+          firstWeight = surface.GetIndexU(patch_u, first) * 8
+          firstOut =
             surface.GetIndex(
-              surface.GetIndexU(patch_u, surface.GetTessStart(patch_u)),
+              surface.GetIndexU(patch_u, first),
               surface.GetIndexV(patch_v, tile_v),
               patch_u,
               patch_v
             ) * SV_WORDS
-          for (tile_u = surface.GetTessStart(patch_u); tile_u <= tess_u; tile_u++) {
-            q = surface.GetIndexU(patch_u, tile_u) * 8
+          k = surface.GetPointIndex(patch_u, 0) * 12
+
+          x0 = K[k]
+          y0 = K[k + 1]
+          z0 = K[k + 2]
+          x1 = K[k + 12]
+          y1 = K[k + 13]
+          z1 = K[k + 14]
+          x2 = K[k + 24]
+          y2 = K[k + 25]
+          z2 = K[k + 26]
+          x3 = K[k + 36]
+          y3 = K[k + 37]
+          z3 = K[k + 38]
+          q = firstWeight
+          o = firstOut
+          for (tile_u = first; tile_u <= tess_u; tile_u++) {
             b0 = wu[q]
             b1 = wu[q + 1]
             b2 = wu[q + 2]
             b3 = wu[q + 3]
-            O[o + 6] = K[0] * b0 + K[12] * b1 + K[24] * b2 + K[36] * b3
-            O[o + 7] = K[1] * b0 + K[13] * b1 + K[25] * b2 + K[37] * b3
-            O[o + 8] = K[2] * b0 + K[14] * b1 + K[26] * b2 + K[38] * b3
-            nx = 0
-            ny = 0
-            nz = 1
-            if (nrm) {
+            O[o + 6] = x0 * b0 + x1 * b1 + x2 * b2 + x3 * b3
+            O[o + 7] = y0 * b0 + y1 * b1 + y2 * b2 + y3 * b3
+            O[o + 8] = z0 * b0 + z1 * b1 + z2 * b2 + z3 * b3
+            q = q + 8
+            o = o + SV_WORDS
+          }
+
+          q = firstWeight
+          o = firstOut
+          if (nrm) {
+            s0 = K[k + 3]
+            t0 = K[k + 4]
+            r0 = K[k + 5]
+            s1 = K[k + 15]
+            t1 = K[k + 16]
+            r1 = K[k + 17]
+            s2 = K[k + 27]
+            t2 = K[k + 28]
+            r2 = K[k + 29]
+            s3 = K[k + 39]
+            t3 = K[k + 40]
+            r3 = K[k + 41]
+            for (tile_u = first; tile_u <= tess_u; tile_u++) {
+              b0 = wu[q]
+              b1 = wu[q + 1]
+              b2 = wu[q + 2]
+              b3 = wu[q + 3]
               d0 = wu[q + 4]
               d1 = wu[q + 5]
               d2 = wu[q + 6]
               d3 = wu[q + 7]
-              ux = K[0] * d0 + K[12] * d1 + K[24] * d2 + K[36] * d3
-              uy = K[1] * d0 + K[13] * d1 + K[25] * d2 + K[37] * d3
-              uz = K[2] * d0 + K[14] * d1 + K[26] * d2 + K[38] * d3
-              vx = K[3] * b0 + K[15] * b1 + K[27] * b2 + K[39] * b3
-              vy = K[4] * b0 + K[16] * b1 + K[28] * b2 + K[40] * b3
-              vz = K[5] * b0 + K[17] * b1 + K[29] * b2 + K[41] * b3
+              ux = x0 * d0 + x1 * d1 + x2 * d2 + x3 * d3
+              uy = y0 * d0 + y1 * d1 + y2 * d2 + y3 * d3
+              uz = z0 * d0 + z1 * d1 + z2 * d2 + z3 * d3
+              vx = s0 * b0 + s1 * b1 + s2 * b2 + s3 * b3
+              vy = t0 * b0 + t1 * b1 + t2 * b2 + t3 * b3
+              vz = r0 * b0 + r1 * b1 + r2 * b2 + r3 * b3
               nx = uy * vz - uz * vy
               ny = uz * vx - ux * vz
               nz = ux * vy - uy * vx
@@ -112028,9 +114619,9 @@
                 // normal would be NaN or random (dark patches on Pac-Man Arrangement's
                 // ghosts, #12354). Use the limit instead: next to an edge where
                 // dP/dv = 0, dP/dv ~ (u - u_edge) * d2P/dudv.
-                mx = K[3] * d0 + K[15] * d1 + K[27] * d2 + K[39] * d3
-                my = K[4] * d0 + K[16] * d1 + K[28] * d2 + K[40] * d3
-                mz = K[5] * d0 + K[17] * d1 + K[29] * d2 + K[41] * d3
+                mx = s0 * d0 + s1 * d1 + s2 * d2 + s3 * d3
+                my = t0 * d0 + t1 * d1 + t2 * d2 + t3 * d3
+                mz = r0 * d0 + r1 * d1 + r2 * d2 + r3 * d3
                 if (lenV2 <= lenU2) {
                   sign = tile_u * 2 > tess_u ? -1 : 1
                   nx = (uy * mz - uz * my) * sign
@@ -112055,43 +114646,98 @@
                 ny = 0
                 nz = 1
               }
-              if (surface.patchFacing) {
+              if (facing) {
                 nx = -nx
                 ny = -ny
                 nz = -nz
               }
+              O[o + 3] = nx
+              O[o + 4] = ny
+              O[o + 5] = nz
+              q = q + 8
+              o = o + SV_WORDS
             }
-            O[o + 3] = nx
-            O[o + 4] = ny
-            O[o + 5] = nz
+          } else {
+            for (tile_u = first; tile_u <= tess_u; tile_u++) {
+              O[o + 3] = 0
+              O[o + 4] = 0
+              O[o + 5] = 1
+              o = o + SV_WORDS
+            }
+          }
 
-            if (col) {
-              a = spl_ColorByte(K[9] * b0 + K[21] * b1 + K[33] * b2 + K[45] * b3)
+          q = firstWeight
+          o = firstOut
+          if (col) {
+            x0 = K[k + 6]
+            y0 = K[k + 7]
+            z0 = K[k + 8]
+            s0 = K[k + 9]
+            x1 = K[k + 18]
+            y1 = K[k + 19]
+            z1 = K[k + 20]
+            s1 = K[k + 21]
+            x2 = K[k + 30]
+            y2 = K[k + 31]
+            z2 = K[k + 32]
+            s2 = K[k + 33]
+            x3 = K[k + 42]
+            y3 = K[k + 43]
+            z3 = K[k + 44]
+            s3 = K[k + 45]
+            for (tile_u = first; tile_u <= tess_u; tile_u++) {
+              b0 = wu[q]
+              b1 = wu[q + 1]
+              b2 = wu[q + 2]
+              b3 = wu[q + 3]
+              a = spl_ColorByte(s0 * b0 + s1 * b1 + s2 * b2 + s3 * b3)
               if (a < 255) {
                 fullAlpha = false
               }
               OI[o + 2] =
-                spl_ColorByte(K[6] * b0 + K[18] * b1 + K[30] * b2 + K[42] * b3) |
-                (spl_ColorByte(K[7] * b0 + K[19] * b1 + K[31] * b2 + K[43] * b3) <<
-                  8) |
-                (spl_ColorByte(K[8] * b0 + K[20] * b1 + K[32] * b2 + K[44] * b3) <<
-                  16) |
+                spl_ColorByte(x0 * b0 + x1 * b1 + x2 * b2 + x3 * b3) |
+                (spl_ColorByte(y0 * b0 + y1 * b1 + y2 * b2 + y3 * b3) << 8) |
+                (spl_ColorByte(z0 * b0 + z1 * b1 + z2 * b2 + z3 * b3) << 16) |
                 (a << 24)
-            } else {
+              q = q + 8
+              o = o + SV_WORDS
+            }
+          } else {
+            for (tile_u = first; tile_u <= tess_u; tile_u++) {
               OI[o + 2] = defcolor
+              o = o + SV_WORDS
             }
+          }
 
-            if (tex) {
-              u = K[10] * b0 + K[22] * b1 + K[34] * b2 + K[46] * b3
-              v = K[11] * b0 + K[23] * b1 + K[35] * b2 + K[47] * b3
-            } else {
-              // Generate texcoord
-              u = patch_u + tile_u / tess_u
-              v = patch_v + tile_v / tess_v
+          q = firstWeight
+          o = firstOut
+          if (tex) {
+            x0 = K[k + 10]
+            y0 = K[k + 11]
+            x1 = K[k + 22]
+            y1 = K[k + 23]
+            x2 = K[k + 34]
+            y2 = K[k + 35]
+            x3 = K[k + 46]
+            y3 = K[k + 47]
+            for (tile_u = first; tile_u <= tess_u; tile_u++) {
+              b0 = wu[q]
+              b1 = wu[q + 1]
+              b2 = wu[q + 2]
+              b3 = wu[q + 3]
+              O[o] = (x0 * b0 + x1 * b1 + x2 * b2 + x3 * b3) * uScale + uOff
+              O[o + 1] = (y0 * b0 + y1 * b1 + y2 * b2 + y3 * b3) * vScale + vOff
+              q = q + 8
+              o = o + SV_WORDS
             }
-            O[o] = u * uvScale.uScale + uvScale.uOff
-            O[o + 1] = v * uvScale.vScale + uvScale.vOff
-            o = o + SV_WORDS
+          } else {
+            // Generate texcoord
+            v = (patch_v + tile_v / tess_v) * vScale + vOff
+            for (tile_u = first; tile_u <= tess_u; tile_u++) {
+              O[o] = (patch_u + tile_u / tess_u) * uScale + uOff
+              O[o + 1] = v
+              o = o + SV_WORDS
+            }
           }
         }
       }
@@ -112166,8 +114812,10 @@
     var fullAlpha
     var uvGenMode
     var prim
+    var P
+    var S
+    var U
     var i
-    var j
     var o
     var p
     drawEngine_bytesRead = 0
@@ -112268,21 +114916,26 @@
       num_points,
       null
     )
+    P = spl_points
+    S = C.F32
+    U = C.U8
+    o = 0
     for (i = 0; i < num_points; i++) {
       p =
         (de_idxHeap !== null ? de_idxHeap[de_idxPos + i * de_idxStep] : i) * SV_WORDS
-      o = i * SPL_POINT_WORDS
-      for (j = 0; j < 3; j++) {
-        spl_points[o + j] = C.F32[p + 6 + j]
-      }
-      for (j = 0; j < 4; j++) {
-        spl_points[o + 3 + j] = C.U8[(p + 2) * 4 + j]
-      }
-      spl_points[o + 7] = C.F32[p]
-      spl_points[o + 8] = C.F32[p + 1]
+      P[o] = S[p + 6]
+      P[o + 1] = S[p + 7]
+      P[o + 2] = S[p + 8]
+      P[o + 3] = U[p * 4 + 8]
+      P[o + 4] = U[p * 4 + 9]
+      P[o + 5] = U[p * 4 + 10]
+      P[o + 6] = U[p * 4 + 11]
+      P[o + 7] = S[p]
+      P[o + 8] = S[p + 1]
       if (i === 0) {
         defcolor = C.S32[p + 2]
       }
+      o = o + SPL_POINT_WORDS
     }
 
     if (predecoded) {
@@ -112310,7 +114963,7 @@
     // between the parts generate indices in the lower half, over the parts still to come
     // (NFS Most Wanted's music visualizer, #22104).
     indsStart = de_decIndex.length >> 1
-    count = surface.BuildIndex(de_decIndex, indsStart) - indsStart
+    count = spl_CurveIndex(surface, indsStart)
 
     vertTypeID = GetVertTypeID(
       (vertType & ~GE_VTYPE_IDX_MASK) | GE_VTYPE_IDX_16BIT,
@@ -112434,18 +115087,22 @@
     var c = 0
     var d = 1640531535
     var h = 374761393
-    var end = pos + words
-    var end4 = pos + (words & ~3)
+    var mul = imul
+    var end = (pos + words) | 0
+    var end4 = (pos + (words & ~3)) | 0
+    // JS: an argument that a loop changes stays a tagged value in V8, converted in
+    // each round, unless it is made an integer before.
+    pos = pos | 0
     if (words >= 4) {
-      for (; pos < end4; pos = pos + 4) {
-        a = (a + imul(src32[pos], -2048144777)) | 0
-        a = imul((a << 13) | (a >>> 19), -1640531535)
-        b = (b + imul(src32[pos + 1], -2048144777)) | 0
-        b = imul((b << 13) | (b >>> 19), -1640531535)
-        c = (c + imul(src32[pos + 2], -2048144777)) | 0
-        c = imul((c << 13) | (c >>> 19), -1640531535)
-        d = (d + imul(src32[pos + 3], -2048144777)) | 0
-        d = imul((d << 13) | (d >>> 19), -1640531535)
+      for (; pos < end4; pos = (pos + 4) | 0) {
+        a = (a + mul(src32[pos], -2048144777)) | 0
+        a = mul((a << 13) | (a >>> 19), -1640531535)
+        b = (b + mul(src32[(pos + 1) | 0], -2048144777)) | 0
+        b = mul((b << 13) | (b >>> 19), -1640531535)
+        c = (c + mul(src32[(pos + 2) | 0], -2048144777)) | 0
+        c = mul((c << 13) | (c >>> 19), -1640531535)
+        d = (d + mul(src32[(pos + 3) | 0], -2048144777)) | 0
+        d = mul((d << 13) | (d >>> 19), -1640531535)
       }
       h =
         (((a << 1) | (a >>> 31)) +
@@ -112456,11 +115113,11 @@
     }
     h = (h + words * 4) | 0
     for (; pos < end; pos++) {
-      h = (h + imul(src32[pos], -1028477379)) | 0
-      h = imul((h << 17) | (h >>> 15), 668265263)
+      h = (h + mul(src32[pos], -1028477379)) | 0
+      h = mul((h << 17) | (h >>> 15), 668265263)
     }
-    h = imul(h ^ (h >>> 15), -2048144777)
-    h = imul(h ^ (h >>> 13), -1028477379)
+    h = mul(h ^ (h >>> 15), -2048144777)
+    h = mul(h ^ (h >>> 13), -1028477379)
     texHash[TEXHASH_RESULT] = h ^ (h >>> 16)
   }
 
@@ -112628,6 +115285,11 @@
   // the zeros that are there already, because the memory ends before.
   var texOutBytes = 0
   var texOutCut = false
+  // JS: a big level that needs no change (32 bits, or indices of 8, with its rows
+  // together) is not copied to texOut: texOutView is a view of its bytes where they
+  // are, and null for the others. Only if who asks for the level allows it.
+  var texOutMayView = false
+  var texOutView = null
 
   // JS: when the game is closed. texSrc would keep its whole memory alive too.
   function TextureDecoder_Release() {
@@ -112640,6 +115302,16 @@
     texSrc8 = null
     texSrc16 = null
     texSrc32 = null
+    texOutView = null
+  }
+
+  // Makes the view of the source, of texOutBytes, if it can be one.
+  function UseTextureView(w, bufw) {
+    if (!texOutMayView || texOutCut || w !== bufw || texOutBytes < 0x10000) {
+      return false
+    }
+    texOutView = texSrc8.subarray(texSrc, texSrc + texOutBytes)
+    return true
   }
 
   function SetTextureSourceTemp() {
@@ -112686,6 +115358,7 @@
     var bx
     var n
     var dest
+    s = s | 0 // as in TextureHash
     for (by = 0; by < byc; by++) {
       for (bx = 0; bx < bxc; bx++) {
         dest = d + bx * 4
@@ -112905,12 +115578,39 @@
     return sum & (sum >>> 16)
   }
 
-  function DeIndexTexture8To32(dst32, src8, s, stride, w, h) {
+  function DeIndexTexture8To32(dst32, src8, src32, s, stride, w, h) {
+    var lut = texLut32
     var sum = -1
+    var words = w >> 2
     var d = 0
     var v
+    var a
+    var b
+    var c
+    var e
+    var p
     var x
     var y
+    if (((s | stride | w) & 3) === 0) {
+      for (y = 0; y < h; y++) {
+        p = s >> 2
+        for (x = 0; x < words; x++) {
+          v = src32[p + x]
+          a = lut[v & 255]
+          b = lut[(v >>> 8) & 255]
+          c = lut[(v >>> 16) & 255]
+          e = lut[v >>> 24]
+          sum &= a & b & c & e
+          dst32[d] = a
+          dst32[d + 1] = b
+          dst32[d + 2] = c
+          dst32[d + 3] = e
+          d = d + 4
+        }
+        s = s + stride
+      }
+      return sum
+    }
     for (y = 0; y < h; y++) {
       for (x = 0; x < w; x++) {
         v = texLut32[src8[s + x]]
@@ -112977,7 +115677,7 @@
     if (bitsPerIndex === 8) {
       PrepareClutLookup(clut, base, 256, is32)
       if (is32) {
-        sum = DeIndexTexture8To32(texOut32, texSrc8, texSrc, bufw, w, h)
+        sum = DeIndexTexture8To32(texOut32, texSrc8, texSrc32, texSrc, bufw, w, h)
       } else {
         sum = DeIndexTexture8To16(
           texOut16,
@@ -113066,13 +115766,33 @@
     return sum & (sum >>> 16)
   }
 
+  // The and of n colors of 32 bits, a multiple of 4.
+  // JS: only its alpha counts, so it stops as soon as that is not full.
+  function SumTexture32(src32, s, n) {
+    var sum = -1
+    var end = (s + n) | 0
+    s = s | 0
+    for (; s < end && sum >>> 24 === 0xff; s = (s + 4) | 0) {
+      sum &= src32[s] & src32[(s + 1) | 0] & src32[(s + 2) | 0] & src32[(s + 3) | 0]
+    }
+    return sum
+  }
+
   // CopyAndSumMask32
   function DecodeTexture32(dst32, src32, s, stride, w, h) {
     var sum = -1
     var d = 0
+    var n = w * h
     var c
     var x
     var y
+    if (stride === w && n >= 1024 && (n & 3) === 0) {
+      // JS: the browser copies a block faster. The source may be the end of dst32
+      // (see UnswizzleToTemp): set copies as if it read everything first, and the
+      // sum is that of the copy.
+      dst32.set(src32.subarray(s, s + n))
+      return SumTexture32(dst32, 0, n)
+    }
     for (y = 0; y < h; y++) {
       for (x = 0; x < w; x++) {
         c = src32[s + x]
@@ -113352,8 +116072,9 @@
     return format < 4 ? format : TEXFMT_8888
   }
 
-  // Decodes a level of the texture that gstate describes into texOut. Returns
-  // whether all of it is opaque (TextureAlpha::Solid).
+  // Decodes a level of the texture that gstate describes into texOut, or leaves it
+  // where it is (see texOutView). Returns whether all of it is opaque
+  // (TextureAlpha::Solid).
   function DecodeTextureLevel(format, clutformat, texaddr, level, bufw, toClut8) {
     var w = gstate_getTextureWidth(level)
     var h = gstate_getTextureHeight(level)
@@ -113385,6 +116106,7 @@
     TextureDecoder_ReserveOut(outBytes)
     texOutBytes = outBytes
     texOutCut = false
+    texOutView = null
 
     // The address, the stride and the size are all up to the game.
     available = IsPPGEAtlasFakeAddress(texaddr)
@@ -113454,7 +116176,9 @@
           if (swizzled) {
             UnswizzleToTemp(w, h, bufw, 8)
           }
-          CopyIndices(texOut8, texSrc8, texSrc, bufw, w, h, false)
+          if (!UseTextureView(w, bufw)) {
+            CopyIndices(texOut8, texSrc8, texSrc, bufw, w, h, false)
+          }
           return false
         }
         return ReadIndexedTex(w, h, level, 8, bufw, swizzled)
@@ -113492,7 +116216,9 @@
         if (swizzled) {
           UnswizzleToTemp(w, h, bufw, 32)
         }
-        sum = DecodeTexture32(texOut32, texSrc32, texSrc >> 2, bufw, w, h)
+        sum = UseTextureView(w, bufw)
+          ? SumTexture32(texSrc32, texSrc >> 2, w * h)
+          : DecodeTexture32(texOut32, texSrc32, texSrc >> 2, bufw, w, h)
         return sum >>> 24 === 0xff
 
       default:
@@ -116994,7 +119720,7 @@
     return true
   }
 
-  // Decodes a level to texOut.
+  // Decodes a level to texOut, or leaves it where it is (see texOutView).
   function textureCache_LoadTextureLevel(entry, plan, srcLevel) {
     var texaddr = gstate_getTextureAddress(srcLevel)
     var solid = DecodeTextureLevel(
@@ -117124,6 +119850,13 @@
       w = plan.depth === 1 ? Math.max(plan.w >> i, 1) : plan.w
       h = plan.depth === 1 ? Math.max(plan.h >> i, 1) : plan.h
       TextureDecoder_ReserveOut(w * h * texGLBytes[dstFmt])
+      // SpreadRows, HalveLevel and a level smaller than it should be need the one
+      // before in texOut.
+      texOutMayView =
+        plan.levelsToLoad === 1 &&
+        (webgl2 || plan.levelsToCreate === 1) &&
+        gstate_getTextureWidth(level) === w &&
+        gstate_getTextureHeight(level) === h
       textureCache_LoadTextureLevel(entry, plan, level)
       if (!gl) {
         continue
@@ -117137,7 +119870,8 @@
           h
         )
       }
-      data = dstFmt < TEXFMT_8888 ? texOut16 : texOut8
+      data = texOutView || (dstFmt < TEXFMT_8888 ? texOut16 : texOut8)
+      texOutView = null
       if (plan.depth !== 1) {
         gl.texSubImage3D(target, 0, 0, 0, i, w, h, 1, format, type, data)
       } else if (webgl2) {
@@ -117928,13 +120662,11 @@
       s = s + (attribute + "mediump vec3 normal;\n")
       attrs |= 1 << 4
     }
-    if (!useHWTransform) {
-      s = s + (attribute + "highp float fog;\n")
-      attrs |= 1 << 7
-    }
     if (hasTexcoord) {
       texCoordInVec3 = !useHWTransform && doTextureTransform && !isModeThrough
-      s = s + (attribute + (texCoordInVec3 ? "vec3" : "vec2") + " texcoord;\n")
+      // JS: the fog of the software transform comes in the w of texcoord (it is next to
+      // it in the vertices): one attribute less to set in each draw.
+      s = s + (attribute + (useHWTransform ? "vec2" : "highp vec4") + " texcoord;\n")
       attrs |= 1 << 1
     }
     if (hasColor || !useHWTransform) {
@@ -118109,8 +120841,8 @@
       s =
         s +
         (texCoordInVec3
-          ? "  v_texcoord = texcoord;\n"
-          : "  v_texcoord = vec3(texcoord, 1.0);\n")
+          ? "  v_texcoord = texcoord.xyz;\n"
+          : "  v_texcoord = vec3(texcoord.xy, 1.0);\n")
       s = s + "  v_color0 = color0;\n"
       if (lmode) {
         s = s + "  v_color1 = color1;\n"
@@ -118118,8 +120850,8 @@
       s =
         s +
         (screenLinearVaryings
-          ? "  v_fogdepth = vec2(fog, 1.0);\n"
-          : "  v_fogdepth = fog;\n")
+          ? "  v_fogdepth = vec2(texcoord.w, 1.0);\n"
+          : "  v_fogdepth = texcoord.w;\n")
 
       // If non-through, the viewport has already been applied here.
       s = s + "  vec4 outPos = position;\n"
@@ -119690,7 +122422,6 @@
     "normal",
     "cpulit0",
     "cpulit1",
-    "fog",
   ]
 
   // The uniforms. The first ones are the matrices.
@@ -119760,6 +122491,42 @@
     "u_depal_mask_shift_off_fmt",
     "u_mipBias",
     "u_texLodBias",
+  ]
+  // The bits that shaderManager_UpdateUniforms asks for before it sets each one: the
+  // location is not looked for in a program that does not have them.
+  var shaderManager_uniformBits = [
+    DIRTY_PROJMATRIX,
+    DIRTY_WORLDMATRIX,
+    DIRTY_VIEWMATRIX,
+    DIRTY_TEXMATRIX,
+    DIRTY_FRAMEBUFFER_DIM,
+    DIRTY_VIEWPORT_UNIFORMS,
+    DIRTY_VIEWPORT_UNIFORMS,
+    DIRTY_RASTER_OFFSET,
+    DIRTY_RASTER_OFFSET,
+    DIRTY_TEXENV,
+    DIRTY_FOGCOLOR,
+    DIRTY_FOGCOEF,
+    DIRTY_ALPHACOLORREF,
+    DIRTY_ALPHACOLORMASK,
+    DIRTY_COLORWRITEMASK,
+    DIRTY_STENCILREPLACEVALUE,
+    DIRTY_SHADERBLEND,
+    DIRTY_SHADERBLEND,
+    DIRTY_SHADERBLEND | DIRTY_FRAMEBUFFER_DIM,
+    DIRTY_AMBIENT,
+    DIRTY_MATAMBIENTALPHA,
+    DIRTY_MATDIFFUSE,
+    DIRTY_MATSPECULAR,
+    DIRTY_MATEMISSIVE,
+    DIRTY_UVSCALEOFFSET,
+    DIRTY_TEXCLAMP,
+    DIRTY_TEXCLAMP,
+    DIRTY_TEX_ALPHA_MUL,
+    DIRTY_LIGHT_CONTROL,
+    DIRTY_DEPAL,
+    DIRTY_MIPBIAS,
+    DIRTY_MIPBIAS,
   ]
   var shaderManager_lightNames = [
     "u_lightpos",
@@ -119859,6 +122626,8 @@
     var i
     var j
     var names = shaderManager_uniformNames
+    var available = vs.uniformMask | fs.uniformMask
+    var has
     var program = glc_LinkProgram(vs.shader, fs.shader, shaderManager_attribs)
     this.vs = vs
     this.fs = fs
@@ -119867,7 +122636,7 @@
     this.attrMask = vs.attrMask
     this.clipDistances = vs.clipDistances
     this.mipBiasSeq = -1
-    this.availableUniforms = vs.uniformMask | fs.uniformMask
+    this.availableUniforms = available
     this.locs = []
     // What the program has now, not to set again the same value: many of the bits
     // of gstate_c.dirty stand for more than one uniform.
@@ -119888,12 +122657,16 @@
 
     glc_UseProgram(program)
     for (i = 0; i < names.length; i++) {
-      this.locs.push(gl.getUniformLocation(program, names[i]))
+      has = (available & shaderManager_uniformBits[i]) !== 0
+      this.locs.push(has ? gl.getUniformLocation(program, names[i]) : null)
     }
     for (i = 0; i < 4; i++) {
+      has = (available & (DIRTY_LIGHT0 << i)) !== 0
       for (j = 0; j < shaderManager_lightNames.length; j++) {
         this.locs.push(
-          gl.getUniformLocation(program, shaderManager_lightNames[j] + i)
+          has
+            ? gl.getUniformLocation(program, shaderManager_lightNames[j] + i)
+            : null
         )
       }
     }
@@ -119901,7 +122674,9 @@
     gl.uniform1i(gl.getUniformLocation(program, "tex"), TEX_SLOT_PSP_TEXTURE)
     gl.uniform1i(gl.getUniformLocation(program, "fbotex"), TEX_SLOT_SHADERBLEND_SRC)
     gl.uniform1i(gl.getUniformLocation(program, "testtex"), TEX_SLOT_ALPHATEST)
-    gl.uniform1i(gl.getUniformLocation(program, "pal"), TEX_SLOT_CLUT)
+    if (available & DIRTY_DEPAL) {
+      gl.uniform1i(gl.getUniformLocation(program, "pal"), TEX_SLOT_CLUT)
+    }
     // Used in the shader for range culling.
     gl.uniform1f(gl.getUniformLocation(program, "u_NaN"), NaN)
   }
@@ -120019,7 +122794,11 @@
       i = i + 1
     }
     if (i < 16) {
-      c.set(m, o)
+      // JS: a loop is shorter than a call to set for so few, and those before i are
+      // equal already.
+      for (; i < 16; i++) {
+        c[o + i] = m[i]
+      }
       gl.uniformMatrix4fv(loc, false, m)
     }
   }
@@ -120520,6 +123299,8 @@
     var lo
     var hi
     var i
+    var all
+    var count
     DirtyDepalForDraw(pixelMapped)
     dirty = gstate_c.dirty & DIRTY_ALL_UNIFORMS
     if (dirty) {
@@ -120555,8 +123336,11 @@
 
     // Deferred dirtying! Let's see if we can make this even more clever later.
     if (shaderManager_switchDirty !== 0) {
-      for (i = 0; i < shaderManager_programs.length; i++) {
-        shaderManager_dirty[i] |= shaderManager_switchDirty
+      dirty = shaderManager_switchDirty
+      all = shaderManager_dirty
+      count = shaderManager_programs.length
+      for (i = 0; i < count; i++) {
+        all[i] |= dirty
       }
       shaderManager_switchDirty = 0
     }
@@ -120669,6 +123453,10 @@
   var glc_depthClampOn = -1
   var glc_clipMask = -1
   var glc_ditherOn = -1
+
+  // The kinds of framebuffer of glc_CreateFBO that this context has said to be
+  // complete: 1, the color alone; 2, with depth.
+  var glc_completeKinds = 0
 
   // For glc_DrawQuad.
   var glc_quadBuffer = null
@@ -120799,6 +123587,7 @@
     glc_CheckExtensions()
     glc_quadBuffer = null
     glc_quadProgram = null
+    glc_completeKinds = 0
     glc_Invalidate()
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
     gl.frontFace(gl.CCW)
@@ -121301,6 +124090,8 @@
       depthIsTexture: false,
       hasDepth: !!withDepth,
     }
+    var max = glcaps.maxTextureSize
+    var kind = withDepth ? 2 : 1
     var status
     f.fbo = gl.createFramebuffer()
     f.color = gl.createTexture()
@@ -121372,8 +124163,24 @@
         f.depth
       )
     }
+    // The formats are always the same ones, and a size that a texture can have
+    // changes nothing: asking again only makes the browser wait for all that the
+    // video card still has to do. A renderbuffer has a limit of its own. If there is
+    // no more video memory nobody notices it: PPSSPP only logs it.
+    if (
+      glc_completeKinds & kind &&
+      w >= 1 &&
+      h >= 1 &&
+      w <= max &&
+      h <= max &&
+      (f.depthIsTexture || !withDepth)
+    ) {
+      return f
+    }
     status = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
-    if (status !== gl.FRAMEBUFFER_COMPLETE && !gl.isContextLost()) {
+    if (status === gl.FRAMEBUFFER_COMPLETE) {
+      glc_completeKinds |= kind
+    } else if (!gl.isContextLost()) {
       ERROR_LOG("G3D", "Framebuffer %dx%d not complete: %04x", w, h, status)
       glc_DeleteFBO(f)
       return null
@@ -121970,7 +124777,11 @@
   var fbm_useBufferedRendering = true
   var fbm_vfbs = []
   var fbm_bvfbs = [] // blitting framebuffers (for download)
-  var fbm_drawPixelsCache = [] // { tex, w, h, frameNumber }
+  var fbm_drawPixelsCache = [] // { tex, w, h, frameNumber, address, format, stride }
+  // While a framebuffer is made, its color and its stencil come from the same
+  // pixels: the last texture of framebufferManager_MakePixelTexture serves for both.
+  var fbm_keepPixels = false
+  var fbm_keptPixels = null
   var fbm_frameNumber = 0
 
   // Sampled in UpdateRenderSize.
@@ -122732,6 +125543,8 @@
         (params.isDrawing || fixedFb) &&
         vfb.fb_stride > 0
       ) {
+        fbm_keepPixels = true
+        fbm_keptPixels = null
         gpu_PerformWriteColorFromMemory(params.fb_address, colorByteSize)
         // Alpha was already done by PerformWriteColorFromMemory.
         framebufferManager_PerformWriteStencilFromMemory(
@@ -122739,6 +125552,8 @@
           colorByteSize,
           WriteStencil_STENCIL_IS_ZERO | WriteStencil_IGNORE_ALPHA
         )
+        fbm_keepPixels = false
+        fbm_keptPixels = null
       }
 
       framebufferManager_DiscardFramebufferCopy()
@@ -123628,6 +126443,7 @@
           gl.UNSIGNED_BYTE,
           pixels
         )
+        fbm_EndUpload()
         gpuStats.perFrame.numUploads = gpuStats.perFrame.numUploads + 1
       }
       gstate_Dirty(DIRTY_ALL_RENDER_STATE)
@@ -123949,9 +126765,21 @@
   // The pixels on their way from or to GL go in the buffer of the texture decoder
   // (texOut8, texOut32): nobody keeps anything there from one call to the next.
 
+  // The UNPACK_ROW_LENGTH that fbm_ConvertPixels left set.
+  var fbm_rowLength = 0
+
+  function fbm_EndUpload() {
+    if (fbm_rowLength !== 0) {
+      fbm_rowLength = 0
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
+    }
+  }
+
   // The pixels of the memory as RGBA8, w * h of them, one row after the other. It
   // is a view of the memory when that is already so, and of the shared buffer
   // otherwise. Depth keeps its two bytes in R and G.
+  // In WebGL 2 the view can have other pixels between the rows, that the browser
+  // jumps over: call fbm_EndUpload after the upload.
   function fbm_ConvertPixels(srcAddr, format, stride, w, h) {
     var o = Memory_Offset(srcAddr)
     var end = o + ((h - 1) * stride + w) * BufferFormatBytesPerPixel(format)
@@ -123969,6 +126797,21 @@
     n = 0
     if (format === GE_FORMAT_8888 && stride === w) {
       return HEAPU8.subarray(o, o + w * h * 4)
+    }
+    if (
+      format === GE_FORMAT_8888 &&
+      gl &&
+      glcaps.webgl2 &&
+      stride > w &&
+      stride <= w * 2 &&
+      w * h >= 4096 &&
+      end <= HEAPU8.length
+    ) {
+      // Not for small pieces, where it is no faster, nor for narrow ones: some
+      // browsers copy all that there is between the rows too.
+      fbm_rowLength = stride
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, stride)
+      return HEAPU8.subarray(o & ~3, end)
     }
     TextureDecoder_ReserveOut(w * h * 4)
     out = texOut32
@@ -124010,10 +126853,23 @@
   // JS: PPSSPP hashes the pixels to look for the same ones in its textures. Here
   // the hash would take longer than the upload.
   function framebufferManager_MakePixelTexture(srcAddr, format, stride, w, h) {
-    var entry = null
-    var pixels = fbm_ConvertPixels(srcAddr, format, stride, w, h)
+    var entry = fbm_keptPixels
+    var pixels
     var e
     var i
+    if (
+      fbm_keepPixels &&
+      entry &&
+      entry.address === srcAddr &&
+      entry.format === format &&
+      entry.stride === stride &&
+      entry.w === w &&
+      entry.h === h
+    ) {
+      return entry
+    }
+    entry = null
+    pixels = fbm_ConvertPixels(srcAddr, format, stride, w, h)
     for (i = 0; i < fbm_drawPixelsCache.length; i++) {
       e = fbm_drawPixelsCache[i]
       if (e.w === w && e.h === h && e.frameNumber < fbm_frameNumber - 3) {
@@ -124036,7 +126892,15 @@
         pixels
       )
     } else {
-      entry = { tex: gl.createTexture(), w: w, h: h, frameNumber: 0 }
+      entry = {
+        tex: gl.createTexture(),
+        w: w,
+        h: h,
+        frameNumber: 0,
+        address: 0,
+        format: 0,
+        stride: 0,
+      }
       fbm_drawPixelsCache.push(entry)
       glc_BindTexture(FBM_TEX_UNIT, entry.tex)
       glc_SetSampler(gl.LINEAR, gl.CLAMP_TO_EDGE)
@@ -124052,7 +126916,14 @@
         pixels
       )
     }
+    fbm_EndUpload()
     entry.frameNumber = fbm_frameNumber
+    if (fbm_keepPixels) {
+      entry.address = srcAddr
+      entry.format = format
+      entry.stride = stride
+      fbm_keptPixels = entry
+    }
     return entry
   }
 
@@ -125559,6 +128430,8 @@
       }
     }
     fbm_drawPixelsCache = []
+    fbm_keepPixels = false
+    fbm_keptPixels = null
   }
 
   // Binds a copy of the current render target's depth, for
@@ -126957,11 +129830,11 @@
   //   clipInfoFlags, drawEngine_vsid) -> an object with useHWTransform, or null;
   //   shaderManager_ApplyFragmentShader(drawEngine_vsid, vshader,
   //   drawEngine_pipelineState, clipInfoFlags, pixelMapped) -> null if it fails.
-  //   Attributes: 0 position (vec3, vec4 in software), 1 texcoord (vec2, vec3
-  //   in software), 2 color0, 3 color1 (software only), 4 normal, 7 fog
-  //   (software only). There are no weights: the decoder skins. 5 and 6 are
-  //   cpulit0 and cpulit1 (ATTR_CPU_LIT0 and 1 of the C++), there only when
-  //   clipInfoFlags has ClipInfoFlags_CpuLit.
+  //   Attributes: 0 position (vec3, vec4 in software), 1 texcoord (vec2, vec4
+  //   in software: its w is the fog), 2 color0, 3 color1 (software only), 4
+  //   normal. There are no weights: the decoder skins. 5 and 6 are cpulit0 and
+  //   cpulit1 (ATTR_CPU_LIT0 and 1 of the C++), there only when clipInfoFlags
+  //   has ClipInfoFlags_CpuLit.
   //
   // JS: left out: the software depth raster, virtual reality, the camera hacks
   // and the functions for the debugger. "de_" is private to this section.
@@ -127105,6 +129978,10 @@
   var de_indexRings = []
   var de_zeroCpuLitBuffer = null
   var de_zeroCpuLitVerts = 0 // how many vertices it is for
+  // How many of the indices of swt_WriteQuadIndices are in a buffer that is never
+  // written again: 170 quads, 2 KB.
+  var DE_QUAD_INDICES = 1020
+  var de_quadIndexBuffer = null
 
   function StreamRing(size) {
     this.size = size
@@ -127475,6 +130352,9 @@
       if (de_zeroCpuLitBuffer) {
         glc_DeleteBuffer(de_zeroCpuLitBuffer)
       }
+      if (de_quadIndexBuffer) {
+        glc_DeleteBuffer(de_quadIndexBuffer)
+      }
     }
     drawEngine_DeviceLost()
     de_decoders = {}
@@ -127488,6 +130368,7 @@
     de_indexRings = []
     de_zeroCpuLitBuffer = null
     de_zeroCpuLitVerts = 0
+    de_quadIndexBuffer = null
     drawEngine_fboTexBound = false
   }
 
@@ -127845,9 +130726,8 @@
     return (min !== 0 && minProjZ < min) || (max !== 0xffff && maxProjZ > max)
   }
 
-  // The results of a bounding box scan: whether any vertex is inside each side of the
-  // clipping cube (all: 63), and outside the Z sides; the range of the depth.
-  var de_boxInside = 0
+  // The results of a bounding box scan: whether any vertex is outside the Z sides of
+  // the clipping cube, or behind the near one; the range of the depth.
   var de_boxOutsideZ = false
   var de_boxBehindNear = false
   // The least and the most.
@@ -127855,9 +130735,151 @@
   // small integer makes an object for it, here two for each draw.
   var de_boxZ = new Float64Array(2)
 
-  // H: the array to read, from p on, every stride elements, multiplied by scale.
-  // I: the indices (null: none), from ip on.
-  function de_ScanBoundingBox(
+  // Returns false if all the vertices are outside one side of the clipping cube, and
+  // the results count for nothing then.
+  // H: the array to read, from p on, every stride elements.
+  // I: the indices (null: none), from ip on, every istep.
+  // inside: the sides that some vertex is known to be inside of: 0, or 15 for the
+  // depth alone (1, 2, 4 and 8 are left, right, bottom and top; 16 and 32, near and
+  // far).
+  // JS: first the four sides, until there is a vertex inside each, mostly the first
+  // one, and then the depth of all, without X and Y. One function for floats and
+  // another for integers, so that each reads one kind of number.
+  function de_ScanFloatBox(H, p, stride, I, ip, istep, count, m, depthClip, inside) {
+    var m0 = m[0]
+    var m1 = m[1]
+    var m2 = m[2]
+    var m3 = m[3]
+    var m4 = m[4]
+    var m5 = m[5]
+    var m6 = m[6]
+    var m7 = m[7]
+    var m8 = m[8]
+    var m9 = m[9]
+    var m10 = m[10]
+    var m11 = m[11]
+    var m12 = m[12]
+    var m13 = m[13]
+    var m14 = m[14]
+    var m15 = m[15]
+    var zScale = gstate_getViewportZScale()
+    var outsideZ = false
+    var anyBehind = false
+    var minZ = 3.4028234663852886e38 // FLT_MAX
+    var maxZ = -minZ
+    var i
+    var q
+    var px
+    var py
+    var pz
+    var x
+    var y
+    var z
+    var w
+    var d
+    for (i = 0; inside !== 15 && i < count; i++) {
+      q = (p + (I !== null ? I[ip + i * istep] : i) * stride) | 0
+      px = H[q]
+      py = H[q + 1]
+      pz = H[q + 2]
+      x = fround(
+        fround(fround(px * m0) + fround(py * m4)) + fround(fround(pz * m8) + m12)
+      )
+      y = fround(
+        fround(fround(px * m1) + fround(py * m5)) + fround(fround(pz * m9) + m13)
+      )
+      w = fround(
+        fround(fround(px * m3) + fround(py * m7)) + fround(fround(pz * m11) + m15)
+      )
+      if (x + w >= 0) {
+        inside |= 1
+      }
+      if (w - x >= 0) {
+        inside |= 2
+      }
+      if (y + w >= 0) {
+        inside |= 4
+      }
+      if (w - y >= 0) {
+        inside |= 8
+      }
+    }
+    if (inside !== 15) {
+      return false
+    }
+    for (i = 0; i < count; i++) {
+      q = (p + (I !== null ? I[ip] : i) * stride) | 0
+      ip = ip + istep
+      px = H[q]
+      py = H[q + 1]
+      pz = H[q + 2]
+      // JS: in floats, as the C++, so that a flat draw stays flat.
+      z = fround(
+        fround(fround(px * m2) + fround(py * m6)) + fround(fround(pz * m10) + m14)
+      )
+      w = fround(
+        fround(fround(px * m3) + fround(py * m7)) + fround(fround(pz * m11) + m15)
+      )
+      if (Math.abs(z) < w) {
+        // Inside both (w is above 0), and the epsilon only takes it further in.
+        inside |= 48
+        // Divided only for a new least or most: the product of two floats is exact.
+        z = fround(zScale * z)
+        if (z < minZ * w) {
+          d = fround(z / w)
+          if (d < minZ) {
+            minZ = d
+          }
+        }
+        if (z > maxZ * w) {
+          d = fround(z / w)
+          if (d > maxZ) {
+            maxZ = d
+          }
+        }
+      } else {
+        // We need to add the same culling epsilons as when setting up the cull
+        // distances in the vertex shader, so we don't over-cull here.
+        d = 0.0000304 / w
+        x = z + w + d
+        y = w - z + d
+        if (x >= 0) {
+          inside |= 16
+        }
+        if (y >= 0) {
+          inside |= 32
+        }
+        if (x < 0 || y < 0) {
+          outsideZ = true
+        }
+        if (z + w < 0) {
+          anyBehind = true
+          if (depthClip) {
+            // What's behind the near plane is clipped away before it's drawn, so its
+            // screen Z (which behind the eye is meaningless) doesn't count, and the
+            // near plane's does instead (see TestBoundingBoxFast).
+            continue
+          }
+        }
+        // NaN compares false, so it's never picked.
+        z = fround(fround(zScale * z) / w)
+        if (z < minZ) {
+          minZ = z
+        }
+        if (z > maxZ) {
+          maxZ = z
+        }
+      }
+    }
+    de_boxOutsideZ = outsideZ
+    de_boxBehindNear = anyBehind
+    de_boxZ[0] = minZ
+    de_boxZ[1] = maxZ
+    return inside === 63
+  }
+
+  // The same for positions of 8 and 16 bits, multiplied by scale (exact in a float).
+  function de_ScanIntBox(
     H,
     p,
     stride,
@@ -127867,7 +130889,8 @@
     istep,
     count,
     m,
-    depthClip
+    depthClip,
+    inside
   ) {
     var m0 = m[0]
     var m1 = m[1]
@@ -127886,10 +130909,8 @@
     var m14 = m[14]
     var m15 = m[15]
     var zScale = gstate_getViewportZScale()
-    var inside = 0
     var outsideZ = false
     var anyBehind = false
-    var behind
     var minZ = 3.4028234663852886e38 // FLT_MAX
     var maxZ = -minZ
     var i
@@ -127902,25 +130923,16 @@
     var z
     var w
     var d
-    for (i = 0; i < count; i++) {
-      if (I !== null) {
-        q = p + I[ip] * stride
-        ip = ip + istep
-      } else {
-        q = p + i * stride
-      }
-      px = H[q] * scale
-      py = H[q + 1] * scale
-      pz = H[q + 2] * scale
+    for (i = 0; inside !== 15 && i < count; i++) {
+      q = (p + (I !== null ? I[ip + i * istep] : i) * stride) | 0
+      px = fround(H[q] * scale)
+      py = fround(H[q + 1] * scale)
+      pz = fround(H[q + 2] * scale)
       x = fround(
         fround(fround(px * m0) + fround(py * m4)) + fround(fround(pz * m8) + m12)
       )
       y = fround(
         fround(fround(px * m1) + fround(py * m5)) + fround(fround(pz * m9) + m13)
-      )
-      // JS: in floats, as the C++, so that a flat draw stays flat.
-      z = fround(
-        fround(fround(px * m2) + fround(py * m6)) + fround(fround(pz * m10) + m14)
       )
       w = fround(
         fround(fround(px * m3) + fround(py * m7)) + fround(fround(pz * m11) + m15)
@@ -127937,44 +130949,79 @@
       if (w - y >= 0) {
         inside |= 8
       }
-      // We need to add the same culling epsilons as when setting up the cull
-      // distances in the vertex shader, so we don't over-cull here.
-      d = 0.0000304 / w
-      x = z + w + d
-      y = w - z + d
-      if (x >= 0) {
-        inside |= 16
-      }
-      if (y >= 0) {
-        inside |= 32
-      }
-      if (x < 0 || y < 0) {
-        outsideZ = true
-      }
-      behind = z + w < 0
-      if (behind) {
-        anyBehind = true
-        if (depthClip) {
-          // What's behind the near plane is clipped away before it's drawn, so its
-          // screen Z (which behind the eye is meaningless) doesn't count, and the near
-          // plane's does instead (see TestBoundingBoxFast).
-          continue
+    }
+    if (inside !== 15) {
+      return false
+    }
+    for (i = 0; i < count; i++) {
+      q = (p + (I !== null ? I[ip] : i) * stride) | 0
+      ip = ip + istep
+      px = fround(H[q] * scale)
+      py = fround(H[q + 1] * scale)
+      pz = fround(H[q + 2] * scale)
+      // JS: in floats, as the C++, so that a flat draw stays flat.
+      z = fround(
+        fround(fround(px * m2) + fround(py * m6)) + fround(fround(pz * m10) + m14)
+      )
+      w = fround(
+        fround(fround(px * m3) + fround(py * m7)) + fround(fround(pz * m11) + m15)
+      )
+      if (Math.abs(z) < w) {
+        // Inside both (w is above 0), and the epsilon only takes it further in.
+        inside |= 48
+        // Divided only for a new least or most: the product of two floats is exact.
+        z = fround(zScale * z)
+        if (z < minZ * w) {
+          d = fround(z / w)
+          if (d < minZ) {
+            minZ = d
+          }
+        }
+        if (z > maxZ * w) {
+          d = fround(z / w)
+          if (d > maxZ) {
+            maxZ = d
+          }
+        }
+      } else {
+        // We need to add the same culling epsilons as when setting up the cull
+        // distances in the vertex shader, so we don't over-cull here.
+        d = 0.0000304 / w
+        x = z + w + d
+        y = w - z + d
+        if (x >= 0) {
+          inside |= 16
+        }
+        if (y >= 0) {
+          inside |= 32
+        }
+        if (x < 0 || y < 0) {
+          outsideZ = true
+        }
+        if (z + w < 0) {
+          anyBehind = true
+          if (depthClip) {
+            // What's behind the near plane is clipped away before it's drawn, so its
+            // screen Z (which behind the eye is meaningless) doesn't count, and the
+            // near plane's does instead (see TestBoundingBoxFast).
+            continue
+          }
+        }
+        // NaN compares false, so it's never picked.
+        z = fround(fround(zScale * z) / w)
+        if (z < minZ) {
+          minZ = z
+        }
+        if (z > maxZ) {
+          maxZ = z
         }
       }
-      // NaN compares false, so it's never picked.
-      z = fround(fround(zScale * z) / w)
-      if (z < minZ) {
-        minZ = z
-      }
-      if (z > maxZ) {
-        maxZ = z
-      }
     }
-    de_boxInside = inside
     de_boxOutsideZ = outsideZ
     de_boxBehindNear = anyBehind
     de_boxZ[0] = minZ
     de_boxZ[1] = maxZ
+    return inside === 63
   }
 
   // This culls collections of points against the six planes, and computes the min and
@@ -128016,6 +131063,7 @@
     var gpuDoesZ
     var flatZ
     var flatInside
+    var visible
     if (vertexCount === 0) {
       return false
     }
@@ -128027,21 +131075,21 @@
     )
     switch (vertType & GE_VTYPE_POS_MASK) {
       case GE_VTYPE_POS_FLOAT:
-        de_ScanBoundingBox(
+        visible = de_ScanFloatBox(
           host ? host.F32 : HEAPF32,
           p >> 2,
           stride >> 2,
-          1,
           de_idxHeap,
           de_idxPos,
           de_idxStep,
           vertexCount,
           cullMatrix,
-          depthClip
+          depthClip,
+          0
         )
         break
       case GE_VTYPE_POS_16BIT:
-        de_ScanBoundingBox(
+        visible = de_ScanIntBox(
           HEAP16,
           p >> 1,
           stride >> 1,
@@ -128051,11 +131099,12 @@
           de_idxStep,
           vertexCount,
           cullMatrix,
-          depthClip
+          depthClip,
+          0
         )
         break
       case GE_VTYPE_POS_8BIT:
-        de_ScanBoundingBox(
+        visible = de_ScanIntBox(
           HEAP8,
           p,
           stride,
@@ -128065,7 +131114,8 @@
           de_idxStep,
           vertexCount,
           cullMatrix,
-          depthClip
+          depthClip,
+          0
         )
         break
       default:
@@ -128073,7 +131123,7 @@
         // Pos = 0, so invalid draw.
         return false
     }
-    if (de_boxInside !== 63) {
+    if (!visible) {
       // All vertices were outside one side of the clipping cube. We can skip the draw
       // entirely.
       return false
@@ -128235,23 +131285,23 @@
       return
     }
     fmt = de_dec.decFmt
-    de_ScanBoundingBox(
+    de_ScanFloatBox(
       de_decoded.F32,
       fmt.posoff >> 2,
       fmt.stride >> 2,
-      1,
       null,
       0,
       0,
       de_numDecodedVerts,
       gstate_c.cullMatrix,
-      gstate_isDepthClipEnabled()
+      gstate_isDepthClipEnabled(),
+      15
     )
     vpZOffset = gstate_getViewportZCenter()
-    minProjZ = de_boxZ[0] + vpZOffset
-    maxProjZ = de_boxZ[1] + vpZOffset
+    minProjZ = fround(de_boxZ[0] + vpZOffset)
+    maxProjZ = fround(de_boxZ[1] + vpZOffset)
     if (gstate_isDepthClipEnabled() && de_boxBehindNear) {
-      nearZ = vpZOffset - gstate_getViewportZScale()
+      nearZ = fround(vpZOffset - gstate_getViewportZScale())
       minProjZ = Math.min(minProjZ, nearZ)
       maxProjZ = Math.max(maxProjZ, nearZ)
     }
@@ -128456,6 +131506,8 @@
 
   // JS: made once for the most vertices there can be. What no draw reaches is never
   // written, so it takes no memory.
+  // X, Y, Z and W of each vertex. X and Y are only for the clipped triangles, but the
+  // last one of a list with loose vertices takes what an earlier draw left here.
   var de_clipPos = null
   var de_vertClass = null
   // Where the indices of the draw start in de_decIndex.
@@ -128607,6 +131659,7 @@
     var S = de_decoded.F32
     var fmt = de_clipFmt
     var world = gstate_worldMatrix
+    var lightIn = lighter_in
     var lit = lighter_out
     var C = de_cpuLitColors.S32
     var o = v * de_clipStride
@@ -128669,7 +131722,14 @@
     wx = x * world[0] + y * world[3] + z * world[6] + world[9]
     wy = x * world[1] + y * world[4] + z * world[7] + world[10]
     wz = x * world[2] + y * world[5] + z * world[8] + world[11]
-    Lighter_Light(color, wx, wy, wz, nx, ny, nz)
+    lightIn[0] = wx
+    lightIn[1] = wy
+    lightIn[2] = wz
+    lightIn[3] = nx
+    lightIn[4] = ny
+    lightIn[5] = nz
+    lightIn[6] = color
+    Lighter_Light()
     if (de_clipLmode) {
       C[v * 2] =
         swt_ToU8(lit[0]) |
@@ -128948,8 +132008,9 @@
       fillArray(de_cpuLitDone, 0, 0, origVerts)
     }
 
-    // A triangle becomes at most two. They always fit: the 65535 vertices of a flush
-    // make less than 65536 * 3 indices, and the array has room for 12 times that.
+    // A triangle becomes at most two. They always fit: a flush has less than
+    // 65536 * 6 indices (a curve has the most), and with those made here, 3 times
+    // that, they stay in the lower half of the array (see spl_CurveIndex).
     out = inds
     o = indexCount
     for (i = 0; i + 3 <= indexCount; i = i + 3) {
@@ -129205,6 +132266,12 @@
       return
     }
     i = inds >> 1
+    if (vertexCount === spl_indexCount && i === de_decIndex.length >> 1) {
+      // JS: a whole curve: it uses all its vertices, and its last index is the largest.
+      indexLowerBound = 0
+      indexUpperBound = de_decIndex[i + vertexCount - 1]
+      return
+    }
     for (end = i + vertexCount; i < end; i++) {
       v = de_decIndex[i]
       if (v < lower) {
@@ -129371,7 +132438,10 @@
       dv.verts = verts
       dv.host = host
       dv.vertexCount = vertexCount
-      LoadUVScaleOffset(dv.uvScale)
+      if (de_dec.prescale) {
+        // JS: the other decoders don't look at it.
+        LoadUVScaleOffset(dv.uvScale)
+      }
       dv.indexLowerBound = lowerBound
       dv.indexUpperBound = upperBound
       dv.predecoded = false
@@ -129800,6 +132870,24 @@
     gl.drawElements(0x0004, count, 0x1403, 0)
   }
 
+  // The Expand functions of the software transform always give the same indices, one
+  // quad after another.
+  function de_BindQuadIndices() {
+    var inds
+    var i
+    if (de_quadIndexBuffer) {
+      glc_BindElementBuffer(de_quadIndexBuffer)
+      return
+    }
+    inds = new Uint16Array(DE_QUAD_INDICES)
+    for (i = 0; i * 6 < DE_QUAD_INDICES; i++) {
+      swt_WriteQuadIndices(inds, i * 6, i * 4)
+    }
+    de_quadIndexBuffer = gl.createBuffer()
+    glc_BindElementBuffer(de_quadIndexBuffer)
+    gl.bufferData(0x8893, inds, 0x88e4)
+  }
+
   var de_indexBytes = null
   var de_swParams = null
   var de_swResult = null
@@ -129814,6 +132902,7 @@
     var action
     var prim
     var unshared
+    var mask = 7
     if (!params) {
       params = de_swParams = new SoftwareTransformParams()
       result = de_swResult = new SoftwareTransformResult()
@@ -129909,13 +132998,26 @@
         de_Upload(0x8892, result.drawBuffer.U8, 0, result.drawVertexCount * 40)
       }
       gl.vertexAttribPointer(0, 4, 0x1406, false, 40, 0)
-      gl.vertexAttribPointer(1, 3, 0x1406, false, 40, 16)
+      gl.vertexAttribPointer(1, 4, 0x1406, false, 40, 16)
       gl.vertexAttribPointer(2, 4, 0x1401, true, 40, 32)
-      gl.vertexAttribPointer(3, 4, 0x1401, true, 40, 36)
-      gl.vertexAttribPointer(7, 1, 0x1406, false, 40, 28)
-      glc_EnableAttribs(0x8f)
+      // color1, if the shader has it. When it is on already it has to point to a buffer
+      // that exists, and this takes no more than turning it off.
+      if ((vshader.attrMask | glc_attribs) & 8) {
+        gl.vertexAttribPointer(3, 4, 0x1401, true, 40, 36)
+        mask = 15
+      }
+      glc_EnableAttribs(mask)
       if (unshared) {
         gl.drawArrays(0x0004, 0, result.drawIndexCount)
+      } else if (
+        prim !== GE_PRIM_TRIANGLES &&
+        result.drawIndexCount <= DE_QUAD_INDICES &&
+        // Where the Expand functions write: swt_KeepInside puts its own after them.
+        result.indsStart ===
+          (prim === GE_PRIM_POINTS ? vertexCount : vertexCount & ~1)
+      ) {
+        de_BindQuadIndices()
+        gl.drawElements(0x0004, result.drawIndexCount, 0x1403, 0)
       } else {
         de_DrawIndexed(result.indsStart, result.drawIndexCount)
       }
@@ -141003,10 +144105,16 @@
     var r1
     var wy0 = 4
     var wy1 = 0
-    var wx0
+    // With h2: the columns of chroma at both sides of a pixel, mixed from two rows
+    // with v2.
+    var cb0 = 0
+    var cb1 = 0
+    var cr0 = 0
+    var cr1 = 0
+    var half = v2 ? 8 : 2
+    var shift = v2 ? 4 : 2
     var x
     var y
-    var x0
     var x1
     var cb
     var cr
@@ -141032,24 +144140,30 @@
       }
       for (x = 0; x < w; x++) {
         if (h2) {
-          x0 = (x - 1) >> 1
-          x1 = x0 + 1 < halfW ? x0 + 1 : halfW
-          x0 = x0 < 0 ? 0 : x0
-          wx0 = x & 1 ? 3 : 1
-          if (v2) {
-            cb =
-              ((Cb[r0 + x0] * wx0 + Cb[r0 + x1] * (4 - wx0)) * wy0 +
-                (Cb[r1 + x0] * wx0 + Cb[r1 + x1] * (4 - wx0)) * wy1 +
-                8) >>
-              4
-            cr =
-              ((Cr[r0 + x0] * wx0 + Cr[r0 + x1] * (4 - wx0)) * wy0 +
-                (Cr[r1 + x0] * wx0 + Cr[r1 + x1] * (4 - wx0)) * wy1 +
-                8) >>
-              4
+          if (x & 1 || x === 0) {
+            // The one at the right is now at the left. The first pixel only has one.
+            x1 = (x + 1) >> 1
+            x1 = x1 < halfW ? x1 : halfW
+            cb0 = cb1
+            cr0 = cr1
+            if (v2) {
+              cb1 = Cb[r0 + x1] * wy0 + Cb[r1 + x1] * wy1
+              cr1 = Cr[r0 + x1] * wy0 + Cr[r1 + x1] * wy1
+            } else {
+              cb1 = Cb[r0 + x1]
+              cr1 = Cr[r0 + x1]
+            }
+            if (x === 0) {
+              cb0 = cb1
+              cr0 = cr1
+            }
+          }
+          if (x & 1) {
+            cb = (cb0 * 3 + cb1 + half) >> shift
+            cr = (cr0 * 3 + cr1 + half) >> shift
           } else {
-            cb = (Cb[r0 + x0] * wx0 + Cb[r0 + x1] * (4 - wx0) + 2) >> 2
-            cr = (Cr[r0 + x0] * wx0 + Cr[r0 + x1] * (4 - wx0) + 2) >> 2
+            cb = (cb0 + cb1 * 3 + half) >> shift
+            cr = (cr0 + cr1 * 3 + half) >> shift
           }
         } else if (v2) {
           cb = (Cb[r0 + x] * wy0 + Cb[r1 + x] * wy1 + 2) >> 2
@@ -141209,6 +144323,30 @@
     return (b << 16) | (g << 8) | r
   }
 
+  // The words of a picture in memory: those of the heap or, if it is at an address
+  // that is not a multiple of 4 or goes on in the next mirror of the VRAM, a copy
+  // that jpeg_closeImage puts back.
+  var jpeg_image = null
+
+  function jpeg_openImage(addr, size) {
+    var bytes
+    if ((addr & 3) === 0 && memory_isWhole(addr, size)) {
+      jpeg_image = HEAP32
+      return Memory_Offset(addr) >> 2
+    }
+    bytes = new Uint8Array(size)
+    bytes.set(memory_get(Memory_Offset(addr), size))
+    jpeg_image = new Int32Array(bytes.buffer)
+    return 0
+  }
+
+  function jpeg_closeImage(addr) {
+    if (jpeg_image !== HEAP32) {
+      memory_set(Memory_Offset(addr), new Uint8Array(jpeg_image.buffer))
+    }
+    jpeg_image = null
+  }
+
   // The loop of JpegCsc and JpegMJpegCsc.
   function jpeg_convertPlanes(
     imageAddr,
@@ -141223,33 +144361,50 @@
     var Y = Memory_Offset(yCbCrAddr)
     var Cb = Y + width * height
     var Cr = Cb + sizeCb
-    var out = Memory_Offset(imageAddr) >> 2
-    // An even image goes in blocks of 2x2, with the chroma of the first pixel. The
-    // order matters where the rows overlap, in a buffer narrower than the image.
-    var step = ((width | height) & 1) === 0 && height > 1 ? 2 : 1
+    var out = jpeg_openImage(imageAddr, (bufferWidth * (height - 1) + width) * 4)
+    var image = jpeg_image
     var x
     var y
-    var i
-    var k
+    var y0
+    var y1
+    var y2
+    var y3
     var cb
     var cr
     var row
-    for (y = 0; y < height; y = y + step) {
-      row = (width >> widthShift) * (y >> heightShift)
-      for (x = 0; x < width; x = x + step) {
-        cb = HEAPU8[Cb + row + (x >> widthShift)]
-        cr = HEAPU8[Cr + row + (x >> widthShift)]
-        for (k = y; k < y + step; k++) {
-          for (i = x; i < x + step; i++) {
-            HEAP32[out + bufferWidth * k + i] = convertYCbCrToABGR(
-              HEAPU8[Y + width * k + i],
-              cb,
-              cr
-            )
-          }
+    var at
+    // An even image goes in blocks of 2x2, with the chroma of the first pixel. The
+    // order matters where the rows overlap, in a buffer narrower than the image.
+    if (((width | height) & 1) === 0 && height > 1) {
+      for (y = 0; y < height; y = y + 2) {
+        row = (width >> widthShift) * (y >> heightShift)
+        for (x = 0; x < width; x = x + 2) {
+          at = Y + width * y + x
+          y0 = HEAPU8[at]
+          y1 = HEAPU8[at + 1]
+          y2 = HEAPU8[at + width]
+          y3 = HEAPU8[at + width + 1]
+          cb = HEAPU8[Cb + row + (x >> widthShift)]
+          cr = HEAPU8[Cr + row + (x >> widthShift)]
+          at = out + bufferWidth * y + x
+          image[at] = convertYCbCrToABGR(y0, cb, cr)
+          image[at + 1] = convertYCbCrToABGR(y1, cb, cr)
+          image[at + bufferWidth] = convertYCbCrToABGR(y2, cb, cr)
+          image[at + bufferWidth + 1] = convertYCbCrToABGR(y3, cb, cr)
+        }
+      }
+    } else {
+      for (y = 0; y < height; y++) {
+        row = (width >> widthShift) * (y >> heightShift)
+        for (x = 0; x < width; x++) {
+          y0 = HEAPU8[Y + width * y + x]
+          cb = HEAPU8[Cb + row + (x >> widthShift)]
+          cr = HEAPU8[Cr + row + (x >> widthShift)]
+          image[out + bufferWidth * y + x] = convertYCbCrToABGR(y0, cb, cr)
         }
       }
     }
+    jpeg_closeImage(imageAddr)
   }
 
   function JpegCsc(imageAddr, yCbCrAddr, widthHeight, bufferWidth, chroma) {
@@ -141391,6 +144546,7 @@
   function DecodeJpeg(jpegAddr, jpegSize, imageAddr) {
     var image = jpeg_load(jpegAddr, jpegSize)
     var data
+    var words
     var outSize
     var out
     var i = 0
@@ -141413,13 +144569,16 @@
     }
     jpeg_usec = jpeg_usec + Math.floor((image.width * image.height) / 110)
     data = image.data
+    out = jpeg_openImage(imageAddr, outSize)
+    words = jpeg_image
     for (y = 0; y < image.height; y++) {
-      out = (Memory_Offset(imageAddr) >> 2) + y * mjpegWidth
       for (x = 0; x < image.width; x++) {
-        HEAP32[out + x] = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16)
+        words[out + x] = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16)
         i = i + 3
       }
+      out = out + mjpegWidth
     }
+    jpeg_closeImage(imageAddr)
     return jpeg_getWidthHeight(image.width, image.height)
   }
 
