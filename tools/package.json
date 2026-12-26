@@ -1,0 +1,9 @@
+{
+  "name": "playstationportable-tools",
+  "private": true,
+  "description": "Build and test tools of PlayStationPortable (not needed to play)",
+  "license": "GPL-2.0-or-later",
+  "dependencies": {
+    "acorn": "8.19.2"
+  }
+}

@@ -1,0 +1,19 @@
+[
+  "header", "common", "config", "memmap", "errorcodes", "coretiming",
+  "mipsstate", "hle", "kernelobjects",
+  "vfpuutils", "interpreter", "interpretervfpu", "jit", "jitvfpu",
+  "core", "kernel", "kernelthread", "kernelinterrupt", "kernelsync",
+  "kernelmemory", "kernelmsg", "kerneltime", "kernelmodule", "elf",
+  "kirk", "prxdecrypter", "amctrl",
+  "filesystem", "isofs", "memstick", "io", "umd", "flash0fonts",
+  "ctrl", "rtc", "power", "utility", "savedata", "dialogs", "ppge", "pgf",
+  "font", "display",
+  "audio", "webaudio", "sas", "sasreverb",
+  "at3", "at3plus", "atrac", "audiocodec", "mp3",
+  "psmfdemux", "videodecoder", "mpeg", "psmf",
+  "gestate", "gpucommon", "ge", "vertexdecoder", "softwaretransform", "spline",
+  "texturedecoder", "texturecache", "shaderid", "vertexshader",
+  "fragmentshader", "shadermanager", "glcontext", "framebuffer",
+  "drawengine", "statemapping", "stencil", "presentation",
+  "net", "misc", "hletables", "input", "embed", "footer"
+]
