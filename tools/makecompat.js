@@ -1,5 +1,6 @@
-// Writes in src/core.js the games of assets/compat.ini that need a
-// compatibility flag, only for the flags that the sections read.
+// Writes in the section core.js of PlayStationPortable.js the games of
+// assets/compat.ini that need a compatibility flag, only for the flags that the
+// sections read.
 //
 //   node tools/makecompat.js [--ppsspp DIR] [--check]
 //
@@ -11,7 +12,7 @@
 
 var fs = require("fs")
 var path = require("path")
-
+var emulator = require("./source.js")
 
 var root = path.join(__dirname, "..")
 var args = process.argv.slice(2)
@@ -22,19 +23,17 @@ if (args.indexOf("--ppsspp") >= 0) {
 }
 
 function fail(text) {
+  // eslint-disable-next-line
   console.log(text)
   process.exit(1)
 }
 
 // The flags there are, with their type.
 function readFlags() {
-  var text = fs.readFileSync(
-    path.join(ppsspp, "Core", "Compatibility.h"),
-    "utf8"
-  )
+  var text = fs.readFileSync(path.join(ppsspp, "Core", "Compatibility.h"), "utf8")
   var body = /struct CompatFlags \{([\s\S]*?)\n\};/.exec(text)[1]
   var flags = {}
-  body.replace(/^\s*(\w+)\s+(\w+);/gm, function (all, type, name) {
+  body.replace(/^\s*(\w+)\s+(\w+);/gm, function (_all, type, name) {
     flags[name] = type
   })
   return flags
@@ -42,36 +41,26 @@ function readFlags() {
 
 // The flags that the sections read: g_CompatFlags.X, or through a variable
 // with compat in its name.
-function readUsed(flags) {
+function readUsed(flags, source) {
   var used = {}
-  fs.readdirSync(path.join(root, "src")).forEach(function (file) {
-    var text
-    if (!/\.js$/.test(file)) {
-      return
-    }
-    text = fs
-      .readFileSync(path.join(root, "src", file), "utf8")
-      .replace(/^\s*\/\/.*$/gm, "")
-    text.replace(
+  source
+    .replace(/^ *\/\/.*$/gm, "")
+    .replace(
       /\b(?:\w*[cC]ompat\w*)(?:\.flags)?\.([A-Z]\w*)/g,
-      function (all, name) {
+      function (_all, name) {
         if (!flags.hasOwnProperty(name)) {
-          fail(file + ": PPSSPP has no compatibility flag " + name)
+          fail("PPSSPP has no compatibility flag " + name)
         }
         used[name] = true
       }
     )
-  })
   return used
 }
 
 // { section: { game ID: value } }, the first one that there is of each. The
 // names of the sections and the IDs are compared without their case.
 function readIni() {
-  var text = fs.readFileSync(
-    path.join(ppsspp, "assets", "compat.ini"),
-    "utf8"
-  )
+  var text = fs.readFileSync(path.join(ppsspp, "assets", "compat.ini"), "utf8")
   var sections = {}
   var section = null
   text.split(/\r?\n/).forEach(function (line) {
@@ -103,7 +92,7 @@ function listOf(ids) {
       lines.push(line)
       line = ""
     }
-    line += word
+    line = line + word
   })
   lines.push(line)
   return lines
@@ -114,21 +103,25 @@ function listOf(ids) {
 }
 
 function replaceTable(source, name, rows) {
-  var start = source.indexOf("  var " + name + " = {\n")
+  var start = source.indexOf("\n  var " + name + " = {\n") + 1
   var end = source.indexOf("\n  }\n", start)
-  if (start < 0 || end < 0) {
-    fail("src/core.js has no " + name)
+  if (start < 1 || end < 0) {
+    fail("PlayStationPortable.js has no " + name)
   }
   start = source.indexOf("\n", start) + 1
   return source.slice(0, start) + rows + source.slice(end + 1)
 }
 
+// Without what Prettier changes: the spaces, and the comma after the last one.
+function squeeze(text) {
+  return text.replace(/\s+/g, "").replace(/,}/g, "}")
+}
+
 function main() {
   var flags = readFlags()
-  var used = readUsed(flags)
+  var source = emulator.read()
+  var used = readUsed(flags, source)
   var ini = readIni()
-  var file = path.join(root, "src", "core.js")
-  var source = fs.readFileSync(file, "utf8")
   var games = ""
   var values = ""
   var without = []
@@ -147,34 +140,41 @@ function main() {
         return
       }
       if (!number) {
-        games += "    " + name + ":\n      " + listOf(ids) + ",\n"
+        games = games + "    " + name + ":\n      " + listOf(ids) + ",\n"
         return
       }
-      values += "    " + name + ": {\n"
+      values = values + "    " + name + ": {\n"
       ids.forEach(function (id) {
         var value = Number(section[id])
         if (flags[name] !== "float" || isNaN(value)) {
           fail(name + ": " + id + " has a value that is not a number")
         }
-        values += "      " + (/^[A-Z]\w*$/.test(id) ? id : JSON.stringify(id))
-        values += ": " + value + ",\n"
+        values =
+          values +
+          (/^[A-Z]\w*$/.test(id) ? id : JSON.stringify(id)) +
+          ": " +
+          value +
+          ",\n"
       })
-      values += "    },\n"
+      values = values + "    },\n"
     })
   result = replaceTable(source, "compat_games", games)
   result = replaceTable(result, "compat_values", values)
+  // eslint-disable-next-line
   console.log(
     Object.keys(used).length +
       " flags are read. Without a PSP game in compat.ini: " +
       (without.join(", ") || "none")
   )
-  if (result === source) {
-    console.log("The lists of src/core.js are up to date")
+  if (squeeze(result) === squeeze(source)) {
+    // eslint-disable-next-line
+    console.log("The lists of core.js are up to date")
   } else if (checkOnly) {
-    fail("The lists of src/core.js are old: run node tools/makecompat.js")
+    fail("The lists of core.js are old: run node tools/makecompat.js")
   } else {
-    fs.writeFileSync(file, result)
-    console.log("Written in src/core.js")
+    emulator.write(result)
+    // eslint-disable-next-line
+    console.log("Written in core.js. Now run node tools/minify.js")
   }
 }
 

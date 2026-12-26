@@ -75,9 +75,13 @@
           />
         </svg>
       </button>
-      <input type="file" id="gamefile-input" accept=".iso,.cso,.pbp,.prx,.elf,application/octet-stream">
+      <input
+        type="file"
+        id="gamefile-input"
+        accept=".iso,.cso,.pbp,.prx,.elf,application/octet-stream"
+      >
     </div>
-    <script src="PlayStationPortable.js"></script>
+    <script src="PlayStationPortable.min.js"></script>
     <script>
       var container = document.getElementById("container")
       var fileSelector = document.getElementById("file-selector")
@@ -118,125 +122,125 @@
       }
 
       window.addEventListener("load", function () {
-        if (window.top !== window.self) {
-          return
-        }
+        if (window.top === window.self) {
+          container.style.display = "block"
+          fileSelector.style.display = "block"
+          fileSelector.tabIndex = 1
 
-        container.style.display = "block"
-        fileSelector.style.display = "block"
-        fileSelector.tabIndex = 1
-
-        fileSelector.addEventListener("click", function () {
-          fileSelector.blur()
-          gameFileInput.click()
-        })
-
-        gameFileInput.addEventListener("change", function () {
-          var file = gameFileInput.files[0]
-          var validExtensions = [".iso", ".cso", ".pbp", ".prx", ".elf"]
-          var isValid = false
-
-          if (!file) {
-            return
-          }
-
-          for (var i = 0; i < validExtensions.length; i++) {
-            if (
-              file.name.toLowerCase().slice(-validExtensions[i].length) ===
-              validExtensions[i]
-            ) {
-              isValid = true
-              break
-            }
-          }
-
-          if (!isValid) {
-            gameFileInput.value = null
-            return
-          }
-
-          container.style.display = "none"
-
-          var filereader = new FileReader()
-          filereader.addEventListener("load", function () {
-            embedPlayStationPortable({
-              container: "game",
-              gameFile: filereader.result,
-
-              // graphics
-              renderer: "auto",
-              internalResolution: 2,
-              textureFiltering: "auto",
-              screenFilter: "linear",
-              screenStretch: true,
-
-              // sound
-              soundEnabled: true,
-              soundVolume: 100,
-
-              // system
-              language: "english",
-              nickname: "PPSSPP",
-              confirmButton: "cross",
-
-              // keys
-              up: "ArrowUp",
-              down: "ArrowDown",
-              left: "ArrowLeft",
-              right: "ArrowRight",
-              cross: "KeyZ",
-              circle: "KeyX",
-              square: "KeyA",
-              triangle: "KeyS",
-              leftTrigger: "KeyQ",
-              rightTrigger: "KeyW",
-              start: "Space",
-              select: "KeyV",
-              analogUp: "KeyI",
-              analogDown: "KeyK",
-              analogLeft: "KeyJ",
-              analogRight: "KeyL",
-
-              cbStarted: function cbStarted() {
-                pleaseWait.style.display = "none"
-                startWakeLock()
-              },
-            })
+          fileSelector.addEventListener("click", function () {
+            fileSelector.blur()
+            gameFileInput.click()
           })
 
-          filereader.readAsArrayBuffer(file)
-        })
+          gameFileInput.addEventListener("change", function () {
+            var file = gameFileInput.files[0]
+            var validExtensions = [".iso", ".cso", ".pbp", ".prx", ".elf"]
+            var isValid = false
 
-        document.addEventListener("keydown", function (event) {
-          var KEY_CTRL = event.ctrlKey || event.metaKey
+            if (!file) {
+              return
+            }
 
-          if (!KEY_CTRL) {
-            return
-          }
+            var fileExtension = file.name.toLowerCase()
 
-          if (event.code === "Digit1") {
-            event.preventDefault()
-            event.stopPropagation()
-            downloadSavegamePlayStationPortable()
-          }
+            for (var i = 0; i < validExtensions.length; i++) {
+              if (
+                fileExtension.slice(-validExtensions[i].length) ===
+                validExtensions[i]
+              ) {
+                isValid = true
+                break
+              }
+            }
 
-          if (event.code === "Digit2") {
-            event.preventDefault()
-            event.stopPropagation()
-            uploadSavegamePlayStationPortable()
-          }
+            if (!isValid) {
+              gameFileInput.value = null
+              return
+            }
 
-          if (event.code === "Digit3") {
-            event.preventDefault()
-            event.stopPropagation()
-            toggleSoundPlayStationPortable()
-          }
+            container.style.display = "none"
 
-          if (event.code === "KeyF") {
-            event.preventDefault()
-            requestEmulatorFullscreenPlayStationPortable()
-          }
-        })
+            var filereader = new FileReader()
+            filereader.addEventListener("load", function () {
+              embedPlayStationPortable({
+                container: "game",
+                gameFile: filereader.result,
+
+                // graphics
+                renderer: "auto",
+                internalResolution: 2,
+                textureFiltering: "auto",
+                screenFilter: "linear",
+                screenStretch: true,
+
+                // sound
+                soundEnabled: true,
+                soundVolume: 100,
+
+                // system
+                language: "english",
+                nickname: "PPSSPP",
+                confirmButton: "cross",
+
+                // keys
+                up: "ArrowUp",
+                down: "ArrowDown",
+                left: "ArrowLeft",
+                right: "ArrowRight",
+                cross: "KeyZ",
+                circle: "KeyX",
+                square: "KeyA",
+                triangle: "KeyS",
+                leftTrigger: "KeyQ",
+                rightTrigger: "KeyW",
+                start: "Space",
+                select: "KeyV",
+                analogUp: "KeyI",
+                analogDown: "KeyK",
+                analogLeft: "KeyJ",
+                analogRight: "KeyL",
+
+                cbStarted: function cbStarted() {
+                  pleaseWait.style.display = "none"
+                  startWakeLock()
+                },
+              })
+            })
+
+            filereader.readAsArrayBuffer(file)
+          })
+
+          document.addEventListener("keydown", function (event) {
+            var KEY_CTRL = event.ctrlKey || event.metaKey
+            var KEY_1 = event.code === "Digit1"
+            var KEY_2 = event.code === "Digit2"
+            var KEY_3 = event.code === "Digit3"
+            var KEY_F = event.code === "KeyF"
+
+            if (KEY_CTRL && KEY_1) {
+              event.preventDefault()
+              event.stopPropagation()
+              downloadSavegamePlayStationPortable()
+            }
+
+            if (KEY_CTRL && KEY_2) {
+              event.preventDefault()
+              event.stopPropagation()
+              uploadSavegamePlayStationPortable()
+            }
+
+            if (KEY_CTRL && KEY_3) {
+              event.preventDefault()
+              event.stopPropagation()
+              toggleSoundPlayStationPortable()
+            }
+
+            if (KEY_CTRL && KEY_F) {
+              event.preventDefault()
+              requestEmulatorFullscreenPlayStationPortable()
+            }
+          })
+        }
       })
     </script>
   </body>

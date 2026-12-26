@@ -23,14 +23,25 @@
 var fs = require("fs")
 var path = require("path")
 var vm = require("vm")
-var builder = require("./build.js")
+var source = require("./source.js")
 
 var opts = { seconds: 10, wall: 60, core: "jit", log: 0, files: [] }
 var argv = process.argv.slice(2)
 var i
 for (i = 0; i < argv.length; i++) {
-  if (["--root", "--seconds", "--wall", "--core", "--log", "--fonts", "--eval"].indexOf(argv[i]) >= 0) {
-    opts[argv[i].slice(2)] = argv[++i]
+  if (
+    [
+      "--root",
+      "--seconds",
+      "--wall",
+      "--core",
+      "--log",
+      "--fonts",
+      "--eval",
+    ].indexOf(argv[i]) >= 0
+  ) {
+    opts[argv[i].slice(2)] = argv[i + 1]
+    i = i + 1
   } else if (argv[i].slice(0, 2) === "--") {
     opts[argv[i].slice(2)] = true
   } else {
@@ -51,17 +62,17 @@ function load() {
     },
   })
   context.window = undefined
-  vm.runInContext(builder.build().text, context, {
+  vm.runInContext(source.read({ test: true }), context, {
     filename: "PlayStationPortable.js",
   })
   return run
 }
 
-function where(e, map) {
+function where(e) {
   return String(e.stack).replace(
     /PlayStationPortable\.js:(\d+)/g,
-    function (all, line) {
-      return builder.locate(map, Number(line))
+    function (_all, line) {
+      return source.locate(Number(line))
     }
   )
 }
@@ -97,10 +108,7 @@ function runFile(file) {
       name: opts.root
         ? path.relative(path.resolve(opts.root), path.resolve(file))
         : path.basename(file),
-      data: data.buffer.slice(
-        data.byteOffset,
-        data.byteOffset + data.byteLength
-      ),
+      data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
       headless: true,
       // the program writes here (stdout and emulator: devctl)
       output: function (text) {
@@ -129,10 +137,10 @@ function runFile(file) {
       Date.now() - start < opts.wall * 1000
     ) {
       api.run(16683)
-      us += 16683
+      us = us + 16683
     }
   } catch (e) {
-    error = where(e, builder.build().map)
+    error = where(e)
   }
   result.output = output.join("")
   result.error = error
@@ -154,8 +162,12 @@ function lines(text) {
 
 function firstDifference(a, b) {
   var n = 0
-  while (n < a.length && n < b.length && a[n].replace(/\s+$/, "") === b[n].replace(/\s+$/, "")) {
-    n++
+  while (
+    n < a.length &&
+    n < b.length &&
+    a[n].replace(/\s+$/, "") === b[n].replace(/\s+$/, "")
+  ) {
+    n = n + 1
   }
   return n === a.length && n === b.length ? -1 : n
 }
@@ -171,9 +183,7 @@ opts.files.forEach(function (file) {
   if (opts.compare) {
     expected = file.replace(/\.(prx|elf|pbp|iso|cso)$/i, ".expected")
     // Without one there is only a picture, and the output must be empty.
-    want = lines(
-      fs.existsSync(expected) ? fs.readFileSync(expected, "utf8") : ""
-    )
+    want = lines(fs.existsSync(expected) ? fs.readFileSync(expected, "utf8") : "")
     got = lines(r.output)
     n = firstDifference(got, want)
     if (n < 0 && !r.error) {
@@ -199,7 +209,11 @@ opts.files.forEach(function (file) {
       console.log("ERROR " + r.error)
     }
     console.log(
-      "-- " + r.seconds.toFixed(2) + " emulated s in " + r.wall.toFixed(2) + " s" +
+      "-- " +
+        r.seconds.toFixed(2) +
+        " emulated s in " +
+        r.wall.toFixed(2) +
+        " s" +
         (r.finished ? ", finished" : ", still running")
     )
   }

@@ -7,23 +7,24 @@
 //   --pending  also list the undeclared names (sections still to be written)
 "use strict"
 var acorn = require("acorn")
-var builder = require("./build.js")
+var source = require("./source.js")
 
 var only = []
 var pending = false
 var i
 for (i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === "--file") {
-    only.push(process.argv[++i])
+    only.push(process.argv[i + 1])
+    i = i + 1
   } else if (process.argv[i] === "--pending") {
     pending = true
   }
 }
 
-var built = builder.build()
+var text = source.read()
 var problems = 0
 var BROWSER =
-  "window document navigator console setTimeout clearTimeout setInterval clearInterval performance requestAnimationFrame cancelAnimationFrame URL Blob File FileReader Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float32Array Float64Array Uint8ClampedArray ArrayBuffer DataView Math Object Array String Number Boolean Date RegExp Error TypeError RangeError SyntaxError JSON isNaN isFinite parseInt parseFloat encodeURIComponent decodeURIComponent escape unescape undefined NaN Infinity eval Function arguments Image atob btoa PSP_TEST_HOOK".split(
+  "window document navigator console setTimeout clearTimeout setInterval clearInterval performance requestAnimationFrame cancelAnimationFrame URL Blob File FileReader Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float32Array Float64Array Uint8ClampedArray ArrayBuffer DataView Math Object Array String Number Boolean Date RegExp Error TypeError RangeError SyntaxError JSON isNaN isFinite parseInt parseFloat encodeURIComponent decodeURIComponent escape unescape undefined NaN Infinity eval Function arguments Image atob btoa".split(
     " "
   )
 // The parts of the library that came after ES5. Where the port uses one that
@@ -31,9 +32,11 @@ var BROWSER =
 // window["VideoDecoder"]) and has another way without it.
 var LATER_MEMBERS = {
   Math: "imul clz32 fround trunc sign cbrt log2 log10 hypot sinh cosh tanh expm1 log1p asinh acosh atanh",
-  Object: "assign entries values is setPrototypeOf getOwnPropertySymbols fromEntries",
+  Object:
+    "assign entries values is setPrototypeOf getOwnPropertySymbols fromEntries",
   Array: "from of",
-  Number: "isInteger isSafeInteger isFinite isNaN EPSILON MAX_SAFE_INTEGER parseInt parseFloat",
+  Number:
+    "isInteger isSafeInteger isFinite isNaN EPSILON MAX_SAFE_INTEGER parseInt parseFloat",
   String: "fromCodePoint raw",
 }
 var LATER_METHODS =
@@ -45,20 +48,18 @@ var LATER_GLOBALS =
     " "
   )
 
-function report(line, text) {
-  var where = builder.locate(built.map, line)
-  var section = where.replace(/^src\/(.*)\.js:.*$/, "$1")
-  if (only.length && only.indexOf(section) < 0) {
+function report(line, problem) {
+  if (only.length && only.indexOf(source.sectionOf(line)) < 0) {
     return
   }
-  problems++
+  problems = problems + 1
   // eslint-disable-next-line
-  console.log(where + ": " + text)
+  console.log(source.locate(line) + ": " + problem)
 }
 
 function parse() {
   try {
-    return acorn.parse(built.text, { ecmaVersion: 5, locations: true })
+    return acorn.parse(text, { ecmaVersion: 5, locations: true })
   } catch (e) {
     report(e.loc.line, "not ES5: " + e.message)
     // eslint-disable-next-line
@@ -76,11 +77,7 @@ function declare(scope, node, kind) {
   if (scope.top && before) {
     report(
       node.loc.start.line,
-      kind +
-        " " +
-        node.name +
-        " already declared in " +
-        builder.locate(built.map, before)
+      kind + " " + node.name + " already declared in " + source.locate(before)
     )
   }
   scope.names["$" + node.name] = node.loc.start.line
@@ -178,10 +175,7 @@ function walk(node, scope) {
     return
   }
   if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
-    if (
-      !node.callee.computed &&
-      has(LATER_METHODS, node.callee.property.name)
-    ) {
+    if (!node.callee.computed && has(LATER_METHODS, node.callee.property.name)) {
       report(
         node.callee.property.loc.start.line,
         "." + node.callee.property.name + "() came after ES5"
@@ -210,13 +204,9 @@ if (pending) {
   Object.keys(free)
     .sort()
     .forEach(function (name) {
-      var where = builder.locate(built.map, free[name])
-      if (
-        !only.length ||
-        has(only, where.replace(/^src\/(.*)\.js:.*$/, "$1"))
-      ) {
+      if (!only.length || has(only, source.sectionOf(free[name]))) {
         // eslint-disable-next-line
-        console.log("pending " + name + " (first used in " + where + ")")
+        console.log("pending " + name + ", first in " + source.locate(free[name]))
       }
     })
 }

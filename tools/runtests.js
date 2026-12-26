@@ -38,7 +38,8 @@ for (i = 0; i < argv.length; i++) {
   if (["--verbose", "--list"].indexOf(argv[i]) >= 0) {
     opts[argv[i].slice(2)] = true
   } else if (argv[i].slice(0, 2) === "--") {
-    opts[argv[i].slice(2)] = argv[++i]
+    opts[argv[i].slice(2)] = argv[i + 1]
+    i = i + 1
   } else {
     filters.push(argv[i])
   }
@@ -46,9 +47,9 @@ for (i = 0; i < argv.length; i++) {
 
 function readList() {
   var text = fs.readFileSync(path.join(opts.ppsspp, "test.py"), "utf8")
-  var start = text.indexOf("\ntests_good = [")
+  var from = text.indexOf("\ntests_good = [")
   return text
-    .slice(start, text.indexOf("\n]", start))
+    .slice(from, text.indexOf("\n]", from))
     .split("\n")
     .map(function (line) {
       var m = /^\s*"([^"]+)"/.exec(line)
@@ -99,11 +100,11 @@ function summary() {
       missing: 0,
       pictures: 0,
     })
-    a[r.verdict]++
-    total[r.verdict]++
+    a[r.verdict] = a[r.verdict] + 1
+    total[r.verdict] = total[r.verdict] + 1
     if (r.picture && r.verdict === "pass") {
-      a.pictures++
-      total.pictures++
+      a.pictures = a.pictures + 1
+      total.pictures = total.pictures + 1
     }
     if (r.verdict !== "pass") {
       failed.push(name + (r.note ? "  (" + r.note + ")" : ""))
@@ -160,7 +161,7 @@ function start(name) {
     done(name, "missing", "no .prx", "")
     return
   }
-  running++
+  running = running + 1
   child = cp.spawn(
     process.execPath,
     [
@@ -188,14 +189,14 @@ function start(name) {
     (Number(opts.wall) + 15) * 1000
   )
   function add(data) {
-    out += data
+    out = out + data
   }
   child.stdout.on("data", add)
   child.stderr.on("data", add)
   child.on("close", function (code) {
     var note = ""
     clearTimeout(timer)
-    running--
+    running = running - 1
     if (code === 0) {
       done(name, "pass", "", out)
     } else {
@@ -214,7 +215,8 @@ function start(name) {
 
 function go() {
   while (running < Math.min(4, Number(opts.jobs)) && next < tests.length) {
-    start(tests[next++])
+    next = next + 1
+    start(tests[next - 1])
   }
   if (running === 0 && next >= tests.length) {
     summary()

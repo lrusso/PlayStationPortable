@@ -14,7 +14,8 @@
 //                  {"click": [x, y]}
 //                  {"choose": "FILE"}  what the next file dialogs will answer
 //                  {"shot": "name"}  a PNG of the page in --out
-//                  {"eval": "expression inside the emulator"}  prints its value
+//                  {"eval": "expression inside the emulator"}  prints its value;
+//                  not with --page, whose script has no hook for the tests
 //                  {"evalPage": "expression in the page"}
 //   --page FILE    open this page instead (FILE is then not used)
 //   --webgl1       the browser has no WebGL 2
@@ -28,7 +29,7 @@ var fs = require("fs")
 var http = require("http")
 var os = require("os")
 var path = require("path")
-var builder = require("./build.js")
+var source = require("./source.js")
 
 var CHROME =
   process.env.CHROME ||
@@ -38,7 +39,8 @@ var argv = process.argv.slice(2)
 var i
 for (i = 0; i < argv.length; i++) {
   if (["--config", "--steps", "--page", "--out", "--port"].indexOf(argv[i]) >= 0) {
-    opts[argv[i].slice(2)] = argv[++i]
+    opts[argv[i].slice(2)] = argv[i + 1]
+    i = i + 1
   } else if (argv[i].slice(0, 2) === "--") {
     opts[argv[i].slice(2)] = true
   } else {
@@ -61,7 +63,7 @@ function serve(html) {
       fs.createReadStream(opts.file).pipe(res)
     } else if (req.url === "/emu.js") {
       res.setHeader("Content-Type", "text/javascript")
-      res.end(built.text)
+      res.end(emulator)
     } else if (req.url === "/") {
       res.setHeader("Content-Type", "text/html")
       res.end(html)
@@ -77,7 +79,7 @@ function serve(html) {
   })
 }
 
-var built = builder.build()
+var emulator = source.read({ test: true })
 var PAGE =
   "<!doctype html><html><body style='margin:0;background:#000'>" +
   "<div id='game' style='width:960px;height:544px'></div>" +
@@ -88,8 +90,8 @@ var PAGE =
   "<script src='emu.js'></script></body></html>"
 
 function locate(text) {
-  return String(text).replace(/https?:[^ )]*emu\.js:(\d+)/g, function (all, n) {
-    return builder.locate(built.map, Number(n))
+  return String(text).replace(/https?:[^ )]*emu\.js:(\d+)/g, function (_all, n) {
+    return source.locate(Number(n))
   })
 }
 
@@ -132,7 +134,7 @@ async function main() {
 
   function send(method, params) {
     return new Promise(function (done) {
-      id++
+      id = id + 1
       waiting[id] = done
       ws.send(JSON.stringify({ id: id, method: method, params: params || {} }))
     })
@@ -163,8 +165,15 @@ async function main() {
   // Real events: Chrome only lets the sound start in a gesture of the user.
   function key(type, code, ctrl) {
     var codes = {
-      Space: 32, Enter: 13, Escape: 27, Tab: 9, Backspace: 8,
-      ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+      Space: 32,
+      Enter: 13,
+      Escape: 27,
+      Tab: 9,
+      Backspace: 8,
+      ArrowLeft: 37,
+      ArrowUp: 38,
+      ArrowRight: 39,
+      ArrowDown: 40,
     }
     return send("Input.dispatchKeyEvent", {
       type: type === "keydown" ? "rawKeyDown" : "keyUp",
@@ -254,12 +263,6 @@ async function main() {
       deviceScaleFactor: 1,
       mobile: false,
     })
-    if (opts.page) {
-      // For the "eval" steps, as in our own page
-      await send("Page.addScriptToEvaluateOnNewDocument", {
-        source: "window.PSP_TEST_HOOK=function(r){window.emu=r}",
-      })
-    }
     await send("Page.navigate", {
       url: opts.page
         ? "file://" + path.resolve(opts.page)
@@ -313,7 +316,10 @@ async function main() {
       if (step.click) {
         await click(step.click[0], step.click[1])
       }
-      if (step.eval) {
+      if (step.eval && opts.page) {
+        failed = true
+        console.log("eval only works in the page of this tool, without --page")
+      } else if (step.eval) {
         console.log(
           "eval " +
             step.eval +

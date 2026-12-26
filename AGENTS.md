@@ -4,16 +4,18 @@ Notes for AI agents (and people) working on this project. Read it whole before w
 
 ## What this is
 
-A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript: the emulator alone, without its interface. `PlayStationPortable.htm` opens from disk (`file://`), the user picks a game, and the page calls `embedPlayStationPortable(config)`. All the settings go in that call and have defaults (`src/config.js`): there is no settings screen, menu, or storage. Its model is `../Doom` (`Doom.htm`, `embedDoom`).
+A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript: the emulator alone, without its interface. `PlayStationPortable.htm` opens from disk (`file://`), the user picks a game, and the page calls `embedPlayStationPortable(config)`. All the settings go in that call and have defaults (section `config.js`): there is no settings screen, menu, or storage. Its model is `../Doom` (`Doom.htm`, `embedDoom`).
 
-- The source is `src/*.js`, one section per file, joined in the order of `src/sections.json` by `node tools/build.js` into `PlayStationPortable.js`. All the sections share the scope of one function: a top level `var` or `function` is seen by every section.
+- The source is `PlayStationPortable.js`: all the code in one file, as `Doom.js`, with one section for each part of PPSSPP. A section starts with a line `//### kirk.js ###...` and its header comment lists them all (CONTENTS). In comments and docs, a name like `kirk.js` means that section. All the sections share the scope of one function: a top level `var` or `function` is seen by every section. (Until 2026-12-26 each section was a file of `src/`, joined by `tools/build.js`; the user had both removed. Do not split it again.)
+- The page loads `PlayStationPortable.min.js`, which `node tools/minify.js` makes from `PlayStationPortable.js`. **Run it after every change**, or the page runs the old code. Never change `PlayStationPortable.min.js` by hand.
 - Never write in `../ppsspp` or `../Doom`: they are read only. No game data in this project.
+- `LICENSE.TXT` is PPSSPP's (GPL 2). `LICENSE-OTHERS.TXT` tells which sections have another license (GPL 3, LGPL 2.1, BSD, zlib) and where its text is: code ported from another work needs its line there. `tools/minify.js` puts the license notice in `PlayStationPortable.min.js`.
 - The user writes in Spanish. Code, comments and docs are in English.
 
 ## Rules of the code
 
-1. **ES5 only**, syntax and library: no `let`, arrows, classes, template strings, `Map`, `Promise`, `Math.imul`, `[].fill`, typed array methods other than `set` and `subarray`. Typed arrays are allowed. No WebAssembly, no workers, no libraries. `node tools/check.js --file yoursection` must say 0 problems for your sections. Something newer that only some browsers have is taken as a property and tested (`window["VideoDecoder"]`), and there must be another way without it.
-2. Style of Doom.js: two spaces, no semicolons, double quotes, `var` at the top of the function, `===`, braces always. Everything is indented two spaces (it is inside the function of header.js).
+1. **ES5 only**, syntax and library: no `let`, arrows, classes, template strings, `Map`, `Promise`, `Math.imul`, `[].fill`, typed array methods other than `set` and `subarray`. Typed arrays are allowed. No WebAssembly, no workers, no libraries. `node tools/check.js` must say 0 problems. Something newer that only some browsers have is taken as a property and tested (`window["VideoDecoder"]`), and there must be another way without it.
+2. Style of Doom.js: two spaces, no semicolons, double quotes, `var` at the top of the function, `===`, braces always. The user's Prettier and ESLint (`tools/prettier.js`, `tools/eslint.js`, the same as in `../Doom`) must find nothing: `x = x + 1` instead of `x++` (allowed alone in the update of a `for`), `x = x + y` instead of `x += y`, one variable per `var`, no name that hides another one, `_` before an argument that is not used, `err` for an unused `catch`. What PPSSPP has and nothing uses stays, with `// eslint-disable-next-line no-unused-vars`.
 3. Each section starts with a comment that names the C++ files it comes from. Keep the function names and the order of the C++ code. Short comments, only where the code needs them.
 4. **Performance matters**: this runs 60 frames per second. In hot code (CPU, vertices, textures, audio) allocate nothing, use typed arrays and `| 0`, no closures, no `arguments`, no `try` inside loops.
 5. Leave out: the interface, debugger, save states (`DoState`), reporting, replacements and cheats, texture packs, post-processing, VR, real network, PSX (POPS), plugins, VSH, gamepads and joysticks (the user wants the keyboard only; the analog stick of the PSP itself stays, moved with keys).
@@ -23,37 +25,37 @@ A translation of PPSSPP (`../ppsspp`, GPL 2.0 or later) to plain ES5 JavaScript:
 
 **The interface between sections is that of PPSSPP's headers.** Call the functions of other sections by their C++ name with these rules, even if they are not written yet (`node tools/check.js --pending` lists what is missing):
 
-| C++ | JavaScript |
-|---|---|
-| `Namespace::Func`, `Class::StaticFunc` | `Namespace_Func` (`Memory::Read_U32` is `Memory_Read_U32`) |
-| a class with one instance | functions with a prefix, see the table below |
-| other classes | constructor and prototype, same method names |
-| `static` names in a .cpp | a prefix of your section if the name is common |
-| `MIPSState *mips` | nothing, there is one CPU: `R`, `F`, `V`... (`mipsstate.js`) |
-| pointers, `PSPPointer<T>` | an address (Number); structs of the PSP are read and written by offset |
-| `u32` | an int32 (`\| 0`) or its unsigned value: compare with `>>> 0` on both sides |
-| `u64`, `s64` | a Number (exact to 2^53) |
-| `std::string`, `const char *` | a string |
-| `u32 &error` outputs | `Get` returns null; the caller returns the error of the type |
-| templates over a type (`Get<PSPThread>(uid)`) | `kernelObjects.Get(uid, SCE_KERNEL_TMID_Thread)` |
-| enums and constants | `var` with the same name, defined by the section that owns the header |
-| `hleLogError(Log::X, value, ...)` | `value` (add `ERROR_LOG("X", ...)` where it helps to debug) |
+| C++                                           | JavaScript                                                                  |
+| --------------------------------------------- | --------------------------------------------------------------------------- |
+| `Namespace::Func`, `Class::StaticFunc`        | `Namespace_Func` (`Memory::Read_U32` is `Memory_Read_U32`)                  |
+| a class with one instance                     | functions with a prefix, see the table below                                |
+| other classes                                 | constructor and prototype, same method names                                |
+| `static` names in a .cpp                      | a prefix of your section if the name is common                              |
+| `MIPSState *mips`                             | nothing, there is one CPU: `R`, `F`, `V`... (`mipsstate.js`)                |
+| pointers, `PSPPointer<T>`                     | an address (Number); structs of the PSP are read and written by offset      |
+| `u32`                                         | an int32 (`\| 0`) or its unsigned value: compare with `>>> 0` on both sides |
+| `u64`, `s64`                                  | a Number (exact to 2^53)                                                    |
+| `std::string`, `const char *`                 | a string                                                                    |
+| `u32 &error` outputs                          | `Get` returns null; the caller returns the error of the type                |
+| templates over a type (`Get<PSPThread>(uid)`) | `kernelObjects.Get(uid, SCE_KERNEL_TMID_Thread)`                            |
+| enums and constants                           | `var` with the same name, defined by the section that owns the header       |
+| `hleLogError(Log::X, value, ...)`             | `value` (add `ERROR_LOG("X", ...)` where it helps to debug)                 |
 
 Shared pieces that exist already (read them): `common.js` (`imul`, `fround`, `u64`, `lo32`, `hi32`, logging), `config.js`, `memmap.js` (`HEAP32`...; writes are `Memory_Write_U32(value, address)`), `errorcodes.js`, `coretiming.js`, `mipsstate.js`, `hle.js` (tables of system functions: read its header comment), `kernelobjects.js`.
 
 Each HLE section registers its modules in a function with the name of the C++ one (`Register_sceCtrl`), and has its `__CtrlInit` and `__CtrlShutdown`. `hletables.js` calls every `Register_*` in the order of `HLETables.cpp`, and `kernel.js` (`__KernelInit`) every `__*Init` in the order of `sceKernel.cpp`; both skip the functions that do not exist, with `typeof X === "function"`.
 
-| Prefix | C++ object | Section |
-|---|---|---|
-| `gstate[cmd]`, `gstate_getX()` | `gstate`, its `Uint32Array(256)` and accessors; matrices are Float32Array: `gstate_worldMatrix`, `viewMatrix`, `projMatrix`, `tgenMatrix`, `boneMatrix` | gestate |
-| `gstate_c` | an object with the fields of `GPUStateCache`; `gstate_c.dirty` holds the `DIRTY_*` bits (they fit in 32 bits: `gestate.js` renumbers them); `gstate_Dirty(bits)`, `gstate_IsDirty`, `gstate_Clean` | gestate |
-| `gpu_X` | `gpu` (`GPUCommon`, `GPUCommonHW`, `GPU_GLES`) | gpucommon |
-| `drawEngine_X` | `DrawEngineCommon`, `DrawEngineGLES` | drawengine |
-| `textureCache_X` | `TextureCacheCommon`, `TextureCacheGLES` | texturecache |
-| `framebufferManager_X` | `FramebufferManagerCommon`, `FramebufferManagerGLES`, `PresentationCommon` | framebuffer, presentation |
-| `shaderManager_X` | `ShaderManagerGLES` | shadermanager |
-| `glc_X` | instead of thin3d and the render manager | glcontext |
-| `pspFileSystem_X` | `MetaFileSystem` | filesystem |
+| Prefix                         | C++ object                                                                                                                                                                                         | Section                   |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| `gstate[cmd]`, `gstate_getX()` | `gstate`, its `Uint32Array(256)` and accessors; matrices are Float32Array: `gstate_worldMatrix`, `viewMatrix`, `projMatrix`, `tgenMatrix`, `boneMatrix`                                            | gestate                   |
+| `gstate_c`                     | an object with the fields of `GPUStateCache`; `gstate_c.dirty` holds the `DIRTY_*` bits (they fit in 32 bits: `gestate.js` renumbers them); `gstate_Dirty(bits)`, `gstate_IsDirty`, `gstate_Clean` | gestate                   |
+| `gpu_X`                        | `gpu` (`GPUCommon`, `GPUCommonHW`, `GPU_GLES`)                                                                                                                                                     | gpucommon                 |
+| `drawEngine_X`                 | `DrawEngineCommon`, `DrawEngineGLES`                                                                                                                                                               | drawengine                |
+| `textureCache_X`               | `TextureCacheCommon`, `TextureCacheGLES`                                                                                                                                                           | texturecache              |
+| `framebufferManager_X`         | `FramebufferManagerCommon`, `FramebufferManagerGLES`, `PresentationCommon`                                                                                                                         | framebuffer, presentation |
+| `shaderManager_X`              | `ShaderManagerGLES`                                                                                                                                                                                | shadermanager             |
+| `glc_X`                        | instead of thin3d and the render manager                                                                                                                                                           | glcontext                 |
+| `pspFileSystem_X`              | `MetaFileSystem`                                                                                                                                                                                   | filesystem                |
 
 ### The core (core.js)
 
@@ -81,12 +83,15 @@ The game videos (PSMF: H.264 Main and ATRAC3+) need no H.264 decoder of ours: ch
 
 ## Tools
 
-- `node tools/build.js`: makes `PlayStationPortable.js`. A section that does not parse is replaced by its last good copy.
-- `node tools/check.js [--file section] [--pending]`: ES5, repeated names, missing names.
+- `node tools/minify.js`: makes `PlayStationPortable.min.js` with Terser (through `npx`, as in Doom).
+- `tools/source.js`: what the tools share: it reads `PlayStationPortable.js` (with a hook at its end for the tests, which the file does not have) and tells the section of a line.
+- `node tools/prettier fix`, from the project folder: formats every `.js`, `.htm` and `.md`. It also reads the minified file: run `node tools/minify.js` after it.
+- `node tools/eslint`, from the project folder.
+- `node tools/check.js [--file section] [--pending]`: ES5, repeated names, missing names. It needs acorn (`npm install` in `tools/`); take `tools/node_modules` away before `node tools/prettier fix`, which would format it.
 - `node tools/headless.js`: runs a program or game in Node (see its header).
 - `node tools/runtests.js [NAME]... [--core interpreter]`: the programs of pspautotests that PPSSPP passes, by area. It needs their `.prx` files (`--tests DIR`: the submodule of `../ppsspp` is empty until it is fetched). Without a screen, those of `gpu/` that read pixels fail.
-- `node tools/makecompat.js [--check]`: makes the tables of compatibility flags of `core.js` from `compat.ini`, with the flags that the source reads. Run it when a section starts to read another one.
-- `node tools/makefonts.js`: makes `flash0fonts.js`.
+- `node tools/makecompat.js [--check]`: writes the tables of compatibility flags of `core.js` from `compat.ini`, with the flags that the code reads. Run it when a section starts to read another one.
+- `node tools/makefonts.js`: writes the table of `flash0fonts.js`.
 - `node tools/browser.js`: runs a game in headless Chrome, always muted (see its header). **Any Chrome started for a test must have `--mute-audio`**: the user asked for it.
 
 What was tried and left out, and every intended difference with PPSSPP, goes in a `// JS:` comment.
